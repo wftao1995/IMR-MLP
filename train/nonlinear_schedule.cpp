@@ -130,6 +130,8 @@ void TrainNonlinear::TrainScheduled(const std::string &optimizer)
                     "Training schedule requires an initialized potential with unchanged coefficient count");
             if ((optimizer == "sgd" || optimizer == "shlbfgs") && curvature_precondition != "none")
                 GPERROR("curvature_precondition requires ordinary L-BFGS or CG");
+            if (training_schedule != "single" && properties->selects_validation())
+                GPERROR("Property validation selection currently requires training_schedule=single");
             if (training_schedule != "single")
             {
                 if (linear_refit_settings.mode != "off")
@@ -299,7 +301,16 @@ void TrainNonlinear::TrainScheduled(const std::string &optimizer)
             stage("joint optimization", joint_groups,
                   joint_stage_iterations > 0 ? joint_stage_iterations : maxiter, destination);
         };
+        ConsiderPropertyValidation();
         execute();
+        ConsiderPropertyValidation();
+        properties->apply_selection(*p_pot);
+        if (properties->selects_validation())
+        {
+            p_pot->nl_get_coeffs(x.data());
+            if (optimizer == "cg")
+                cg_result_coefficients_.assign(x.data(), x.data() + x.size());
+        }
         restore_settings();
         Training::collective_try(
             [&]

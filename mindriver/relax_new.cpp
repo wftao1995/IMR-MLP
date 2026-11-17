@@ -1830,7 +1830,7 @@ bool RelaxationDrvV2::check_converage(type_tol &ctol)
         force_max = std::sqrt(force_max);
         if (stress_max > 1e4 || force_max > 1e4)
         {
-            Message(fmt::format("DIVERGED: max stress={:.2e} GPa, max force={:.2e} eV/A",
+            log_message(fmt::format("DIVERGED: max stress={:.2e} GPa, max force={:.2e} eV/A",
                                 stress_max, force_max));
             state_vars.optstate = -5;
             return true;
@@ -1839,7 +1839,7 @@ bool RelaxationDrvV2::check_converage(type_tol &ctol)
 
     if (state_vars.curr_iter > control.max_iter)
     {
-        Message(fmt::format("Max iteration reached: {}", control.max_iter));
+        log_message(fmt::format("Max iteration reached: {}", control.max_iter));
         state_vars.optstate = -1;
         return true;
     }
@@ -1861,7 +1861,7 @@ bool RelaxationDrvV2::check_converage(type_tol &ctol)
     {
         state_vars.optstate = 1;
         state_vars.converged = state_vars.reach_gtol == 1;
-        Message("Stopping criterion reached");
+        log_message("Stopping criterion reached");
         return true;
     }
 
@@ -1877,12 +1877,12 @@ bool RelaxationDrvV2::check_converage_final(type_tol &ctol)
     {
         if (!std::isfinite(g[i]) || std::abs(convergence_gradient()[i]) > ctol.gtol)
         {
-            Message(fmt::format("Component {:4d} unconverged: |g| = {:.4e} > {:.2e}", i,
+            log_message(fmt::format("Component {:4d} unconverged: |g| = {:.4e} > {:.2e}", i,
                                 std::abs(g[i]), ctol.gtol));
             return false;
         }
     }
-    Message("All convergence criteria satisfied — optimization complete");
+    log_message("All convergence criteria satisfied — optimization complete");
     state_vars.optstate = 0;
     state_vars.converged = true;
     return true;
@@ -1953,10 +1953,10 @@ void RelaxationDrvV2::write_relax_log(double _f)
     if (state_vars.curr_iter % control.nblock == 0)
     {
         if (flags.fix_shape)
-            Message(fmt::format("Fixed shape: scaling = {}", scaling));
+            log_message(fmt::format("Fixed shape: scaling = {}", scaling));
         double gmax = *std::max_element(g.begin(), g.end());
         double gmin = *std::min_element(g.begin(), g.end());
-        Message(fmt::format("{} iter {}, f = {:<16f} gmax = {:<8g} gmin = {:<8g}", control.driver,
+        log_message(fmt::format("{} iter {}, f = {:<16f} gmax = {:<8g} gmin = {:<8g}", control.driver,
                             state_vars.curr_iter, _f, gmax, gmin));
         if (flags.write_traj && ofs.is_open() && !iobj.seq_write(ofs, atom))
             GPERROR("Failed to write relaxation trajectory: " + control.trajfile);
@@ -2209,7 +2209,7 @@ int RelaxationDrvV2::run_aul()
     bool final_stage = false;
     for (int consiter = 0; consiter < control.constraint_iter_limit; ++consiter)
     {
-        Message(fmt::format("AUG Loop: {}", consiter));
+        log_message(fmt::format("AUG Loop: {}", consiter));
         state_vars.curr_constraint_iter = consiter + 1;
         inner_iter_start = state_vars.curr_iter;
         state_vars.reach_ftol = state_vars.reach_gtol = state_vars.reach_xtol = 0;
@@ -2415,13 +2415,14 @@ void RelaxationDrvV2::run_gd()
         eval();
         write_relax_log(f);
         // accept or denie
-        std::cout << "  F F_P: " << f << " " << f_prev << "  ";
+        if (!quiet)
+            std::cout << "  F F_P: " << f << " " << f_prev << "  ";
         if (f < f_prev)
         {
             accept_checkpoint();
             if (check_converage(tol))
                 break;
-            Message("Accept");
+            log_message("Accept");
             // accept step, and enlarge step_max
             fnmax = 1.0 / std::max(fabs(*std::max_element(g.begin(), g.end(),
                                                           [](const double &a, const double &b)
@@ -2436,7 +2437,7 @@ void RelaxationDrvV2::run_gd()
         }
         else
         {
-            Message("Revert");
+            log_message("Revert");
             restore_checkpoint();
             if (state_vars.max_move <= control.min_move)
             {
@@ -2506,7 +2507,7 @@ void RelaxationDrvV2::run_fire()
                 buffer_fire.alpha = buffer_fire.alpha_start;
                 if (!buffer_fire.downhill_check && buffer_fire.halvstepback)
                 {
-                    Message("Uphill");
+                    log_message("Uphill");
                     x -= buffer_fire.ts_backward_ratio * buffer_fire.ts * v;
                     eval();
                     fire_g = preconditioned_gradient(g);

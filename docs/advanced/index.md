@@ -13,6 +13,7 @@ Basis selection, HVP, variable projection, long-range models and saddle searches
 - [Native variable-projection training for ordinary MTP](mtp-native-varpro.md)
 - [Linear refinement after potential training](linear-refit.md)
 - [HVP-supervised training and data format](hvp-training.md)
+- [Training with physical properties](property-training.md)
 
 ## Long-range models
 

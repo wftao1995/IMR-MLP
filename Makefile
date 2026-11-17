@@ -82,7 +82,7 @@ $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)/unitest
 
 # ── Standard object lists ──────────────────────────────────────────────
-OBJAPP = model_bundle_app.o apps.o convstr.o calc_efs.o calc_err.o \
+OBJAPP = property_commands.o model_bundle_app.o apps.o convstr.o calc_efs.o calc_err.o \
 		mlpcalcfc.o ti_reference_app.o ti_fit_fc.o calc_eos.o mlpcalccellhess.o \
 		split_set.o calc_ferr.o \
 		calc_neb.o calc_dimer.o mlpnroptimize.o mtp2spline.o adjustpot.o testpot.o \
@@ -97,7 +97,7 @@ OBJAPP = model_bundle_app.o apps.o convstr.o calc_efs.o calc_err.o \
 	pot2table.o attach_hessian.o calc_crowding.o
 
 OBJPOT = mtp_initialization.o mtp_adjustment.o mtp_model_internal.o model_native.o potential.o potential_eam_zhou_2004.o potential_mindist.o \
-		potential_mtp.o basis.o cutoff.o xtrans.o ace_lmp.o potential_shell.o \
+		potential_mtp.o potential_mtp_curvature_gradient.o basis.o cutoff.o xtrans.o ace_lmp.o potential_shell.o \
 		potential_mtpnn1.o potential_hybmtp.o model_elements.o \
 		potential_hybrid.o potential_hybrid_scale.o potential_hybrid_scale_curvature.o potential_mtp_symmetry.o potential_eamalloy_spline.o potential_lj.o potential_eamfs_spline.o \
 		potential_mtp_m.o les.o quick_mtp.o potential_eam_any.o potential_eam_poly.o \
@@ -140,7 +140,7 @@ OBJMISC = temporary_directory.o units.o lower_energy_envelope.o chem.o procstr.o
 
 OBJMTM = mtm.o basisgen.o
 
-OBJTRAIN = error_monitor.o training_data.o train_mtp.o train_mtp_gpu.o linear_efs_observations.o linear_curvature_observations.o train_nonlinear_potential.o train_linear_potential.o linear_refit.o linear_efs_system.o hvp_fit.o varpro.o train_varpro.o nonlinear_workflow.o nonlinear_schedule.o fixed_core.o sgd_scheduler.o
+OBJTRAIN = property_workers.o property_training_validation.o property_training_sampling.o property_training.o property_problem.o property_evaluation.o property_execution.o property_fit.o error_monitor.o training_data.o train_mtp.o train_mtp_gpu.o linear_efs_observations.o linear_curvature_observations.o train_nonlinear_potential.o train_linear_potential.o linear_refit.o linear_efs_system.o hvp_fit.o varpro.o train_varpro.o nonlinear_workflow.o nonlinear_schedule.o fixed_core.o sgd_scheduler.o
 
 OBJAL = al_potential.o al_scorer.o gpm_al.o
 
@@ -170,6 +170,9 @@ CUDA_BUILD_DEPS += $(BUILD_DIR)/$(HIP_CORE_OBJ) $(BUILD_DIR)/$(SOG_HIP_OBJ) $(BU
 endif
 
 GPU_HEADERS := runtime/mtp/gpu-direct/mtp_gpu_direct.h \
+               runtime/mtp/gpu-direct/analytic_curvature_training.cuh \
+               runtime/mtp/gpu-direct/analytic_curvature_training_impl.cuh \
+               potentials/mtp_directional_jet.h \
                runtime/mtp/gpu-direct/sog_gpu.h \
                runtime/mtp/gpu-direct/gpu_cache.h \
                runtime/mtp/gpu-direct/gpu_backend.h \

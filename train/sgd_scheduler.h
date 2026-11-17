@@ -18,6 +18,12 @@ class SGDScheduler
     virtual void on_step(int step) = 0;
     virtual double get_lr() const = 0;
 
+    virtual std::unique_ptr<SGDScheduler> clone() const
+    {
+        throw std::runtime_error(
+            "Property SGD requires a snapshot-capable learning-rate scheduler");
+    }
+
     static std::unique_ptr<SGDScheduler> create(const std::string &type, double initial_lr,
                                                 double final_lr, int total_steps, double decay_rate,
                                                 int decay_steps);
@@ -51,6 +57,11 @@ class StepDecayScheduler : public SGDScheduler
         current_lr = initial_lr * std::pow(decay_rate, n);
     }
 
+    std::unique_ptr<SGDScheduler> clone() const override
+    {
+        return std::make_unique<StepDecayScheduler>(*this);
+    }
+
     double get_lr() const override
     {
         return current_lr;
@@ -80,6 +91,11 @@ class CosineDecayScheduler : public SGDScheduler
         current_lr = final_lr + 0.5 * (initial_lr - final_lr) * (1.0 + std::cos(M_PI * progress));
     }
 
+    std::unique_ptr<SGDScheduler> clone() const override
+    {
+        return std::make_unique<CosineDecayScheduler>(*this);
+    }
+
     double get_lr() const override
     {
         return current_lr;
@@ -103,6 +119,11 @@ class ExponentialDecayScheduler : public SGDScheduler
     void on_step(int step) override
     {
         current_lr = initial_lr * std::exp(-decay_rate * step);
+    }
+
+    std::unique_ptr<SGDScheduler> clone() const override
+    {
+        return std::make_unique<ExponentialDecayScheduler>(*this);
     }
 
     double get_lr() const override
@@ -145,6 +166,14 @@ class WarmupWrapper : public SGDScheduler
             inner->on_step(step - warmup_steps);
             current_lr_ = inner->get_lr();
         }
+    }
+
+    std::unique_ptr<SGDScheduler> clone() const override
+    {
+        auto copy = std::make_unique<WarmupWrapper>(inner->clone(), warmup_steps, warmup_start_lr,
+                                                    target_lr);
+        copy->current_lr_ = current_lr_;
+        return copy;
     }
 
     double get_lr() const override

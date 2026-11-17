@@ -25,6 +25,7 @@
 #include "io/gpio_session.h"
 #include "io/format_detection.h"
 #include "python_bind/units_bindings.h"
+#include "python_bind/property_bindings.h"
 #include "python_bind/xsf_fields_bindings.h"
 #include "tools/chem.h"
 #include "utils/compressed_stream.h"
@@ -37,6 +38,7 @@
 #include "mindriver/dimer_new.h"
 #include "train/train_linear_potential.h"
 #include "train/train_nonlinear_potential.h"
+#include "python_bind/nonlinear_gpu_staging.h"
 #include "train/fixed_core.h"
 #include "descriptors/descriptor_wrapper.h"
 #include "maxvol/active_selector.h"
@@ -2352,11 +2354,17 @@ void bind_train(py::module_ &m)
     // there is no partially initialized Python trainer or dangling potential.
     m.def(
         "_fit_nonlinear",
-        [](Potentials::AnyPotential &pot, std::vector<Atoms> atoms, std::vector<Atoms> validation,
-           const std::map<std::string, std::string> &values, std::vector<Atoms> test,
-           Potentials::AnyPotential *fixed_core, std::string hybrid_output)
+        [](Potentials::AnyPotential &pot, py::object training_input, py::object validation_input,
+           const std::map<std::string, std::string> &values, py::object test_input,
+           Potentials::AnyPotential *fixed_core, std::string hybrid_output,
+           const std::string &optimizer, const std::string &property_json,
+           const std::string &property_base, const std::map<std::string, Atoms> &property_states,
+           const std::string &source_file, const std::string &core_source_file)
         {
-            if (atoms.empty() || pot.get_NL_coeffs_count() <= 0 ||
+            if (optimizer != "bfgs" && optimizer != "lbfgs" && optimizer != "cg" &&
+                optimizer != "sgd" && optimizer != "varpro")
+                throw py::value_error("optimizer must be bfgs, lbfgs, cg, sgd or varpro");
+            if (pot.get_NL_coeffs_count() <= 0 ||
                 !pot.supports_site_parameter_gradients())
                 throw py::value_error(
                     "Nonlinear fitting requires data and analytical site parameter gradients");
@@ -2373,6 +2381,51 @@ void bind_train(py::module_ &m)
                                           : Parameters::parse_value<double>(hvp_setting->second);
             if (!std::isfinite(hvp_weight) || hvp_weight < 0)
                 throw py::value_error("HVP weight must be finite and nonnegative");
+            GPSettings settings;
+            for (const auto &[key, value] : values)
+                settings.Modify(key, value);
+            TrainNonlinear trainer(settings);
+            if (!property_json.empty())
+                trainer.properties->set_problem(Training::Properties::PropertyProblem::from_json(
+                    property_json, property_base, property_states));
+            if (fixed_core)
+            {
+                Training::validate_fixed_core(pot, *fixed_core);
+                if (!property_json.empty() || !trainer.properties->file.empty())
+                    trainer.properties->set_fixed_core(pot, *fixed_core);
+            }
+            if (!property_json.empty() || !trainer.properties->file.empty())
+            {
+                trainer.properties->protected_inputs = {source_file, core_source_file};
+                trainer.properties->validate_output(settings["save_to"]);
+            }
+            const bool gpu = PythonGpuTraining::device_name(settings) != "cpu";
+            std::array<std::vector<Atoms>, 3> cpu_atoms;
+            std::unique_ptr<PythonGpuTraining::Staging> staged;
+            if (gpu)
+            {
+                trainer.ValidateGpuCurvatureRequest(pot);
+                if (fixed_core || !hybrid_output.empty())
+                    throw py::value_error("GPU curvature training does not support fixed_core or hybrid_output");
+                if (trainer.workflow_options.regularization_search || trainer.workflow_options.refit_train_valid)
+                    throw py::value_error("GPU curvature training does not support regularization search or refit_train_valid");
+                if (trainer.CurrentSettings()["training_schedule"] != "single")
+                    throw py::value_error("GPU curvature training requires training_schedule=single");
+                staged = std::make_unique<PythonGpuTraining::Staging>(trainer, pot.get_NL_coeffs_count());
+                staged->snapshot({training_input, validation_input, test_input}, pot, hvp_weight, hessian_weight);
+            }
+            else
+            {
+                cpu_atoms[0] = py::cast<std::vector<Atoms>>(training_input);
+                cpu_atoms[1] = py::cast<std::vector<Atoms>>(validation_input);
+                cpu_atoms[2] = py::cast<std::vector<Atoms>>(test_input);
+            }
+            auto &atoms = gpu ? staged->atoms[0] : cpu_atoms[0];
+            auto &validation = gpu ? staged->atoms[1] : cpu_atoms[1];
+            auto &test = gpu ? staged->atoms[2] : cpu_atoms[2];
+            if (atoms.empty())
+                throw py::value_error("Nonlinear fitting requires training data");
+            const bool had_validation = !validation.empty();
             for (const auto &a : atoms)
             {
                 validate_potential_atoms(pot, a);
@@ -2395,15 +2448,6 @@ void bind_train(py::module_ &m)
                 if (a.size() == 0)
                     throw py::value_error("Test structures must contain atoms");
             }
-            GPSettings settings;
-            for (const auto &[key, value] : values)
-                settings.Modify(key, value);
-            TrainNonlinear trainer(settings);
-            if (fixed_core)
-                Training::validate_fixed_core(pot, *fixed_core);
-            const auto device = values.find("device");
-            if (device != values.end() && device->second != "cpu")
-                throw py::value_error("This Python training entry point supports CPU training");
             double loss = 0.;
             Training::WorkflowResult workflow;
             TrainNonlinear *active = &trainer;
@@ -2412,13 +2456,19 @@ void bind_train(py::module_ &m)
                 if (fixed_core)
                 {
                     atoms = Training::fixed_core_residuals(
-                        *fixed_core, atoms, trainer.hvp_fd_step(), trainer.hessian_fd_step());
+                        *fixed_core, atoms, trainer.hvp_fd_step(), trainer.hessian_fd_step(), trainer.curvature_fit_method());
                     validation = Training::fixed_core_residuals(
-                        *fixed_core, validation, trainer.hvp_fd_step(), trainer.hessian_fd_step());
+                        *fixed_core, validation, trainer.hvp_fd_step(), trainer.hessian_fd_step(), trainer.curvature_fit_method());
                     test = Training::fixed_core_residuals(*fixed_core, test, trainer.hvp_fd_step(),
-                                                          trainer.hessian_fd_step());
+                                                          trainer.hessian_fd_step(), trainer.curvature_fit_method());
                 }
-                std::vector<Neighborhoods> nbhs, valid_nbhs;
+                std::vector<Neighborhoods> cpu_nbhs, cpu_valid_nbhs;
+                auto &nbhs = gpu ? staged->neighbors[0] : cpu_nbhs;
+                auto &valid_nbhs = gpu ? staged->neighbors[1] : cpu_valid_nbhs;
+                if (gpu)
+                    staged->build_neighbors(pot.cutoff);
+                else
+                {
                 for (auto &a : atoms)
                 {
                     restore_python_training_fitness(a);
@@ -2436,23 +2486,59 @@ void bind_train(py::module_ &m)
                 for (auto &a : test)
                     if (!a.cartesian)
                         a.to_cartesian();
+                }
                 trainer.init(atoms, nbhs, &pot);
-                if (!validation.empty())
+                if (gpu)
+                    staged->release_role(0);
+                if (had_validation)
                 {
                     trainer.monit_valid_err = true;
                     trainer.init_valid(validation, valid_nbhs);
                 }
+                if (gpu)
+                    staged->release_role(1);
                 auto options = trainer.workflow_options;
                 options.validation_metric = trainer.CurrentSettings()["validation_metric"];
+                Training::DatasetMetricsEvaluator evaluate_test;
+                if (gpu)
+                {
+                    const auto preflight = [&trainer](Potentials::AnyPotential &model, const std::vector<Atoms> &data)
+                    {
+                        const size_t available = trainer.gpu_curvature_host_available_bytes();
+                        const size_t bound = Training::dataset_metrics_workspace_bound(model, data, available);
+                        trainer.PreflightGpuCurvatureHostWorkspace(bound);
+                        return available;
+                    };
+                    (void)preflight(pot, test);
+                    evaluate_test = [&trainer](Potentials::AnyPotential &model, const std::vector<Atoms> &data)
+                    {
+                        const size_t available = trainer.gpu_curvature_host_available_bytes();
+                        const size_t bound = Training::dataset_metrics_workspace_bound(model, data, available);
+                        trainer.PreflightGpuCurvatureHostWorkspace(bound);
+                        size_t peak = 0;
+                        auto metrics = Training::evaluate_dataset_metrics_bounded(model, data, available, &peak);
+                        trainer.PreflightGpuCurvatureHostWorkspace(peak);
+                        return metrics;
+                    };
+                }
                 workflow = Training::run_nonlinear_workflow(trainer, test, options,
-                                                            [](TrainNonlinear &current)
+                                                            [&](TrainNonlinear &current)
                                                             {
-                                                                current.TrainBFGS();
-                                                            });
+                                                                if (optimizer == "bfgs" || optimizer == "lbfgs")
+                                                                    current.TrainBFGS();
+                                                                else if (optimizer == "cg")
+                                                                    current.TrainCG();
+                                                                else if (optimizer == "sgd")
+                                                                    current.TrainSGD();
+                                                                else
+                                                                    current.TrainVarPro();
+                                                            }, evaluate_test);
                 if (workflow.final_trainer)
                     active = workflow.final_trainer.get();
                 Eigen::VectorXd gradient(pot.get_NL_coeffs_count());
                 active->AccumulateGard(loss, gradient);
+                if (active->properties->configured())
+                    active->properties->verify(pot, settings["save_to"], true, &test);
                 if (fixed_core)
                 {
                     if (hybrid_output.empty())
@@ -2472,7 +2558,7 @@ void bind_train(py::module_ &m)
             result["train_hvp_rms"] = active->emonitor.hvp_rms;
             result["train_hvp_loss"] = active->emonitor.loss_hvp;
             result["iterations"] = active->bfgs_accepted_iter;
-            if (!validation.empty() && !trainer.workflow_options.refit_train_valid)
+            if (had_validation && !trainer.workflow_options.refit_train_valid)
             {
                 result["valid_erms"] = active->emonitor_valid.erms;
                 result["valid_frms"] = active->emonitor_valid.frms;
@@ -2501,11 +2587,56 @@ void bind_train(py::module_ &m)
             result["regularization_candidates"] = candidates;
             if (fixed_core)
                 result["hybrid_file"] = hybrid_output;
+            py::dict execution;
+            execution["training_device"] = PythonGpuTraining::device_name(settings);
+            execution["curvature_method"] = trainer.CurrentSettings()["curvature_method"];
+            execution["test_metrics_device"] =
+                (workflow.test.energy_count || workflow.test.force_count ||
+                 workflow.test.stress_count)
+                    ? py::cast("cpu")
+                    : py::none();
+            execution["host_accounted_peak_bytes"] =
+                gpu ? trainer.gpu_hvp_host_workspace_peak_bytes() : 0;
+            execution["external_host_peak_bytes"] = gpu ? staged->peak_bytes() : 0;
+#ifdef IMRMLP_GPU
+            if (gpu)
+            {
+                const auto runtime = trainer.gpu_runtime_stats();
+                const auto memory = trainer.gpu_memory_stats();
+                py::dict counters;
+                counters["analytic_curvature_loss_calls"] = runtime.analytic_curvature_loss_calls;
+                counters["analytic_curvature_gradient_calls"] =
+                    runtime.analytic_curvature_gradient_calls;
+                counters["analytic_direction_upload_bytes"] = runtime.analytic_direction_upload_bytes;
+                counters["analytic_output_download_bytes"] = runtime.analytic_output_download_bytes;
+                counters["analytic_diagnostic_download_bytes"] = runtime.analytic_diagnostic_download_bytes;
+                counters["hvp_pair_loss_calls"] = runtime.hvp_pair_loss_calls;
+                counters["hvp_target_upload_bytes"] = runtime.hvp_target_upload_bytes;
+                counters["hvp_metric_download_bytes"] = runtime.hvp_metric_download_bytes;
+                counters["training_diagnostic_download_bytes"] =
+                    runtime.training_diagnostic_download_bytes;
+                counters["training_gradient_download_bytes"] =
+                    runtime.training_gradient_download_bytes;
+                counters["training_force_download_bytes"] = runtime.training_force_download_bytes;
+                counters["training_force_adjoint_upload_bytes"] =
+                    runtime.training_force_adjoint_upload_bytes;
+                execution["runtime"] = counters;
+                execution["device_peak_bytes"] = memory.training_peak_device_bytes;
+            }
+#endif
+            result["properties"] = active->properties->last_report.empty()
+                ? py::none()
+                : py::module_::import("json").attr("loads")(active->properties->last_report);
+            execution["property_evaluations"] = active->properties->evaluations;
+            result["execution"] = execution;
             return result;
         },
         py::arg("potential"), py::arg("training_set"), py::arg("validation_set"),
         py::arg("settings"), py::arg("test_set") = std::vector<Atoms>{},
-        py::arg("fixed_core") = nullptr, py::arg("hybrid_output") = "");
+        py::arg("fixed_core") = nullptr, py::arg("hybrid_output") = "",
+        py::arg("optimizer") = "bfgs", py::arg("property_json") = "",
+        py::arg("property_base") = ".", py::arg("property_states") = std::map<std::string, Atoms>{},
+        py::arg("source_file") = "", py::arg("core_source_file") = "");
 
     py::class_<TrainerLinearPotential>(m, "_LinearTrainer")
         .def(py::init<>())
@@ -3435,6 +3566,7 @@ PYBIND11_MODULE(_imrmlp, m)
     bind_neb(m);
     bind_dimer(m);
     bind_train(m);
+    bind_properties(m);
     bind_descriptors(m);
     bind_maxvol(m);
     bind_fps(m);

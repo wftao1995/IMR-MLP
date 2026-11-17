@@ -86,6 +86,7 @@ from .relax import Relaxation, RelaxResult
 from .neb import NEB, NEBResult
 from .dimer import Dimer, DimerResult
 from .train import LinearTrainer, TrainResult, NonlinearTrainer, NonlinearTrainResult
+from .properties import PropertyProblem, evaluate_properties, fit_properties
 from .al import (
     MaxVol,
     ActiveSelector,
@@ -143,6 +144,9 @@ __all__ = [
     "TrainResult",
     "NonlinearTrainer",
     "NonlinearTrainResult",
+    "PropertyProblem",
+    "evaluate_properties",
+    "fit_properties",
     # Active Learning
     "MaxVol",
     "ActiveSelector",

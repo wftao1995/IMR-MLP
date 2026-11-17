@@ -61,6 +61,12 @@ The input must contain initialized coefficients. Refinement-only mode requires
 `training_schedule single` and rejects random initialization and input
 perturbations. Do not combine `--linear-refit-only` with an optimization flag.
 
+In CUDA or HIP builds, `fit:device` can select GPU E/F/virial observation
+generation for ordinary `radial_mode=0` MTP. QR, SVD and objective verification
+remain on CPU. `fit:linear_refit_gpu_workspace_mib` sets the observation
+workspace reservation (default 64 MiB). Charge, HVP and full-Hessian GPU
+refinement are not supported.
+
 ## Choose coefficients to refit
 
 An affine block is a set of coefficients for which predictions are linear once

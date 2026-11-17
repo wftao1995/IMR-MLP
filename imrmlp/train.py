@@ -71,10 +71,12 @@ class NonlinearTrainResult(TrainResult):
     selected_l2_multiplier: Optional[float] = field(default=None, kw_only=True)
     regularization_candidates: List[Dict[str, float]] = field(default_factory=list, kw_only=True)
     hybrid_file: Optional[str] = field(default=None, kw_only=True)
+    properties: Optional[Dict[str, object]] = field(default=None, kw_only=True)
+    execution: Dict[str, object] = field(default_factory=dict, kw_only=True)
 
 
 class NonlinearTrainer:
-    """CPU L-BFGS fitting through the shared C++ TrainNonlinear engine.
+    """Nonlinear fitting through the shared C++ TrainNonlinear engine.
 
     ``trainable_groups`` freezes every coordinate outside the named groups.
     Extra settings use the same unprefixed keys as the CLI ``fit:`` section.
@@ -143,6 +145,8 @@ class NonlinearTrainer:
         test_set: Optional[List[Atoms]] = None,
         fixed_core=None,
         hybrid_output: Optional[str] = None,
+        properties=None,
+        optimizer: str = "bfgs",
     ) -> NonlinearTrainResult:
         """Fit train data and evaluate held-out test data only at the final model.
 
@@ -152,17 +156,27 @@ class NonlinearTrainer:
         MTP to copied residual labels, with an existing MTP or ZBL core held fixed.
         ``hybrid_output`` saves the complete composite (default: save_to + '.hybrid');
         ``potential`` and the training checkpoints retain the residual MTP.
+        ``optimizer`` selects bfgs (or lbfgs), cg, sgd or varpro.
         Optional L2 search settings
         use ``validation_metric`` and ``regularization_multipliers``.
         """
+        settings = self._settings.copy()
+        if (properties is not None or settings.get("properties")) and settings["save_to"] == "potential_fitted.mtp":
+            settings["save_to"] = "potential_fitted.gpm"
         result = _fit_nonlinear(
             potential.inner,
-            [a._impl for a in training_set],
-            [] if validation_set is None else [a._impl for a in validation_set],
-            self._settings,
-            [] if test_set is None else [a._impl for a in test_set],
+            (a._impl for a in training_set),
+            [] if validation_set is None else (a._impl for a in validation_set),
+            settings,
+            [] if test_set is None else (a._impl for a in test_set),
             None if fixed_core is None else fixed_core.inner,
             "" if hybrid_output is None else str(hybrid_output),
+            optimizer,
+            "" if properties is None else properties.to_json(),
+            "." if properties is None else properties.base_directory,
+            {} if properties is None else {key: value._impl for key, value in properties.states.items()},
+            getattr(potential, "potfile", ""),
+            getattr(fixed_core, "potfile", "") if fixed_core is not None else "",
         )
         return NonlinearTrainResult(**result)
 

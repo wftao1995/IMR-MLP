@@ -33,7 +33,8 @@ DISPLACEMENT = '''displacements:
 
 
 def prepare(tmp_path, order=2):
-    (tmp_path / 'index.map').write_text('H')  # Final newline is optional.
+    # The potential has two species; retain the missing-final-newline coverage.
+    (tmp_path / 'index.map').write_text('H\nHe')
     text = SUPERCELL + DISPLACEMENT
     (tmp_path / 'input.yaml').write_text(text)
     return [

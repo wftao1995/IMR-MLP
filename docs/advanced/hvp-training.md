@@ -12,8 +12,20 @@ Training can use a small number of coordinate Hessian–vector-product labels wi
 | `imrmlp trainmtp --do-lbfgs` / SGD / CG | Central force differences, reusing force parameter gradients; supports frozen radial or linear parameters |
 | `imrmlp trainnlpot --do-lbfgs` / SGD / CG | The same central force differences, for models with correct forces and force parameter gradients, including LES |
 
-HVP training through `trainnlpot` requires `fit:device cpu`. Conditional linear
-refinement can include the same HVP observations when the model exposes a
+For nonlinear training, `fit:curvature_method analytic` selects an analytical
+fixed-cell HVP and parameter gradient for ordinary MTP with `radial_mode=0`
+and supported radial bases. The default is `finite_difference`. The analytical
+route requires `linear_refit off`; `trainmtp` additionally requires
+`skip_preinit true`, `final_linear_refit false`, `linear_fit_bfgs false`, and
+`bfgs_rescale false`. Unsupported models and combinations fail explicitly.
+For `trainnlpot`, the analytical route also supports CUDA on ordinary MTP.
+The finite-difference route supports CUDA and HIP builds as well as CPU.
+
+GPU curvature training requires a single rank, `gpu_device_loss true`, and an
+ordinary `radial_mode=0` MTP without corrections, charge loss, Gauss–Newton
+preconditioning, or linear refinement. Set `fit:gpu_hvp_memory_mib` and
+`fit:gpu_hvp_host_memory_mib` to control device and host budgets. The dedicated
+`trainmtp` nonlinear curvature path uses CPU. Conditional linear refinement can include the same HVP observations when the model exposes a
 supported affine block; see [linear refinement](linear-refit.md).
 `trainmtp` rejects simultaneous `fit:lfit_eng_only true`; its E/F/S block-matrix export also does not support HVP.
 These combinations fail explicitly rather than silently ignoring enabled HVP terms.
@@ -25,7 +37,7 @@ Generic linear training uses `force_normalization = 1`, without an extra
 `force_weight` or `atomic_fitness` factor. HVP alone cannot identify a constant
 energy offset; include energy labels and weight when that offset is needed.
 Python `NonlinearTrainer` also accepts HVP-only positive weights, subject to the
-same CPU requirement and model-specific restrictions.
+same device and model-specific restrictions.
 
 ## Settings and weights
 

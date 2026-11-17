@@ -700,6 +700,8 @@ struct MTPGpuRuntimeStats
     std::uint64_t linear_score_download_bytes = 0;
     std::uint64_t linear_diagnostic_download_bytes = 0;
     std::uint64_t linear_candidate_download_bytes = 0;
+    std::uint64_t analytic_curvature_loss_calls = 0;
+    std::uint64_t analytic_curvature_gradient_calls = 0;
     std::uint64_t hvp_pair_loss_calls = 0;
     std::uint64_t hvp_target_upload_bytes = 0;
     std::uint64_t hvp_metric_download_bytes = 0;
@@ -933,6 +935,10 @@ class MTPGpuDirect
                                   const MTPGpuLinearHvpRequest &block,
                                   std::string *error = nullptr);
     bool prepare_loss(const MTPGpuLossRequest &request, std::string *error = nullptr);
+    bool prepare_analytic_curvature_loss(const MTPGpuBatchRequest &, const double *direction,
+                                         const double *target, size_t count, double weight,
+                                         MTPGpuHVPPairMetrics &, GpuCacheToken &,
+                                         std::string *error = nullptr);
     bool prepare_hvp_pair_loss(const MTPGpuHVPForcePairLossRequest &request,
                                MTPGpuHVPPairMetrics &metrics, GpuCacheToken &prepared_token,
                                std::string *error = nullptr);
@@ -943,6 +949,7 @@ class MTPGpuDirect
     bool compute_lammps(const MTPGpuComputeRequest &request, std::string *error = nullptr);
 
   private:
+    bool accumulate_analytic_curvature_gradient(const MTPGpuGradientRequest &, std::string *);
     struct AnalyticHvpOperation;
     bool compute_analytic_hvp_impl(const MTPGpuBatchRequest &geometry,
                                    const AnalyticHvpOperation &operation, std::string *error);

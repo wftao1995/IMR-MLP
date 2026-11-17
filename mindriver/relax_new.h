@@ -294,6 +294,12 @@ class FilterWhitening : public AnyModifier
 class RelaxationDrvV2 : public ConnectSettings
 {
   public:
+    bool quiet = false;
+    template <class T> void log_message(const T &message) const
+    {
+        if (!quiet)
+            Message(message);
+    }
     Potentials::AnyPotential *pot = nullptr;
     bool initialized = false;
     Atoms atom;

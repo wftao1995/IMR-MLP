@@ -30,8 +30,10 @@ void validate_fixed_core(AnyPotential &residual, AnyPotential &core)
 }
 
 std::vector<Atoms> fixed_core_residuals(AnyPotential &core, const std::vector<Atoms> &references,
-                                        double hvp_step, double hessian_step)
+                                        double hvp_step, double hessian_step,
+                                        const std::string &curvature_method)
 {
+    validate_curvature_method(curvature_method);
     struct Restore
     {
         AnyPotential &p;
@@ -84,6 +86,37 @@ std::vector<Atoms> fixed_core_residuals(AnyPotential &core, const std::vector<At
                 f.block<3, 1>(3 * i, 0) = frame.forces_[i].transpose();
             return f;
         };
+        if (curvature_method == "analytic")
+        {
+            if ((a.has_hvp() || a.have_hessian) &&
+                !core.supports_analytical_hessian_vector_product_for(a))
+                GPERROR("Analytical fixed-core curvature requires analytical core HVP prediction");
+            a.validate_hvp();
+            validate_hessian_fit_label(a);
+            Atoms geometry = curvature_geometry_copy(a);
+            Neighborhoods neighbors(geometry, core.cutoff);
+            const int dof = 3 * a.size();
+            Eigen::VectorXd direction = Eigen::VectorXd::Zero(dof), product;
+            auto subtract = [&](const Eigen::VectorXd &v, auto target)
+            {
+                core.applyHessianVectorProduct(geometry, neighbors, v, product);
+                if (product.size() != dof || !product.allFinite())
+                    GPERROR("Invalid analytical fixed-core curvature");
+                target -= product;
+            };
+            if (a.has_hvp())
+                for (int k = 0; k < a.hvp_directions_.cols(); ++k)
+                    subtract(a.hvp_directions_.col(k), a.hvp_targets_.col(k));
+            if (a.has_hessian())
+                for (int k = 0; k < dof; ++k)
+                {
+                    if (k)
+                        direction[k - 1] = 0.;
+                    direction[k] = 1.;
+                    subtract(direction, a.hessian_.col(k));
+                }
+            continue;
+        }
         if (a.has_hvp())
         {
             a.validate_hvp();

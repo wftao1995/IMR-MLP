@@ -286,6 +286,11 @@
               "source": "docs/advanced/hvp-training.md",
               "slug": "advanced/hvp-training",
               "render": true
+            },
+            {
+              "source": "docs/advanced/property-training.md",
+              "slug": "advanced/property-training",
+              "render": true
             }
           ]
         },

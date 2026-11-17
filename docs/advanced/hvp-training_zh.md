@@ -13,7 +13,17 @@
 | `imrmlp trainmtp --do-lbfgs` / SGD / CG | 通过中心力差分计算 HVP，复用力对参数的梯度；支持固定径向或线性参数 |
 | `imrmlp trainnlpot --do-lbfgs` / SGD / CG | 同样使用中心力差分；适用于已有正确力及力参数梯度的模型，包括 LES |
 
-`trainnlpot` 的 HVP 训练要求 `fit:device cpu`。模型提供受支持的仿射参数块时，
+非线性训练可设置 `fit:curvature_method analytic`，对支持的普通
+`radial_mode=0` MTP 使用固定晶胞解析 HVP 和参数梯度；默认值为
+`finite_difference`。解析路径要求 `linear_refit off`；`trainmtp` 还要求
+`skip_preinit true`、`final_linear_refit false`、`linear_fit_bfgs false` 和
+`bfgs_rescale false`。不支持的模型或组合会报错。`trainnlpot` 的解析路径支持 CPU 和 CUDA；
+有限差分路径还支持 HIP 构建。
+
+GPU 曲率训练要求单 MPI rank、`gpu_device_loss true` 和无修正的普通
+`radial_mode=0` MTP，不能同时启用电荷损失、Gauss–Newton 预条件或线性精修。
+`fit:gpu_hvp_memory_mib` 和 `fit:gpu_hvp_host_memory_mib` 分别控制显存和主机内存预算。
+`trainmtp` 的非线性曲率路径使用 CPU。模型提供受支持的仿射参数块时，
 条件线性精修也可包含相同 HVP 观测，见[线性精修](linear-refit_zh.md)。
 `trainmtp` 不允许同时使用 `fit:lfit_eng_only true`，其 E/F/S 分块矩阵导出也不支持 HVP。
 这些组合会报错，不会忽略启用的 HVP 项。
@@ -22,7 +32,7 @@
 包括 `descriptor_linear`。普通 MTP 仍使用 `trainmtp --linear-fit`。
 通用线性训练的 `force_normalization` 为 1，不额外乘 `force_weight` 或 `atomic_fitness`。
 只用 HVP 无法识别常数能量偏置；需要能量标签时应同时开启能量权重。
-Python `NonlinearTrainer` 也允许仅 HVP 的正权重，仍须使用 CPU 并遵守所选模型的限制。
+Python `NonlinearTrainer` 也允许仅 HVP 的正权重，也遵守相同的设备与模型限制。
 
 ## 配置与权重
 

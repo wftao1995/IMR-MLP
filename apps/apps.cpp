@@ -70,6 +70,8 @@ std::map<std::string, std::pair<std::function<int(int, char *[])>, std::string>>
     REG_COMMAND(remove_duplicate_structures,
                 "Remove duplicate structures based on symmetry equivalance"),
     REG_COMMAND(trainmtp, "Train MTP potential using reference data"),
+    REG_COMMAND(fit_properties, "Fit physical properties with explicit performance constraints"),
+    REG_COMMAND(eval_properties, "Evaluate fixed and relaxed physical properties"),
     REG_COMMAND(trainnlpot, "Train general nonlinear potential using reference data"),
     REG_COMMAND(train_linear,
                 "Train linear descriptor-based potential using least-squares regression"),

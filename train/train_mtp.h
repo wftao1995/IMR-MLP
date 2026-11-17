@@ -14,6 +14,7 @@
 #include <unsupported/Eigen/CXX11/Tensor>
 #ifndef IMRMLP_TRAIN_MTP
 #define IMRMLP_TRAIN_MTP
+#include "property_training.h"
 
 #include "potentials/potential_mtp.h"
 #include "libalglib/optimization.h"
@@ -198,6 +199,7 @@ class Trainer_MTP : public ConnectSettings
     double reg_L2 = 1e-10; // L2, @todo: rename to reg_L2
     double reg_L1 = 0;     // L1
     Training::HVPFitSettings hvp_fit;
+    std::string curvature_method = "finite_difference";
     double weight_hessian = 0;
     double weight_hessian_power = 0.0;
     double hessian_fd_step = 1e-4;
@@ -242,6 +244,7 @@ class Trainer_MTP : public ConnectSettings
     double bfgs_step_tol = 1e-3;
     int bfgs_m = 5;
     bool bfgs_rescale_final = false;
+    bool final_linear_refit = true;
     LBFGSpp::LBFGSParam<double> lbfgs_param;
 
     void allocate();
@@ -272,6 +275,11 @@ class Trainer_MTP : public ConnectSettings
     void RefitBFGS(const char *reason);
 
   public:
+    std::shared_ptr<Training::PropertyTrainingObjective> properties =
+        std::make_shared<Training::PropertyTrainingObjective>();
+    std::string validation_metric = "force";
+    void ConsiderPropertyValidation();
+    void SelectPropertyValidation();
     void SaveCheckpoint(const std::string &, bool enabled = true);
 
     bool UsesGpu() const

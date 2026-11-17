@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 #include "linear_refit.h"
+#include "property_training.h"
+#include "collective_error.h"
 #include "conditional_linear.h"
 #include "potentials/potential_mtp_LES.h"
 #include "utils/comm.h"
@@ -342,6 +344,109 @@ void compress(Eigen::MatrixXd &factor, const Eigen::MatrixXd &rows)
     factor = qr.matrixQR().topRows(p).template triangularView<Eigen::Upper>();
 }
 
+// Keep the original complete-model residual and all weighting in the
+// consumer. The GPU visitor supplies only raw selected native columns.
+void assemble_gpu_refit(PotMTP &potential, const Adapter &adapter, const std::vector<Atoms> &data,
+                        std::vector<Neighborhoods> &neighbors, const EFSFitWeights &weights,
+                        const LinearRefitSettings &settings, double configs,
+                        Eigen::MatrixXd &factor, double &rows, LinearRefitResult &result)
+{
+    const int n = adapter.n;
+    std::vector<int> native_columns;
+    for (int index : adapter.affine.indices)
+    {
+        const int native = index - potential.radial_coeff_size;
+        if (native < 0 || native >= potential.lin_coeff_size)
+            GPERROR("GPU refit selected a non-native linear parameter");
+        native_columns.push_back(native);
+    }
+    std::vector<std::array<bool, 3>> requested(data.size());
+    for (size_t k = 0; k < data.size(); ++k)
+    {
+        if (data[k].size() == 0)
+            continue;
+        const auto w = all_row_weights(data[k], weights, settings);
+        rows += (w.array() > 0.).count();
+        requested[k] = {w[0] > 0., (w.segment(1, 3 * data[k].size()).array() > 0.).any(),
+                        (w.tail(9).array() > 0.).any()};
+    }
+
+    struct Frame
+    {
+        size_t index;
+        Eigen::VectorXd weights, residual;
+    };
+
+    std::vector<Frame> frames;
+    Eigen::MatrixXd buffer(n + 1, n + 1);
+    int used = 0;
+    auto flush = [&]
+    {
+        if (used)
+        {
+            compress(factor, buffer.topRows(used));
+            used = 0;
+        }
+    };
+    Training::visit_gpu_linear_efs(
+        potential, data, requested, native_columns, settings.observations,
+        result.observation_statistics,
+        [&](std::span<const size_t> indices)
+        {
+            frames.clear();
+            frames.reserve(indices.size());
+            const auto start = Clock::now();
+            for (size_t k : indices)
+            {
+                auto prediction = data[k];
+                potential.getEFS(prediction, neighbors[k]);
+                // This is the complete input model, including all fixed
+                // contributions, never a selected-basis reconstruction.
+                Eigen::VectorXd residual = all_reference_values(data[k], settings) -
+                                           all_observations(potential, prediction, settings);
+                if (!residual.allFinite())
+                    GPERROR("Non-finite linear refit reference or input prediction");
+                frames.push_back(
+                    {k, all_row_weights(data[k], weights, settings), std::move(residual)});
+            }
+            result.cpu_anchor_seconds += elapsed(start);
+        },
+        [&](const Training::LinearEFSObservationBlock &block)
+        {
+            for (size_t r = 0; r < block.rows.size(); ++r)
+            {
+                const auto &row = block.rows[r];
+                const auto frame = std::find_if(frames.begin(), frames.end(),
+                                                [&](const Frame &f)
+                                                {
+                                                    return f.index == row.configuration;
+                                                });
+                if (frame == frames.end())
+                    GPERROR("GPU refit row is outside its active chunk");
+                const int index = row.channel == 0 ? 0
+                                  : row.channel == 1
+                                      ? 1 + 3 * row.atom + row.component
+                                      : 1 + 3 * data[row.configuration].size() + row.component;
+                const double weight = frame->weights[index];
+                if (weight == 0.)
+                    continue;
+                Eigen::Map<const Eigen::VectorXd> basis(block.values.data() + r * n, n);
+                if (!basis.allFinite())
+                    GPERROR("Non-finite GPU linear refit basis");
+                const double scale = std::sqrt(weight / configs);
+                buffer.row(used).head(n) = scale * basis.transpose();
+                buffer(used, n) = scale * frame->residual[index];
+                result.data_before += buffer(used, n) * buffer(used, n);
+                if (++used == buffer.rows())
+                    flush();
+            }
+        },
+        &neighbors);
+    const auto start = Clock::now();
+    flush();
+    result.observation_statistics.accumulation_seconds += elapsed(start);
+}
+
 int rank(const Eigen::VectorXd &s, double relative, double absolute)
 {
     if (s.size() == 0)
@@ -384,6 +489,20 @@ void report(const LinearRefitSettings &s, const LinearRefitResult &r, double con
         << ",\n\"solve_seconds\":" << r.solve_seconds
         << ",\n\"verification_seconds\":" << r.verification_seconds;
     out << ",\n\"charge_before\":" << r.charge_before << ",\n\"charge_after\":" << r.charge_after;
+    const auto &gpu = r.observation_statistics;
+    out << ",\n\"observation_backend\":" << std::quoted(r.observation_backend)
+        << ",\n\"solve_backend\":\"cpu/qr_svd\""
+        << ",\n\"verification_backend\":\"cpu-direct\""
+        << ",\n\"cpu_anchor_seconds\":" << r.cpu_anchor_seconds
+        << ",\n\"observation_statistics\":{\"initialize_seconds\":" << gpu.gpu_initialize_seconds
+        << ",\"neighborhoods_seconds\":" << gpu.neighborhoods_seconds
+        << ",\"forward_seconds\":" << gpu.gpu_forward_seconds
+        << ",\"observations_seconds\":" << gpu.gpu_observation_seconds
+        << ",\"cpu_consumer_seconds\":" << gpu.accumulation_seconds
+        << ",\"tracked_device_bytes\":" << gpu.tracked_device_bytes
+        << ",\"observation_workspace_bytes\":" << gpu.observation_workspace_bytes
+        << ",\"batches\":" << gpu.batches << ",\"observation_blocks\":" << gpu.observation_blocks
+        << ",\"download_bytes\":" << gpu.download_bytes << '}';
     out << ",\n\"blocks\":[";
     for (size_t i = 0; i < r.blocks.size(); ++i)
     {
@@ -422,6 +541,14 @@ LinearRefitResult linear_refit(Potentials::AnyPotential &p, std::vector<Atoms> &
     std::unique_ptr<Adapter> adapter;
     try
     {
+        settings.observations.validate();
+        if (settings.observations.device != "cpu")
+        {
+            if (typeid(p) != typeid(PotMTP) || static_cast<PotMTP &>(p).radial_mode != 0)
+                GPERROR("GPU linear refit requires ordinary PotMTP with radial_mode=0");
+            if (settings.hvp.weight || settings.hessian.weight || settings.charge_weight)
+                GPERROR("GPU linear refit supports E/F/S observations only");
+        }
         if (settings.solver != "qr_svd")
             GPERROR("Unknown linear refit solver");
         if (!std::isfinite(settings.rtol) || settings.rtol < 0. || settings.rtol >= 1. ||
@@ -466,6 +593,7 @@ LinearRefitResult linear_refit(Potentials::AnyPotential &p, std::vector<Atoms> &
                                              a.sog->kernel_count());
     LinearRefitResult result;
     result.parameters = n;
+    result.observation_backend = settings.observations.device == "dcu" ? "hip" : settings.observations.device;
     result.delta = Eigen::VectorXd::Zero(n);
     result.parameter_indices = a.affine.indices;
     result.blocks = a.affine.blocks;
@@ -486,6 +614,10 @@ LinearRefitResult linear_refit(Potentials::AnyPotential &p, std::vector<Atoms> &
     {
         result.l2 = a.regularization(penalty_weight);
         result.penalty_before = penalty();
+        if (settings.observations.device != "cpu")
+            assemble_gpu_refit(static_cast<PotMTP &>(p), a, data, nbhs, weights, settings, configs,
+                               factor, rows, result);
+        else
         for (size_t k = 0; k < data.size(); ++k)
         {
             if (data[k].size() == 0)
@@ -517,6 +649,30 @@ LinearRefitResult linear_refit(Potentials::AnyPotential &p, std::vector<Atoms> &
         error = e.what();
     }
     collective_error(error);
+    if (settings.properties && settings.properties->active())
+    {
+        Eigen::MatrixXd buffer(n + 1, n + 1);
+        int used = 0;
+        settings.properties->visit_rows(p, a.affine.indices,
+            [&](const Eigen::VectorXd &row, double residual)
+            {
+                buffer.row(used).head(n) = row.transpose();
+                buffer(used, n) = residual;
+                result.data_before += residual * residual;
+                rows += 1;
+                if (++used == buffer.rows())
+                {
+                    compress(factor, buffer);
+                    used = 0;
+                }
+            });
+        Training::collective_try(
+            [&]
+            {
+                if (mpi.rank == 0 && used)
+                    compress(factor, buffer.topRows(used));
+            });
+    }
     result.data_before = global_sum(result.data_before);
     result.charge_before = global_sum(result.charge_before);
     rows = global_sum(rows);
@@ -694,6 +850,20 @@ LinearRefitResult linear_refit(Potentials::AnyPotential &p, std::vector<Atoms> &
         a.set(original);
         throw;
     }
+    if (settings.properties && settings.properties->active())
+    {
+        try
+        {
+            const double property_loss = settings.properties->evaluate(p);
+            if (mpi.rank == 0)
+                result.data_after += property_loss;
+        }
+        catch (...)
+        {
+            a.set(original);
+            throw;
+        }
+    }
     result.data_after = global_sum(result.data_after);
     result.charge_after = global_sum(result.charge_after);
     result.after = result.data_after + result.penalty_after;
@@ -702,7 +872,8 @@ LinearRefitResult linear_refit(Potentials::AnyPotential &p, std::vector<Atoms> &
         std::abs(result.after - result.predicted) > tolerance)
     {
         a.set(original);
-        GPERROR("Linear refit rejected: full objective increased or disagrees with design matrix");
+        GPERROR(fmt::format("Linear refit rejected: objective before={}, after={}, predicted={}, tolerance={}",
+                            result.before, result.after, result.predicted, tolerance));
     }
     result.verification_seconds = elapsed(start);
     if (mpi.rank == 0)

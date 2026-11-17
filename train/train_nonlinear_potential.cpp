@@ -7,6 +7,8 @@
 #include "conditional_linear_persistence.h"
 #include "collective_error.h"
 #include "gn_diagonal.h"
+#include "gpu_validation_storage.h"
+#include "gpu_validation_fingerprint.h"
 #include "potentials/potential_mtp_LES.h"
 #include "potentials/potential_mtp_m.h"
 #include "tools/tools.h"
@@ -51,6 +53,95 @@ bool supports_mtp_energy_only(const Potentials::AnyPotential &potential)
            type == typeid(PotMTP_M<m_model_nn1>) || type == typeid(PotMTP_M<m_model_nn2>);
 }
 
+size_t hvp_add(size_t a, size_t b)
+{
+    if (b > std::numeric_limits<size_t>::max() - a)
+        GPERROR("GPU HVP workspace size overflow");
+    return a + b;
+}
+
+size_t hvp_mul(size_t a, size_t b)
+{
+    if (a && b > std::numeric_limits<size_t>::max() / a)
+        GPERROR("GPU HVP workspace size overflow");
+    return a * b;
+}
+
+size_t hvp_mib(int value)
+{
+    if (value <= 0)
+        GPERROR("GPU HVP memory budgets must be positive");
+    return hvp_mul(size_t(value), size_t{1} << 20);
+}
+
+void require_hvp_geometry(const Atoms &a)
+{
+    if (!a.cartesian || a.pos_.empty() ||
+        a.pos_.size() > size_t(std::numeric_limits<int>::max() / 6) ||
+        a.chemmap_.size() != size_t(a.size()) || !a.cell_.allFinite() || a.have_ghost ||
+        a.nghost_ != 0 || !a.map_ghost_.empty() || (a.nlocal_ != 0 && a.nlocal_ != a.size()))
+        GPERROR("GPU curvature training requires complete Cartesian structures without ghosts");
+    if (!a.is_nonperiodic() &&
+        (!std::isfinite(a.cell_.determinant()) || std::abs(a.cell_.determinant()) <= 1e-14))
+        GPERROR("GPU curvature training requires a nonsingular periodic cell");
+    for (const auto &p : a.pos_)
+        if (!p.allFinite())
+            GPERROR("GPU curvature training requires finite positions");
+}
+
+size_t hvp_geometry_bytes(size_t n)
+{
+    size_t per_atom = sizeof(Eigen::Vector3d) + sizeof(int);
+#ifdef _ENABLE_FORCE_ONLY_PREDICTION_
+    per_atom += sizeof(Eigen::Vector3d);
+#endif
+    return hvp_add(sizeof(Atoms), hvp_mul(n, per_atom));
+}
+
+// The adapter consumes the supplied vectors and topology, but derives types
+// and distances from them. Reject inconsistent custom metadata explicitly.
+void require_gpu_validation_neighbors(const std::vector<Atoms> &atoms,
+                                      const std::vector<Neighborhoods> &neighbors)
+{
+    if (atoms.size() != neighbors.size() || atoms.size() > size_t(std::numeric_limits<int>::max()))
+        GPERROR("GPU validation structure/neighborhood counts are invalid");
+    for (size_t i = 0; i < atoms.size(); ++i)
+    {
+        const auto &a = atoms[i];
+        if (a.pos_.size() > size_t(std::numeric_limits<int>::max() / 6))
+            GPERROR("GPU validation structure exceeds integer indexing");
+        if (neighbors[i].size() != a.size())
+            GPERROR("GPU validation neighborhood shape differs");
+        if (a.pos_.empty())
+            continue;
+        require_hvp_geometry(a);
+        if (a.has_forces() && a.forces_.size() != a.pos_.size())
+            GPERROR("GPU validation force label shape differs");
+        for (int j = 0; j < a.size(); ++j)
+        {
+            const auto &site = neighbors[i][j];
+            if (site.nbhcount_ < 0 || site.indices_.size() != size_t(site.nbhcount_) ||
+                site.chemmap_.size() != size_t(site.nbhcount_) ||
+                site.pos_.size() != size_t(site.nbhcount_) ||
+                site.distances_.size() != size_t(site.nbhcount_) ||
+                site.centertype != a.chemmap_[j])
+                GPERROR("GPU validation neighborhood arrays/types are inconsistent");
+            for (int k = 0; k < site.nbhcount_; ++k)
+            {
+                const int index = site.indices_[k];
+                if (index < 0 || index >= a.size() || site.chemmap_[k] != a.chemmap_[index] ||
+                    !site.pos_[k].allFinite() || !std::isfinite(site.distances_[k]))
+                    GPERROR("GPU validation neighbor index/type/vector is inconsistent");
+                const double distance = site.pos_[k].norm();
+                if (!std::isfinite(distance) ||
+                    std::abs(site.distances_[k] - distance) >
+                        128 * std::numeric_limits<double>::epsilon() * std::max(1., distance))
+                    GPERROR("GPU validation neighbor distance differs from its displacement");
+            }
+        }
+    }
+}
+
 struct ValidationDeferral
 {
     bool &flag;
@@ -68,6 +159,18 @@ struct ValidationDeferral
 };
 
 #ifdef IMRMLP_GPU
+struct GpuValidationFailureGuard
+{
+    std::unique_ptr<Potentials::MTPGpuEvaluator> &evaluator;
+    int exceptions = std::uncaught_exceptions();
+
+    ~GpuValidationFailureGuard()
+    {
+        if (std::uncaught_exceptions() > exceptions && evaluator)
+            evaluator->context().invalidate_training_state();
+    }
+};
+
 int gpu_local_rank()
 {
     const char *names[] = {"OMPI_COMM_WORLD_LOCAL_RANK",
@@ -196,6 +299,17 @@ void TrainNonlinear::ApplySettings(const GPSettings &settings, const std::set<st
 
 void TrainNonlinear::InitSettings()
 {
+    Connect(properties->file, "properties");
+    Connect(properties->weight, "property_weight");
+    Connect(properties->report, "property_report");
+    Connect(properties->sampling, "property_sampling");
+    Connect(properties->groups_per_update, "property_groups_per_update");
+    Connect(properties->sampling_seed, "property_seed");
+    Connect(properties->retries, "property_retries");
+    Connect(properties->validation_mode, "validation_objective");
+    Connect(properties->validation_efs_scale, "validation_efs_scale");
+    Connect(properties->validation_efs_weight, "validation_efs_weight");
+    Connect(properties->validation_property_weight, "validation_property_weight");
     auto unsupported = [&](auto &value, const char *name)
     {
         auto binding = Connect(value, name, "Unsupported by generic nonlinear training");
@@ -237,6 +351,8 @@ void TrainNonlinear::InitSettings()
     Connect(gpu_batch_atoms, "gpu_batch_atoms");
     Connect(gpu_batch_structures, "gpu_batch_structures");
     Connect(gpu_memory_fraction, "gpu_memory_fraction");
+    Connect(gpu_hvp_memory_mib, "gpu_hvp_memory_mib");
+    Connect(gpu_hvp_host_memory_mib, "gpu_hvp_host_memory_mib");
     Connect(gpu_device_loss, "gpu_device_loss");
     Connect(gpu_deterministic_reduction, "gpu_deterministic_reduction");
     Connect(gpu_radial_parameter_tile, "gpu_radial_parameter_tile");
@@ -253,6 +369,8 @@ void TrainNonlinear::InitSettings()
     Connect(hvp_fit.weight, "hvp_weight");
     Connect(hvp_fit.power, "hvp_pow");
     Connect(hvp_fit.step, "hvp_fd_step");
+    Connect(curvature_method, "curvature_method",
+            "finite_difference or analytic for nonlinear curvature fitting");
     Connect(weight_eng, "energy_weight");
     Connect(weight_force, "force_weight");
     Connect(weight_stress, "stress_weight");
@@ -312,6 +430,7 @@ void TrainNonlinear::InitSettings()
     Connect(linear_refit_settings.mode, "linear_refit");
     Connect(linear_refit_settings.solver, "linear_refit_solver");
     Connect(linear_refit_settings.report, "linear_refit_report");
+    Connect(linear_refit_gpu_workspace_mib, "linear_refit_gpu_workspace_mib");
     Connect(linear_refit_settings.rtol, "linear_refit_rtol");
     Connect(linear_refit_settings.atol, "linear_refit_atol");
     Connect(linear_refit_settings.acceptance_tolerance, "linear_refit_tolerance");
@@ -385,434 +504,950 @@ double TrainNonlinear::total_charge_target(const Atoms &atom) const
 /**
  * Distribute training set into each mpi processor core
  * **/
+void TrainNonlinear::ValidateGpuCurvatureSettings(bool initializing) const
+{
+    (void)initializing;
+#ifdef IMRMLP_GPU
+    if (!initializing && gpu_evaluator_ && !GpuCurvatureMode() &&
+        gpu_evaluator_->context().memory_stats().training_memory_budget_bytes != 0)
+    {
+        gpu_evaluator_->context().invalidate_training_state();
+        GPERROR(
+            "Changing an initialized GPU HVP trainer to another execution mode requires init again");
+    }
+#endif
+    if (training_device == "cpu")
+        return;
+    if (!MLIPCore::GpuDirect::valid_device(training_device) ||
+        !MLIPCore::GpuDirect::device_supported(training_device))
+        GPERROR("GPU curvature training requested an unavailable backend");
+    hvp_fit.validate();
+    validate_hessian_settings(hessian_fit);
+    if (!GpuCurvatureMode())
+        return;
+    if (!gpu_device_loss)
+        GPERROR("GPU curvature training requires gpu_device_loss=true");
+    if (mpi.size != 1)
+        GPERROR("GPU curvature training requires a single MPI rank");
+    if (curvature_precondition != "none")
+        GPERROR("GPU curvature training does not support gn_diag");
+    if (linear_refit_settings.mode != "off")
+        GPERROR("GPU curvature training does not support linear refit");
+    if (weight_charge != 0.)
+        GPERROR("GPU curvature training does not support charge objectives");
+    if (objective_convention != "legacy" || l2_reference != "native")
+        GPERROR("GPU curvature training requires the legacy/native objective");
+    if (!(gpu_memory_fraction > 0. && gpu_memory_fraction <= 1.) ||
+        !std::isfinite(gpu_memory_fraction))
+        GPERROR("GPU HVP memory fraction must be in (0, 1]");
+    (void)hvp_mib(gpu_hvp_memory_mib);
+    (void)hvp_mib(gpu_hvp_host_memory_mib);
+    if (gpu_batch_atoms < 0 || gpu_batch_structures < 0 || gpu_radial_parameter_tile <= 0)
+        GPERROR("GPU HVP batch/reduction limits are invalid");
+    if (p_pot)
+    {
+        if (typeid(*p_pot) != typeid(Potentials::PotMTP))
+            GPERROR("GPU curvature training requires an ordinary PotMTP");
+        const auto &mtp = static_cast<const Potentials::PotMTP &>(*p_pot);
+        if (mtp.radial_mode != 0 || mtp.hc_correction || mtp.rR_correction || mtp.add_efs ||
+            !std::isfinite(mtp.cutoff) || mtp.cutoff <= 0.)
+            GPERROR(
+                "GPU curvature training requires ordinary radial_mode=0 MTP without corrections");
+#ifdef IMRMLP_GPU
+        if (!initializing && gpu_evaluator_ &&
+            gpu_evaluator_->context().memory_stats().training_memory_budget_bytes != 0 &&
+            Training::gpu_validation_model_fingerprint(mtp) != gpu_hvp_model_fingerprint_)
+            GPERROR("GPU HVP model definition changed; call init again");
+#endif
+    }
+}
+
+void TrainNonlinear::ValidateGpuValidationLabels(const std::vector<Atoms> &atoms) const
+{
+    ValidateGpuCurvatureSettings();
+    if (training_device == "cpu")
+        return;
+    hvp_fit.validate();
+    validate_hessian_settings(hessian_fit);
+    for (const auto &a : atoms)
+    {
+        if (a.pos_.size() > size_t(std::numeric_limits<int>::max() / 6) ||
+            a.hvp_directions_.cols() > std::numeric_limits<int>::max())
+            GPERROR("GPU validation label dimensions exceed integer range");
+        a.validate_hvp();
+        validate_hessian_label(a);
+        (void)hvp_fit.observation_weight(a, 1.);
+        (void)Training::hessian_observation_weight(a, hessian_fit, 1.);
+    }
+}
+
+size_t TrainNonlinear::GpuTrainingOwnedBytes() const
+{
+    return hvp_add(hvp_add(Training::gpu_validation_atoms_bytes(training_set_),
+                           Training::gpu_validation_atoms_bytes(efs_set_)),
+                   Training::gpu_validation_neighbors_bytes(trainint_set_nbhs_));
+}
+
+size_t TrainNonlinear::GpuCurvatureParameterBytes(size_t native, size_t full, size_t frames) const
+{
+    // The established objective/rollback/gradient reserve is distinct from
+    // optimizer and host-model state. Keep actual retained excess capacities.
+    size_t bytes = hvp_mul(hvp_add(hvp_mul(native, 8), hvp_mul(full, 2)), sizeof(double));
+    bytes = hvp_add(bytes, hvp_mul(frames, 4 * sizeof(int)));
+    bytes = hvp_add(bytes, hvp_mul(train_set_inds_aligned.capacity(), sizeof(int)));
+    bytes = hvp_add(bytes, 4096);
+    if (validation_coefficients_.capacity() > native)
+        bytes =
+            hvp_add(bytes, hvp_mul(validation_coefficients_.capacity() - native, sizeof(double)));
+    for (const auto *gradient : {&loss_gard, &pgard})
+    {
+        if (gradient->size() < 0)
+            GPERROR("GPU curvature gradient dimension is invalid");
+        if (size_t(gradient->size()) > native)
+            bytes = hvp_add(bytes, hvp_mul(size_t(gradient->size()) - native, sizeof(double)));
+    }
+    return bytes;
+}
+
+void TrainNonlinear::ValidateGpuCurvatureRequest(const Potentials::AnyPotential &potential) const
+{
+    Training::validate_curvature_method(curvature_method);
+    std::string device = training_device;
+    std::transform(device.begin(), device.end(), device.begin(),
+                   [](unsigned char c)
+                   {
+                       return static_cast<char>(std::tolower(c));
+                   });
+    device = MLIPCore::GpuDirect::canonical_device(device);
+    if (curvature_method == "analytic" &&
+        (device != "cuda" || !potential.supports_analytical_hvp_parameter_gradient()))
+        GPERROR("Analytical GPU curvature requires CUDA and an analytical MTP parameter pullback");
+    if (!MLIPCore::GpuDirect::valid_device(device) ||
+        !MLIPCore::GpuDirect::device_supported(device))
+        GPERROR("GPU curvature training requested an unavailable backend");
+    hvp_fit.validate();
+    validate_hessian_settings(hessian_fit);
+    ValidateCurvatureSettings();
+    if (device == "cpu" || !(hvp_fit.weight > 0. || hessian_fit.weight > 0.))
+        GPERROR("GPU curvature request requires a GPU backend and positive HVP or Hessian weight");
+    if (validation_interval < 1)
+        GPERROR("fit:validation_interval must be positive");
+    if (!gpu_device_loss || mpi.size != 1 || curvature_precondition != "none" ||
+        linear_refit_settings.mode != "off" || weight_charge != 0. ||
+        objective_convention != "legacy" || l2_reference != "native")
+        GPERROR(
+            "GPU curvature training requires device loss, one rank, legacy/native objective, and no charge, gn_diag or linear refit");
+    if (!(gpu_memory_fraction > 0. && gpu_memory_fraction <= 1.) ||
+        !std::isfinite(gpu_memory_fraction) || gpu_batch_atoms < 0 || gpu_batch_structures < 0 ||
+        gpu_radial_parameter_tile <= 0)
+        GPERROR("GPU curvature memory/batch/reduction settings are invalid");
+    (void)hvp_mib(gpu_hvp_memory_mib);
+    (void)gpu_curvature_host_budget_bytes();
+    if (linear_refit_gpu_workspace_mib <= 0 ||
+        size_t(linear_refit_gpu_workspace_mib) > (std::numeric_limits<size_t>::max() >> 20))
+        GPERROR("fit:linear_refit_gpu_workspace_mib must be positive and fit in size_t bytes");
+    if (typeid(potential) != typeid(Potentials::PotMTP))
+        GPERROR("GPU curvature training requires an ordinary PotMTP");
+    const auto &mtp = static_cast<const Potentials::PotMTP &>(potential);
+    if (mtp.radial_mode != 0 || mtp.hc_correction || mtp.rR_correction || mtp.add_efs ||
+        !std::isfinite(mtp.cutoff) || mtp.cutoff <= 0.)
+        GPERROR("GPU curvature training requires ordinary radial_mode=0 MTP without corrections");
+    if (potential.get_NL_coeffs_count() <= 0)
+        GPERROR("GPU curvature parameter dimensions are invalid");
+}
+
+size_t TrainNonlinear::gpu_curvature_host_budget_bytes() const
+{
+    return hvp_mib(gpu_hvp_host_memory_mib);
+}
+
+size_t TrainNonlinear::GpuCurvatureExternalHostBaseBytes() const
+{
+    // A fresh binding can reserve its snapshots without initializing the model
+    // or a device. A failed late init, however, still owns staged references.
+    if (!gpu_curvature_ready_ && !gpu_curvature_init_required_)
+        return 0;
+    if (gpu_curvature_ready_)
+    {
+        RequireCurrentParameterLayout();
+        if (training_set_.size() != train_set_size || trainint_set_nbhs_.size() != train_set_size ||
+            train_set_size_all != train_set_size)
+            GPERROR("GPU curvature training dataset size changed; call init again");
+    }
+    if (n_relax_coeffs < 0)
+        GPERROR("GPU curvature parameter dimensions are invalid");
+    size_t full = size_t(n_relax_coeffs), retained = 0;
+#ifdef IMRMLP_GPU
+    if (gpu_evaluator_)
+    {
+        if (gpu_evaluator_->full_gradient_count() < 0)
+            GPERROR("GPU curvature full gradient dimension is invalid");
+        full = size_t(gpu_evaluator_->full_gradient_count());
+    }
+    // External work does not retire the last training/validation packed batch.
+    retained = GpuCurvatureRetainedHostBytes(true);
+#endif
+    size_t bytes = GpuCurvatureParameterBytes(size_t(n_relax_coeffs), full, training_set_.size());
+    bytes = hvp_add(bytes, GpuTrainingOwnedBytes());
+    bytes = hvp_add(bytes, Training::gpu_validation_atoms_bytes(valid_set_));
+    bytes = hvp_add(bytes, Training::gpu_validation_atoms_bytes(efs_valid_set_));
+    bytes = hvp_add(bytes, Training::gpu_validation_neighbors_bytes(valid_set_nbhs_));
+    return hvp_add(bytes, retained);
+}
+
+void TrainNonlinear::SetGpuCurvatureExternalHostBytes(size_t bytes)
+{
+    const size_t cap = gpu_curvature_host_budget_bytes();
+    const size_t total = hvp_add(GpuCurvatureExternalHostBaseBytes(), bytes);
+    if (total > cap)
+        GPERROR("External GPU curvature host owners exceed the shared host budget");
+    // Commit only after all arithmetic and ownership checks succeed.
+    gpu_curvature_external_host_bytes_ = bytes;
+    if (gpu_hvp_host_budget_bytes_ != cap)
+        gpu_hvp_host_workspace_peak_bytes_ = 0;
+    gpu_hvp_host_budget_bytes_ = cap;
+    gpu_hvp_host_workspace_peak_bytes_ = std::max(gpu_hvp_host_workspace_peak_bytes_, total);
+}
+
+size_t TrainNonlinear::gpu_curvature_host_available_bytes() const
+{
+    const size_t cap = gpu_curvature_host_budget_bytes();
+    const size_t total =
+        hvp_add(GpuCurvatureExternalHostBaseBytes(), gpu_curvature_external_host_bytes_);
+    if (total > cap)
+        GPERROR("GPU curvature retained host owners exceed the shared host budget");
+    return cap - total;
+}
+
+size_t TrainNonlinear::PreflightGpuCurvatureHostWorkspace(size_t additional_bytes)
+{
+    const size_t cap = gpu_curvature_host_budget_bytes();
+    const size_t base =
+        hvp_add(GpuCurvatureExternalHostBaseBytes(), gpu_curvature_external_host_bytes_);
+    const size_t total = hvp_add(base, additional_bytes);
+    if (total > cap)
+        GPERROR("GPU curvature external workspace exceeds the shared host budget");
+    if (gpu_hvp_host_budget_bytes_ != cap)
+        gpu_hvp_host_workspace_peak_bytes_ = 0;
+    gpu_hvp_host_budget_bytes_ = cap;
+    gpu_hvp_host_workspace_peak_bytes_ = std::max(gpu_hvp_host_workspace_peak_bytes_, total);
+    return total;
+}
+
+size_t TrainNonlinear::PrepareGpuCurvatureInit(const std::vector<Atoms> &atoms,
+                                               const std::vector<Neighborhoods> &neighbors,
+                                               const Potentials::AnyPotential *potential,
+                                               std::vector<Atoms> &staged_atoms,
+                                               std::vector<Neighborhoods> &staged_neighbors) const
+{
+    // No model, trainer, device, or output mutation before both complete copies
+    // are approved. In particular, do not temporarily replace p_pot here.
+    if (!potential)
+        GPERROR("Nonlinear training requires a potential");
+    ValidateGpuCurvatureRequest(*potential);
+    const size_t cap = gpu_curvature_host_budget_bytes();
+    const auto &mtp = static_cast<const Potentials::PotMTP &>(*potential);
+    const int parameters = potential->get_NL_coeffs_count();
+    if (n_relax_coeffs < 0)
+        GPERROR("GPU curvature parameter dimensions are invalid");
+    require_gpu_validation_neighbors(atoms, neighbors);
+    size_t known_scratch = 0, hvp_observations = 0, hessian_observations = 0;
+    for (const auto &a : atoms)
+    {
+        if (a.hvp_directions_.cols() > std::numeric_limits<int>::max())
+            GPERROR("GPU curvature HVP column count exceeds integer range");
+        a.validate_hvp();
+        validate_hessian_label(a);
+        for (int type : a.chemmap_)
+            if (type < 0 || type >= mtp.species_count)
+                GPERROR("GPU curvature atom species is outside the model");
+        const double normalization = efs_weights().normalization(a);
+        const double hw = Training::hessian_observation_weight(a, hessian_fit, normalization);
+        const double vw = hvp_fit.observation_weight(a, normalization);
+        if (hw > 0. || vw > 0.)
+        {
+            if ((gpu_batch_atoms > 0 &&
+                 size_t(gpu_batch_atoms) <
+                     hvp_mul(curvature_method == "analytic" ? 1 : 2, a.pos_.size())) ||
+                (gpu_batch_structures > 0 &&
+                 gpu_batch_structures < (curvature_method == "analytic" ? 1 : 2)))
+                GPERROR("GPU curvature pair exceeds configured batch limits");
+            known_scratch = std::max(known_scratch, hvp_mul(2, hvp_geometry_bytes(a.pos_.size())));
+            const size_t rows = hvp_mul(3, a.pos_.size());
+            if (hw > 0.)
+                hessian_observations = hvp_add(hessian_observations, hvp_mul(rows, rows));
+            if (vw > 0.)
+                hvp_observations =
+                    hvp_add(hvp_observations, hvp_mul(rows, size_t(a.hvp_directions_.cols())));
+        }
+        if (a.size() &&
+            ((weight_eng > 0. && a.has_energy()) || (weight_force > 0. && a.has_forces()) ||
+             (weight_stress > 0. && a.has_stresses())))
+            known_scratch =
+                std::max(known_scratch, hvp_add(hvp_mul(a.pos_.size(), 4 * sizeof(double)),
+                                                12 * sizeof(double) + 2 * sizeof(int)));
+    }
+    if (hvp_observations > size_t(std::numeric_limits<int>::max()) ||
+        hessian_observations > size_t(std::numeric_limits<int>::max()))
+        GPERROR("GPU curvature observation count exceeds monitor integer range");
+    const size_t validation = hvp_add(hvp_add(Training::gpu_validation_atoms_bytes(valid_set_),
+                                              Training::gpu_validation_atoms_bytes(efs_valid_set_)),
+                                      Training::gpu_validation_neighbors_bytes(valid_set_nbhs_));
+    size_t old_full = size_t(n_relax_coeffs), retained = 0;
+#ifdef IMRMLP_GPU
+    if (gpu_evaluator_)
+    {
+        if (gpu_evaluator_->full_gradient_count() < 0)
+            GPERROR("GPU curvature full gradient dimension is invalid");
+        old_full = size_t(gpu_evaluator_->full_gradient_count());
+    }
+    retained = GpuCurvatureRetainedHostBytes(true);
+#endif
+    size_t base = hvp_add(GpuTrainingOwnedBytes(), validation);
+    base = hvp_add(base, gpu_curvature_external_host_bytes_);
+    base = hvp_add(base, retained);
+    base = hvp_add(
+        base, GpuCurvatureParameterBytes(size_t(n_relax_coeffs), old_full, training_set_.size()));
+    // Reserve the incoming layout too before any model/parameter allocation.
+    // Keeping both reserves is conservative across different-sized reinit.
+    const size_t incoming =
+        GpuCurvatureParameterBytes(size_t(parameters), size_t(parameters), atoms.size());
+    base = hvp_add(base, incoming);
+    const size_t copy = hvp_add(Training::gpu_validation_atoms_bytes(atoms, true),
+                                Training::gpu_validation_neighbors_bytes(neighbors, true));
+    const size_t copy_peak = hvp_add(base, copy);
+    const size_t runtime_floor =
+        hvp_add(gpu_curvature_external_host_bytes_,
+                hvp_add(hvp_add(hvp_add(validation, copy), incoming), known_scratch));
+    const size_t required = std::max(copy_peak, runtime_floor);
+    if (required >= cap)
+        GPERROR(fmt::format(
+            "GPU curvature initialization needs {} accounted host bytes; gpu_hvp_host_memory_mib permits {}",
+            required, cap));
+    std::vector<Atoms> copied_atoms(atoms);
+    std::vector<Neighborhoods> copied_neighbors(neighbors);
+    const size_t actual = hvp_add(Training::gpu_validation_atoms_bytes(copied_atoms),
+                                  Training::gpu_validation_neighbors_bytes(copied_neighbors));
+    const size_t actual_peak =
+        std::max(hvp_add(base, actual),
+                 hvp_add(gpu_curvature_external_host_bytes_,
+                         hvp_add(hvp_add(hvp_add(validation, actual), incoming), known_scratch)));
+    if (actual_peak >= cap)
+        GPERROR("GPU curvature copied capacities exceed the host ownership budget");
+    staged_atoms.swap(copied_atoms);
+    staged_neighbors.swap(copied_neighbors);
+    return actual_peak;
+}
+
 void TrainNonlinear::init(std::vector<Atoms> &atoms, std::vector<Neighborhoods> &nbhs,
                           Potentials::AnyPotential *pot)
 {
-    InvalidateCGResult();
+    if (pot)
+    {
+        properties->verification_data(training_set_, valid_set_);
+        properties->initialize(*pot, training_device);
+        if (linear_refit_settings.mode != "off")
+            properties->require_affine(*pot, {});
+    }
     auto local_init = [&](auto &&operation)
     {
         Training::collective_try(operation);
     };
+    std::string prospective_device;
+    bool bounded_curvature = false;
+    size_t initialization_host_peak = 0;
+    std::vector<Atoms> staged_atoms;
+    std::vector<Neighborhoods> staged_neighbors;
     local_init(
         [&]
         {
-            if (!pot)
-                GPERROR("Nonlinear training requires a potential");
-            if (atoms.size() != nbhs.size())
-                GPERROR("Nonlinear training data/neighborhood counts differ");
-            if (validation_interval < 1)
-                GPERROR("fit:validation_interval must be positive");
-            hvp_fit.validate();
-            ValidateCurvatureSettings();
-            validate_hessian_settings(hessian_fit);
-            for (const auto &a : atoms)
-            {
-                a.validate_hvp();
-                validate_hessian_label(a);
-            }
-            validation_coefficients_.clear();
-            validation_current_ = false;
-
-            if (debug)
-            {
-                debug_guard_ = std::make_unique<ScopedStreamRedirect>(
-                    global_debugstream, new std::ofstream("DEBUG_" + std::to_string(mpi.rank)));
-            }
-            p_pot = pot;
-            std::transform(training_device.begin(), training_device.end(), training_device.begin(),
+            prospective_device = training_device;
+            std::transform(prospective_device.begin(), prospective_device.end(),
+                           prospective_device.begin(),
                            [](unsigned char c)
                            {
                                return static_cast<char>(std::tolower(c));
                            });
-            training_device = MLIPCore::GpuDirect::canonical_device(training_device);
-            if ((hessian_fit.weight > 0 || hvp_fit.weight > 0) && training_device != "cpu")
-                GPERROR("HVP and full Hessian fitting require CPU force-difference observations");
-            if (linear_refit_settings.mode != "off")
+            prospective_device = MLIPCore::GpuDirect::canonical_device(prospective_device);
+            if (prospective_device != "cpu")
             {
-                // Validate the explicit model-owned block claim before initialization
-                // or an output snapshot can mutate the caller's model or filesystem.
-                Training::ConditionalLinearAdapter selected(
-                    *p_pot,
-                    Training::conditional_linear_selection(*p_pot, linear_refit_settings.mode),
-                    weight_penatly);
+                hvp_fit.validate();
+                validate_hessian_settings(hessian_fit);
             }
-            if (!MLIPCore::GpuDirect::valid_device(training_device))
+            bounded_curvature =
+                prospective_device != "cpu" && (hvp_fit.weight > 0. || hessian_fit.weight > 0.);
+            if (bounded_curvature)
+                initialization_host_peak =
+                    PrepareGpuCurvatureInit(atoms, nbhs, pot, staged_atoms, staged_neighbors);
+        });
+    // Host preflight and complete staging have not changed any live state.
+    // Later model/device failures require init again; they cannot safely roll
+    // back the externally owned potential or all legacy optimizer state.
+    const bool guarded_init = bounded_curvature || gpu_curvature_init_required_;
+    if (guarded_init)
+    {
+        gpu_curvature_init_required_ = true;
+        gpu_curvature_ready_ = false;
+        gpu_curvature_initializing_ = true;
+    }
+    try
+    {
+        InvalidateCGResult();
+        if (bounded_curvature)
+        {
+            training_device = prospective_device;
+#ifdef IMRMLP_GPU
+            ReleaseGpuResources();
+            std::vector<size_t>().swap(gpu_reciprocal_bytes_);
+            const size_t host_cap = gpu_curvature_host_budget_bytes();
+            if (gpu_hvp_host_budget_bytes_ != host_cap)
+                gpu_hvp_host_workspace_peak_bytes_ = 0;
+            gpu_hvp_host_budget_bytes_ = host_cap;
+            gpu_hvp_host_workspace_peak_bytes_ =
+                std::max(gpu_hvp_host_workspace_peak_bytes_, initialization_host_peak);
+#endif
+            training_set_.swap(staged_atoms);
+            trainint_set_nbhs_.swap(staged_neighbors);
+            std::vector<Atoms>().swap(efs_set_);
+            std::vector<int>().swap(train_set_inds_aligned);
+            // Retire old references before model/parameter allocation. Staging
+            // already preserved self-aliasing inputs and the replacement peak.
+            std::vector<Atoms>().swap(staged_atoms);
+            std::vector<Neighborhoods>().swap(staged_neighbors);
+        }
+        const auto &initial_atoms = bounded_curvature ? training_set_ : atoms;
+        const auto &initial_neighbors = bounded_curvature ? trainint_set_nbhs_ : nbhs;
+        local_init(
+            [&]
             {
-                GPERROR("fit:device must be cpu, cuda, hip, or dcu");
-            }
-            if (!MLIPCore::GpuDirect::device_supported(training_device))
-            {
-                GPERROR("fit:device=" + training_device + " is unavailable in this " +
-                        MLIPCore::GpuDirect::compiled_backend() + " build");
-            }
-            if (gpu_batch_atoms < 0)
-            {
-                GPERROR("fit:gpu_batch_atoms must be zero (automatic) or positive");
-            }
-            if (gpu_batch_structures < 0)
-            {
-                GPERROR("fit:gpu_batch_structures must be zero (automatic) or positive");
-            }
-            if (!(gpu_memory_fraction > 0.0 && gpu_memory_fraction <= 1.0))
-            {
-                GPERROR("fit:gpu_memory_fraction must be in (0, 1]");
-            }
-            if (gpu_radial_parameter_tile <= 0)
-            {
-                GPERROR("fit:gpu_radial_parameter_tile must be positive");
-            }
+                if (!pot)
+                    GPERROR("Nonlinear training requires a potential");
+                if (initial_atoms.size() != initial_neighbors.size())
+                    GPERROR("Nonlinear training data/neighborhood counts differ");
+                if (validation_interval < 1)
+                    GPERROR("fit:validation_interval must be positive");
+                validation_coefficients_.clear();
+                validation_current_ = false;
+                hvp_fit.validate();
+                ValidateCurvatureSettings();
+                validate_hessian_settings(hessian_fit);
+                for (const auto &a : initial_atoms)
+                {
+                    a.validate_hvp();
+                    validate_hessian_label(a);
+                }
 
-            // 1. get relax coeffs
-            n_relax_coeffs = p_pot->get_NL_coeffs_count();
-            x.resize(n_relax_coeffs);
-            p_pot->nl_get_coeffs(x.data());
-            if (!p_pot->inited())
-            {
-                if (random_init)
+                if (debug)
+                {
+                    debug_guard_ = std::make_unique<ScopedStreamRedirect>(
+                        global_debugstream, new std::ofstream("DEBUG_" + std::to_string(mpi.rank)));
+                }
+                p_pot = pot;
+                std::transform(training_device.begin(), training_device.end(),
+                               training_device.begin(),
+                               [](unsigned char c)
+                               {
+                                   return static_cast<char>(std::tolower(c));
+                               });
+                training_device = MLIPCore::GpuDirect::canonical_device(training_device);
+                Training::validate_curvature_method(curvature_method);
+                if (curvature_method == "analytic" &&
+                    (hvp_fit.weight > 0. || hessian_fit.weight > 0.))
+                {
+                    Training::validate_analytic_curvature(*p_pot, curvature_method);
+                    if (linear_refit_settings.mode != "off")
+                        GPERROR("Analytical curvature training requires linear_refit=off");
+                    if (training_device != "cpu" && training_device != "cuda")
+                        GPERROR("Analytical curvature training supports CPU and CUDA only");
+                }
+                ValidateGpuCurvatureSettings(true);
+                if (linear_refit_settings.mode != "off")
+                {
+                    // Validate the explicit model-owned block claim before initialization
+                    // or an output snapshot can mutate the caller's model or filesystem.
+                    Training::ConditionalLinearAdapter selected(
+                        *p_pot,
+                        Training::conditional_linear_selection(*p_pot, linear_refit_settings.mode),
+                        weight_penatly);
+                }
+                if (!MLIPCore::GpuDirect::valid_device(training_device))
+                {
+                    GPERROR("fit:device must be cpu, cuda, hip, or dcu");
+                }
+                if (!MLIPCore::GpuDirect::device_supported(training_device))
+                {
+                    GPERROR("fit:device=" + training_device + " is unavailable in this " +
+                            MLIPCore::GpuDirect::compiled_backend() + " build");
+                }
+                if (gpu_batch_atoms < 0)
+                {
+                    GPERROR("fit:gpu_batch_atoms must be zero (automatic) or positive");
+                }
+                if (gpu_batch_structures < 0)
+                {
+                    GPERROR("fit:gpu_batch_structures must be zero (automatic) or positive");
+                }
+                if (!(gpu_memory_fraction > 0.0 && gpu_memory_fraction <= 1.0))
+                {
+                    GPERROR("fit:gpu_memory_fraction must be in (0, 1]");
+                }
+                if (gpu_radial_parameter_tile <= 0)
+                {
+                    GPERROR("fit:gpu_radial_parameter_tile must be positive");
+                }
+                if (linear_refit_gpu_workspace_mib <= 0 ||
+                    size_t(linear_refit_gpu_workspace_mib) >
+                        (std::numeric_limits<size_t>::max() >> 20))
+                    GPERROR(
+                        "fit:linear_refit_gpu_workspace_mib must be positive and fit in size_t bytes");
+
+                // 1. get relax coeffs
+                n_relax_coeffs = p_pot->get_NL_coeffs_count();
+                // _DEBUG_OUTPUT_(n_relax_coeffs);
+                x.resize(n_relax_coeffs);
+                p_pot->nl_get_coeffs(x.data());
+                if (!p_pot->inited())
+                {
+                    if (random_init)
+                        p_pot->random_init();
+                    else
+                        p_pot->init_coeffs();
+                }
+                if (force_random_init)
                     p_pot->random_init();
-                else
-                    p_pot->init_coeffs();
-            }
-            if (force_random_init)
-                p_pot->random_init();
-            // Constructors/random_init/init_coeffs mutate the potential, not x.
-            // Keep the optimizer's initial vector synchronized so the first callback
-            // cannot silently restore stale checkpoint coefficients.
-            p_pot->nl_get_coeffs(x.data());
+                // Constructors/random_init/init_coeffs mutate the potential, not x.
+                // Keep the optimizer's initial vector synchronized so the first callback
+                // cannot silently restore stale checkpoint coefficients.
+                p_pot->nl_get_coeffs(x.data());
 
-            if (apply_disp)
+                if (apply_disp)
+                {
+                    std::random_device rd;
+                    std::mt19937 mtd(rd());
+                    std::normal_distribution<double> ncf(0, disp_sigma);
+                    for (int i = 0; i < n_relax_coeffs; ++i)
+                    {
+                        x(i) = ncf(mtd);
+                    }
+                }
+            });
+        if (apply_disp)
+        {
+            MPI_Bcast(x.data(), x.size(), MPI_DOUBLE, 0, mpi.comm);
+        }
+        local_init(
+            [&]
             {
-                std::random_device rd;
-                std::mt19937 mtd(rd());
-                std::normal_distribution<double> ncf(0, disp_sigma);
+                if (apply_disp)
+                    p_pot->nl_set_coeffs(x.data());
+                p_pot->train_init();
+                if (weight_charge > 0.0 && !p_pot->supports_total_charge_training())
+                    GPERROR(
+                        "fit:charge_weight requires a potential with analytic total-charge training support");
+                if (!bounded_curvature)
+                    training_set_ = atoms;
+                // Optional initialization aid for a newly randomized LES model.  It must
+                // never run implicitly when resuming a trained potential.
+                if (!bounded_curvature)
+                {
+                    auto *ples = dynamic_cast<Potentials::PotMTP_LES *>(p_pot);
+                    if (ples && ples->lr_les && ples->les_balance_initial_charges &&
+                        (random_init || force_random_init))
+                        ples->balance_les_charges(atoms);
+                }
+                p_pot->nl_get_coeffs(x.data());
+                if (bounded_curvature)
+                {
+                    // References remain trainer-owned; predictions must not duplicate
+                    // HVP matrices or unrelated per-atom labels.
+                    std::vector<Atoms>().swap(efs_set_);
+                }
+                else
+                    efs_set_ = atoms;
+                if (!bounded_curvature)
+                    trainint_set_nbhs_ = nbhs;
+                train_set_size = training_set_.size();
+                train_set_size_aligned = train_set_size;
+                train_set_size_all = train_set_size;
+            });
+#ifdef IMRMLP_MPI
+        MPI_Allreduce(&train_set_size, &train_set_size_all, 1, MPI_UNSIGNED_LONG, MPI_SUM,
+                      mpi.comm);
+        MPI_Allreduce(&train_set_size, &train_set_size_aligned, 1, MPI_UNSIGNED_LONG, MPI_MAX,
+                      mpi.comm);
+#endif
+        Training::collective_try(
+            [&]
+            {
+                objective_contract_ = Training::EFSObjective::resolve(
+                    objective_convention, l2_reference, reg_L2, train_set_size_all, false);
+                if (objective_contract_.canonical())
+                {
+                    Training::EFSObjective::validate_weights(efs_weights());
+                    if (typeid(*p_pot) != typeid(Potentials::PotMTP) ||
+                        static_cast<Potentials::PotMTP *>(p_pot)->radial_mode != 0 ||
+                        training_device != "cpu" || reg_L1 != 0 || weight_penatly != 0 ||
+                        weight_charge != 0 || hvp_fit.weight != 0 || hessian_fit.weight != 0)
+                        GPERROR(
+                            "mean-moments requires ordinary CPU MTP radial_mode=0 and zero L1, radial penalty, charge, HVP and full-Hessian weights");
+                }
+                if (typeid(*p_pot) == typeid(Potentials::PotMTP))
+                    objective_contract_.l2_scope = "moments";
+                if (mpi.rank == 0)
+                {
+                    objective_contract_.write(std::cout, efs_weights(), "# ");
+                    if (!objective_report.empty())
+                    {
+                        if (std::filesystem::exists(objective_report))
+                            GPERROR("objective-report must be a fresh path");
+                        std::ofstream out(objective_report);
+                        if (!out)
+                            GPERROR("Cannot open objective report: " + objective_report);
+                        objective_contract_.write(out, efs_weights());
+                        out << "L1_weight\t" << reg_L1 << "\nradial_penalty_weight\t"
+                            << weight_penatly << "\ncharge_weight\t" << weight_charge
+                            << "\nHVP_weight\t" << hvp_fit.weight << '\n';
+                        out.close();
+                        if (!out)
+                            GPERROR("Cannot write objective report: " + objective_report);
+                    }
+                }
+            });
+        local_init(
+            [&]
+            {
+                emonitor.t_size_all = train_set_size_all;
+                train_set_inds_aligned.assign(train_set_size_aligned, 0);
+                std::iota(train_set_inds_aligned.begin(),
+                          train_set_inds_aligned.begin() + train_set_size, 0);
+                update_vector.resize(n_relax_coeffs);
+                update_vector_last.resize(n_relax_coeffs);
                 for (int i = 0; i < n_relax_coeffs; ++i)
                 {
-                    x(i) = ncf(mtd);
+                    update_vector[i] = 0;
+                    update_vector_last[i] = 0;
                 }
-            }
-        });
-    if (apply_disp)
-    {
-        MPI_Bcast(x.data(), x.size(), MPI_DOUBLE, 0, mpi.comm);
-    }
-    local_init(
-        [&]
-        {
-            if (apply_disp)
-                p_pot->nl_set_coeffs(x.data());
-            p_pot->train_init();
-            if (weight_charge > 0.0 && !p_pot->supports_total_charge_training())
-                GPERROR(
-                    "fit:charge_weight requires a potential with analytic total-charge training support");
-            training_set_ = atoms;
-            // Optional initialization aid for a newly randomized LES model.  It must
-            // never run implicitly when resuming a trained potential.
-            {
-                auto *ples = dynamic_cast<Potentials::PotMTP_LES *>(p_pot);
-                if (ples && ples->lr_les && ples->les_balance_initial_charges &&
-                    (random_init || force_random_init))
-                    ples->balance_les_charges(atoms);
-            }
-            p_pot->nl_get_coeffs(x.data());
-            efs_set_ = atoms;
-            trainint_set_nbhs_ = nbhs;
-            train_set_size = training_set_.size();
-            train_set_size_aligned = train_set_size;
-            train_set_size_all = train_set_size;
-        });
-#ifdef IMRMLP_MPI
-    MPI_Allreduce(&train_set_size, &train_set_size_all, 1, MPI_UNSIGNED_LONG, MPI_SUM, mpi.comm);
-    MPI_Allreduce(&train_set_size, &train_set_size_aligned, 1, MPI_UNSIGNED_LONG, MPI_MAX,
-                  mpi.comm);
-#endif
-    Training::collective_try(
-        [&]
-        {
-            objective_contract_ = Training::EFSObjective::resolve(
-                objective_convention, l2_reference, reg_L2, train_set_size_all, false);
-            if (objective_contract_.canonical())
-            {
-                Training::EFSObjective::validate_weights(efs_weights());
-                if (typeid(*p_pot) != typeid(Potentials::PotMTP) ||
-                    static_cast<Potentials::PotMTP *>(p_pot)->radial_mode != 0 ||
-                    training_device != "cpu" || reg_L1 != 0 || weight_penatly != 0 ||
-                    weight_charge != 0 || hvp_fit.weight != 0 || hessian_fit.weight != 0)
-                    GPERROR(
-                        "mean-moments requires ordinary CPU MTP radial_mode=0 and zero L1, radial penalty, charge, HVP and full-Hessian weights");
-            }
-            if (typeid(*p_pot) == typeid(Potentials::PotMTP))
-                objective_contract_.l2_scope = "moments";
-            if (mpi.rank == 0)
-            {
-                objective_contract_.write(std::cout, efs_weights(), "# ");
-                if (!objective_report.empty())
+                loss = 0;
+                loss_gard.resize(n_relax_coeffs);
+                loss_mpi = 0;
+                ploss = 0;
+                // ploss_mpi = 0;
+                loss_gard_mpi.resize(n_relax_coeffs);
+                pgard.resize(n_relax_coeffs);
+                // g.resize(n_relax_coeffs);
+                // pgard_mpi.setlength(n_coeffs);
+                for (int i = 0; i < n_relax_coeffs; ++i)
                 {
-                    if (std::filesystem::exists(objective_report))
-                        GPERROR("objective-report must be a fresh path");
-                    std::ofstream out(objective_report);
-                    if (!out)
-                        GPERROR("Cannot open objective report: " + objective_report);
-                    objective_contract_.write(out, efs_weights());
-                    out << "L1_weight\t" << reg_L1 << "\nradial_penalty_weight\t" << weight_penatly
-                        << "\ncharge_weight\t" << weight_charge << "\nHVP_weight\t"
-                        << hvp_fit.weight << '\n';
-                    out.close();
-                    if (!out)
-                        GPERROR("Cannot write objective report: " + objective_report);
+                    loss_gard[i] = 0;
+                    loss_gard_mpi[i] = 0;
+                    pgard[i] = 0;
+                    // pgard_mpi[i] = 0;
                 }
-            }
-        });
-    local_init(
-        [&]
-        {
-            emonitor.t_size_all = train_set_size_all;
-            train_set_inds_aligned.assign(train_set_size_aligned, 0);
-            std::iota(train_set_inds_aligned.begin(),
-                      train_set_inds_aligned.begin() + train_set_size, 0);
-            update_vector.resize(n_relax_coeffs);
-            update_vector_last.resize(n_relax_coeffs);
-            for (int i = 0; i < n_relax_coeffs; ++i)
-            {
-                update_vector[i] = 0;
-                update_vector_last[i] = 0;
-            }
-            loss = 0;
-            loss_gard.resize(n_relax_coeffs);
-            loss_mpi = 0;
-            ploss = 0;
-            loss_gard_mpi.resize(n_relax_coeffs);
-            pgard.resize(n_relax_coeffs);
-            for (int i = 0; i < n_relax_coeffs; ++i)
-            {
-                loss_gard[i] = 0;
-                loss_gard_mpi[i] = 0;
-                pgard[i] = 0;
-            }
-            std::fill(p_pot->reg_L1_vector.begin(), p_pot->reg_L1_vector.end(), reg_L1);
-            std::fill(p_pot->reg_L2_vector.begin(), p_pot->reg_L2_vector.end(),
-                      objective_contract_.native_l2);
-            InitPenaltyGard();
-        // update batch size
+                if (pot != nullptr)
+                {
+                }
+                std::fill(p_pot->reg_L1_vector.begin(), p_pot->reg_L1_vector.end(), reg_L1);
+                std::fill(p_pot->reg_L2_vector.begin(), p_pot->reg_L2_vector.end(),
+                          objective_contract_.native_l2);
+                InitPenaltyGard();
+            // update batch size
 #ifdef IMRMLP_MPI
-            batch_size_core = ceil(batch_size / mpi.size);
-            batch_size = batch_size_core * mpi.size;
+                batch_size_core = ceil(batch_size / mpi.size);
+                batch_size = batch_size_core * mpi.size;
 #else
-            batch_size_core = batch_size;
+                batch_size_core = batch_size;
 #endif
-            if (batch_size_core > train_set_size_aligned)
-                batch_size_core = train_set_size_aligned;
-            if (batch_size_core == 0)
-                batch_size_core++;
-            batches_per_epoch =
-                std::ceil(static_cast<double>(train_set_size_aligned) / batch_size_core);
-        });
+                if (batch_size_core > train_set_size_aligned)
+                    batch_size_core = train_set_size_aligned;
+                if (batch_size_core == 0)
+                    batch_size_core++;
+                batches_per_epoch =
+                    std::ceil(static_cast<double>(train_set_size_aligned) / batch_size_core);
+            });
 #ifdef IMRMLP_GPU
-    gpu_evaluator_.reset();
-    gpu_batch_.reset();
-    gpu_cached_batches_.clear();
-    gpu_validation_batches_.clear();
-    if (training_device != "cpu")
-    {
-        collective_evaluation_errors_ = true;
-        local_init(
-            [&]
-            {
-                Message("GPU backend: " + training_device);
-                auto *mtp = dynamic_cast<Potentials::PotMTP *>(p_pot);
-                if (mtp == nullptr)
-                {
-                    GPERROR("GPU training requires PotMTP or a supported PotMTP_M model");
-                }
-                if (p_pot->supports_total_charge_training() || weight_charge > 0.0)
-                {
-                    GPERROR("GPU MTP training does not yet support charge/LES loss terms");
-                }
-            });
-        std::string gpu_error;
-        int device = -1;
-#ifdef IMRMLP_MPI
-        if (!MLIPCore::GpuDirect::select_mpi_device(mpi.comm, gpu_device_id, &device, &gpu_error))
+        ReleaseGpuResources();
+        gpu_initialized_device_id_ = -1;
+        if (training_device != "cpu")
         {
-            GPERROR("Unable to select GPU device for MTP training: " + gpu_error);
-        }
-#else
-        device = select_gpu_device(gpu_device_id, &gpu_error);
-        if (device < 0)
-        {
-            GPERROR("Unable to select GPU device for MTP training: " + gpu_error);
-        }
-#endif
-        local_init(
-            [&]
-            {
-                MLIPCore::GpuDirect::MTPGpuDeviceInfo device_info;
-                if (!MLIPCore::GpuDirect::MTPGpuDirect::device_info(device, &device_info,
-                                                                    &gpu_error))
-                {
-                    GPERROR(gpu_error);
-                }
-                Message("GPU device: " + device_info.name + " arch=" + device_info.architecture +
-                        " identity=" + device_info.identity);
-                gpu_evaluator_ = std::make_unique<Potentials::MTPGpuEvaluator>();
-                gpu_batch_ = std::make_unique<Potentials::MTPGpuBatch>();
-                gpu_batch_->configure_gradient_reduction(gpu_deterministic_reduction,
-                                                         gpu_radial_parameter_tile);
-                if (!gpu_evaluator_->initialize(*p_pot, device, &gpu_error))
-                {
-                    GPERROR("Unable to initialize GPU MTP training: " + gpu_error);
-                }
-            });
-#ifdef IMRMLP_MPI
-        {
-            char processor_name[MPI_MAX_PROCESSOR_NAME] = {};
-            int processor_name_length = 0;
-            MPI_Get_processor_name(processor_name, &processor_name_length);
-            int visible_devices = 0;
+            collective_evaluation_errors_ = true;
             local_init(
                 [&]
                 {
-                    if (!MLIPCore::GpuDirect::MTPGpuDirect::available_device_count(&visible_devices,
-                                                                                   &gpu_error))
+                    Message("GPU backend: " + training_device);
+                    auto *mtp = dynamic_cast<Potentials::PotMTP *>(p_pot);
+                    if (mtp == nullptr)
                     {
-                        GPERROR("Unable to query visible GPU devices: " + gpu_error);
+                        GPERROR("GPU training requires PotMTP or a supported PotMTP_M model");
+                    }
+                    if (p_pot->supports_total_charge_training() || weight_charge > 0.0)
+                    {
+                        GPERROR("GPU MTP training does not yet support charge/LES loss terms");
                     }
                 });
-            const int local_rank = gpu_local_rank();
-            std::vector<char> processor_names(
-                mpi.rank == 0 ? static_cast<size_t>(mpi.size) * MPI_MAX_PROCESSOR_NAME : 0);
-            std::vector<int> local_ranks(mpi.rank == 0 ? static_cast<size_t>(mpi.size) : 0);
-            std::vector<int> device_ids(mpi.rank == 0 ? static_cast<size_t>(mpi.size) : 0);
-            std::vector<int> visible_device_counts(mpi.rank == 0 ? static_cast<size_t>(mpi.size)
-                                                                 : 0);
-            MPI_Gather(processor_name, MPI_MAX_PROCESSOR_NAME, MPI_CHAR, processor_names.data(),
-                       MPI_MAX_PROCESSOR_NAME, MPI_CHAR, 0, mpi.comm);
-            MPI_Gather(&local_rank, 1, MPI_INT, local_ranks.data(), 1, MPI_INT, 0, mpi.comm);
-            MPI_Gather(&device, 1, MPI_INT, device_ids.data(), 1, MPI_INT, 0, mpi.comm);
-            MPI_Gather(&visible_devices, 1, MPI_INT, visible_device_counts.data(), 1, MPI_INT, 0,
-                       mpi.comm);
+            std::string gpu_error;
+            int device = -1;
+#ifdef IMRMLP_MPI
+            if (!MLIPCore::GpuDirect::select_mpi_device(mpi.comm, gpu_device_id, &device,
+                                                        &gpu_error))
+            {
+                GPERROR("Unable to select GPU device for MTP training: " + gpu_error);
+            }
+#else
+            device = select_gpu_device(gpu_device_id, &gpu_error);
+            if (device < 0)
+            {
+                GPERROR("Unable to select GPU device for MTP training: " + gpu_error);
+            }
+#endif
+            local_init(
+                [&]
+                {
+                    MLIPCore::GpuDirect::MTPGpuDeviceInfo device_info;
+                    if (!MLIPCore::GpuDirect::MTPGpuDirect::device_info(device, &device_info,
+                                                                        &gpu_error))
+                    {
+                        GPERROR(gpu_error);
+                    }
+                    Message("GPU device: " + device_info.name + " arch=" +
+                            device_info.architecture + " identity=" + device_info.identity);
+                    InitializeGpuResources(device);
+                });
+#ifdef IMRMLP_MPI
+            {
+                char processor_name[MPI_MAX_PROCESSOR_NAME] = {};
+                int processor_name_length = 0;
+                MPI_Get_processor_name(processor_name, &processor_name_length);
+                int visible_devices = 0;
+                local_init(
+                    [&]
+                    {
+                        if (!MLIPCore::GpuDirect::MTPGpuDirect::available_device_count(
+                                &visible_devices, &gpu_error))
+                        {
+                            GPERROR("Unable to query visible GPU devices: " + gpu_error);
+                        }
+                    });
+                const int local_rank = gpu_local_rank();
+                std::vector<char> processor_names(
+                    mpi.rank == 0 ? static_cast<size_t>(mpi.size) * MPI_MAX_PROCESSOR_NAME : 0);
+                std::vector<int> local_ranks(mpi.rank == 0 ? static_cast<size_t>(mpi.size) : 0);
+                std::vector<int> device_ids(mpi.rank == 0 ? static_cast<size_t>(mpi.size) : 0);
+                std::vector<int> visible_device_counts(mpi.rank == 0 ? static_cast<size_t>(mpi.size)
+                                                                     : 0);
+                MPI_Gather(processor_name, MPI_MAX_PROCESSOR_NAME, MPI_CHAR, processor_names.data(),
+                           MPI_MAX_PROCESSOR_NAME, MPI_CHAR, 0, mpi.comm);
+                MPI_Gather(&local_rank, 1, MPI_INT, local_ranks.data(), 1, MPI_INT, 0, mpi.comm);
+                MPI_Gather(&device, 1, MPI_INT, device_ids.data(), 1, MPI_INT, 0, mpi.comm);
+                MPI_Gather(&visible_devices, 1, MPI_INT, visible_device_counts.data(), 1, MPI_INT,
+                           0, mpi.comm);
+                if (mpi.rank == 0)
+                {
+                    std::string placements = "[";
+                    for (int rank = 0; rank < mpi.size; ++rank)
+                    {
+                        if (rank != 0)
+                            placements += ',';
+                        const char *name = processor_names.data() +
+                                           static_cast<size_t>(rank) * MPI_MAX_PROCESSOR_NAME;
+                        placements += fmt::format(
+                            "{}@{}:local_rank={}:device={}:visible_devices={}", rank, name,
+                            local_ranks[rank], device_ids[rank], visible_device_counts[rank]);
+                    }
+                    placements += ']';
+                    Message("GPU MTP MPI placement: " + placements);
+                }
+            }
+#endif
+            local_init(
+                [&]
+                {
+                    const auto potential_stats = gpu_evaluator_->context().potential_stats();
+                    Message(fmt::format(
+                        "GPU MTP moment workspace: declared_slots={}, active_slots={}, "
+                        "compaction_ratio={:.6f}, block_groups_forward={}, "
+                        "block_groups_reverse={}, neural_cache_doubles_per_center={}",
+                        potential_stats.declared_moment_slots, potential_stats.active_moment_slots,
+                        static_cast<double>(potential_stats.active_moment_slots) /
+                            potential_stats.declared_moment_slots,
+                        potential_stats.forward_block_groups, potential_stats.reverse_block_groups,
+                        potential_stats.neural_cache_doubles_per_center));
+                    size_t total_memory = 0;
+                    if (!GpuCurvatureMode() &&
+                        !gpu_evaluator_->context().memory_info(&gpu_free_memory_bytes_,
+                                                               &total_memory, &gpu_error))
+                    {
+                        GPERROR("Unable to query GPU memory for MTP training: " + gpu_error);
+                    }
+                    if (!GpuCurvatureMode())
+                        gpu_memory_budget_bytes_ = static_cast<size_t>(
+                            static_cast<long double>(gpu_free_memory_bytes_) * gpu_memory_fraction);
+                    Message("GPU MTP training initialized on device " + std::to_string(device) +
+                            " with " + std::to_string(train_set_size) + " local structures; " +
+                            std::to_string(gpu_memory_budget_bytes_ / (1024 * 1024)) +
+                            " MiB batch budget from " +
+                            std::to_string(gpu_free_memory_bytes_ / (1024 * 1024)) + " MiB free");
+                });
+#ifdef IMRMLP_MPI
+            const unsigned long local_structure_count = static_cast<unsigned long>(train_set_size);
+            std::vector<unsigned long> rank_structure_counts(
+                mpi.rank == 0 ? static_cast<size_t>(mpi.size) : 0);
+            MPI_Gather(&local_structure_count, 1, MPI_UNSIGNED_LONG, rank_structure_counts.data(),
+                       1, MPI_UNSIGNED_LONG, 0, mpi.comm);
             if (mpi.rank == 0)
             {
-                std::string placements = "[";
+                std::string counts = "[";
                 for (int rank = 0; rank < mpi.size; ++rank)
                 {
                     if (rank != 0)
-                        placements += ',';
-                    const char *name =
-                        processor_names.data() + static_cast<size_t>(rank) * MPI_MAX_PROCESSOR_NAME;
-                    placements += fmt::format("{}@{}:local_rank={}:device={}:visible_devices={}",
-                                              rank, name, local_ranks[rank], device_ids[rank],
-                                              visible_device_counts[rank]);
+                        counts += ',';
+                    counts += std::to_string(rank_structure_counts[rank]);
                 }
-                placements += ']';
-                Message("GPU MTP MPI placement: " + placements);
+                counts += ']';
+                Message(fmt::format("GPU MTP MPI partition: ranks={}, local_structures={}, "
+                                    "total_structures={}",
+                                    mpi.size, counts, train_set_size_all));
             }
-        }
 #endif
-        local_init(
-            [&]
-            {
-                const auto potential_stats = gpu_evaluator_->context().potential_stats();
-                Message(fmt::format(
-                    "GPU MTP moment workspace: declared_slots={}, active_slots={}, "
-                    "compaction_ratio={:.6f}, block_groups_forward={}, "
-                    "block_groups_reverse={}, neural_cache_doubles_per_center={}",
-                    potential_stats.declared_moment_slots, potential_stats.active_moment_slots,
-                    static_cast<double>(potential_stats.active_moment_slots) /
-                        potential_stats.declared_moment_slots,
-                    potential_stats.forward_block_groups, potential_stats.reverse_block_groups,
-                    potential_stats.neural_cache_doubles_per_center));
-                size_t total_memory = 0;
-                if (!gpu_evaluator_->context().memory_info(&gpu_free_memory_bytes_, &total_memory,
-                                                           &gpu_error))
+            local_init(
+                [&]
                 {
-                    GPERROR("Unable to query GPU memory for MTP training: " + gpu_error);
-                }
-                gpu_memory_budget_bytes_ = static_cast<size_t>(
-                    static_cast<long double>(gpu_free_memory_bytes_) * gpu_memory_fraction);
-                Message("GPU MTP training initialized on device " + std::to_string(device) +
-                        " with " + std::to_string(train_set_size) + " local structures; " +
-                        std::to_string(gpu_memory_budget_bytes_ / (1024 * 1024)) +
-                        " MiB batch budget from " +
-                        std::to_string(gpu_free_memory_bytes_ / (1024 * 1024)) + " MiB free");
-            });
-#ifdef IMRMLP_MPI
-        const unsigned long local_structure_count = static_cast<unsigned long>(train_set_size);
-        std::vector<unsigned long> rank_structure_counts(
-            mpi.rank == 0 ? static_cast<size_t>(mpi.size) : 0);
-        MPI_Gather(&local_structure_count, 1, MPI_UNSIGNED_LONG, rank_structure_counts.data(), 1,
-                   MPI_UNSIGNED_LONG, 0, mpi.comm);
-        if (mpi.rank == 0)
-        {
-            std::string counts = "[";
-            for (int rank = 0; rank < mpi.size; ++rank)
-            {
-                if (rank != 0)
-                    counts += ',';
-                counts += std::to_string(rank_structure_counts[rank]);
-            }
-            counts += ']';
-            Message(fmt::format("GPU MTP MPI partition: ranks={}, local_structures={}, "
-                                "total_structures={}",
-                                mpi.size, counts, train_set_size_all));
-        }
-#endif
-        local_init(
-            [&]
-            {
-                gpu_reciprocal_bytes_.resize(train_set_size);
-                for (size_t i = 0; i < train_set_size; ++i)
-                    gpu_reciprocal_bytes_[i] = gpu_evaluator_->reciprocal_bytes(training_set_[i]);
-                if (train_set_size > 0)
-                {
-                    std::vector<int> all_indices(train_set_size);
-                    std::iota(all_indices.begin(), all_indices.end(), 0);
-                    const auto chunks = MakeGpuChunks(all_indices);
-                    size_t local_atoms = 0;
-                    size_t local_neighbors = 0;
-                    for (size_t index = 0; index < train_set_size; ++index)
+                    if (bounded_curvature)
                     {
-                        local_atoms += training_set_[index].size();
-                        for (int atom = 0; atom < trainint_set_nbhs_[index].size(); ++atom)
+                        size_t local_atoms = 0, local_neighbors = 0;
+                        for (size_t index = 0; index < train_set_size; ++index)
                         {
-                            local_neighbors +=
-                                static_cast<size_t>(trainint_set_nbhs_[index][atom].nbhcount_);
+                            local_atoms = hvp_add(local_atoms, training_set_[index].pos_.size());
+                            for (int atom = 0; atom < trainint_set_nbhs_[index].size(); ++atom)
+                                local_neighbors =
+                                    hvp_add(local_neighbors,
+                                            size_t(trainint_set_nbhs_[index][atom].nbhcount_));
                         }
+                        Message(fmt::format(
+                            "GPU curvature streams local structures={}, atoms={}, directed_neighbors={}",
+                            train_set_size, local_atoms, local_neighbors));
+                        return; // no dataset-wide cache/chunk planner for streamed pairs
                     }
-                    Message("GPU MTP training planned " + std::to_string(chunks.size()) +
-                            " structure-preserving chunk(s) for the local training set");
-                    Message(fmt::format("GPU MTP local inventory: structures={}, atoms={}, "
-                                        "directed_neighbors={}, estimated_peak_bytes={}",
-                                        train_set_size, local_atoms, local_neighbors,
-                                        EstimateGpuChunkBytes(all_indices)));
-                }
-            });
-    }
+                    gpu_reciprocal_bytes_.resize(train_set_size);
+                    for (size_t i = 0; i < train_set_size; ++i)
+                        gpu_reciprocal_bytes_[i] =
+                            gpu_evaluator_->reciprocal_bytes(training_set_[i]);
+                    if (train_set_size > 0)
+                    {
+                        std::vector<int> all_indices(train_set_size);
+                        std::iota(all_indices.begin(), all_indices.end(), 0);
+                        const auto chunks = MakeGpuChunks(all_indices);
+                        size_t local_atoms = 0;
+                        size_t local_neighbors = 0;
+                        for (size_t index = 0; index < train_set_size; ++index)
+                        {
+                            local_atoms += training_set_[index].size();
+                            for (int atom = 0; atom < trainint_set_nbhs_[index].size(); ++atom)
+                            {
+                                local_neighbors +=
+                                    static_cast<size_t>(trainint_set_nbhs_[index][atom].nbhcount_);
+                            }
+                        }
+                        Message("GPU MTP training planned " + std::to_string(chunks.size()) +
+                                " structure-preserving chunk(s) for the local training set");
+                        Message(fmt::format("GPU MTP local inventory: structures={}, atoms={}, "
+                                            "directed_neighbors={}, estimated_peak_bytes={}",
+                                            train_set_size, local_atoms, local_neighbors,
+                                            EstimateGpuChunkBytes(all_indices)));
+                    }
+                });
+        }
 #endif
+        gpu_curvature_initializing_ = false;
+        gpu_curvature_init_required_ = bounded_curvature;
+        gpu_curvature_ready_ = bounded_curvature;
+    }
+    catch (...)
+    {
+        gpu_curvature_initializing_ = false;
+        if (guarded_init)
+        {
+            gpu_curvature_ready_ = false;
+#ifdef IMRMLP_GPU
+            if (gpu_evaluator_)
+                gpu_evaluator_->context().invalidate_training_state();
+#endif
+        }
+        throw;
+    }
 }
 
 void TrainNonlinear::init_valid(std::vector<Atoms> &atoms, std::vector<Neighborhoods> &nbhs)
 {
+#ifdef IMRMLP_GPU
+    GpuValidationFailureGuard failure_guard{gpu_evaluator_};
+#endif
     RequireCurrentParameterLayout();
     auto prepare = [&]
     {
         if (atoms.size() != nbhs.size())
             GPERROR("Validation structures and neighborhoods must have matching sizes");
+        ValidateGpuValidationLabels(atoms);
+        if (training_device == "cpu")
+            for (const auto &a : atoms)
+            {
+                a.validate_hvp();
+                validate_hessian_label(a);
+            }
+        if (GpuCurvatureMode())
+            require_gpu_validation_neighbors(atoms, nbhs);
+#ifdef IMRMLP_GPU
+        if (GpuCurvatureMode())
+        {
+            // Preserve caller-owned metadata and supplied neighbor ordering.
+            // Stage both complete owners before changing any validation state.
+            const size_t cap = hvp_mib(gpu_hvp_host_memory_mib);
+            size_t base = GpuHvpHostReserve(); // includes all old reference owners
+            auto packed_bytes = [&](const GpuCachedBatch &c)
+            {
+                size_t bytes = hvp_mul(c.indices.capacity(), sizeof(int));
+                for (const auto *v : {&c.target_energy, &c.energy_weight, &c.target_force,
+                                      &c.force_weight, &c.target_stress, &c.stress_weight})
+                    bytes = hvp_add(bytes, hvp_mul(v->capacity(), sizeof(double)));
+                return hvp_add(bytes, c.batch ? c.batch->owned_host_bytes() : 0);
+            };
+            if (gpu_batch_)
+                base = hvp_add(base, gpu_batch_->owned_host_bytes());
+            for (const auto *cache : {&gpu_cached_batches_, &gpu_validation_batches_})
+            {
+                base = hvp_add(base, hvp_mul(cache->capacity(), sizeof(GpuCachedBatch)));
+                for (const auto &c : *cache)
+                    base = hvp_add(base, packed_bytes(c));
+            }
+            const size_t copy = hvp_add(Training::gpu_validation_atoms_bytes(atoms, true),
+                                        Training::gpu_validation_neighbors_bytes(nbhs, true));
+            if (hvp_add(base, copy) > cap)
+                GPERROR("GPU validation replacement exceeds the HVP host ownership budget");
+            std::vector<Atoms> references(atoms);
+            std::vector<Neighborhoods> neighbors(nbhs);
+            const size_t actual = hvp_add(Training::gpu_validation_atoms_bytes(references),
+                                          Training::gpu_validation_neighbors_bytes(neighbors));
+            if (hvp_add(base, actual) > cap)
+                GPERROR("GPU validation copied capacity exceeds the HVP host ownership budget");
+            gpu_hvp_host_workspace_peak_bytes_ =
+                std::max(gpu_hvp_host_workspace_peak_bytes_, hvp_add(base, actual));
+            valid_set_.swap(references);
+            valid_set_nbhs_.swap(neighbors);
+            std::vector<Atoms>().swap(efs_valid_set_);
+            gpu_validation_bounded_ = true;
+        }
+        else
+#endif
+        {
+            valid_set_ = atoms;
+            efs_valid_set_ = atoms;
+            valid_set_nbhs_ = nbhs;
+            gpu_validation_bounded_ = false;
+        }
         validation_coefficients_.clear();
-        validation_current_ = false;
+        validation_current_ = validation_report_cached_ = false;
 #ifdef IMRMLP_GPU
         gpu_validation_batches_.clear();
 #endif
-        for (const auto &a : atoms)
-        {
-            a.validate_hvp();
-            validate_hessian_label(a);
-        }
-
-        for (const auto &a : atoms)
-            a.validate_hvp();
-        valid_set_ = atoms;
-        efs_valid_set_ = atoms;
-        valid_set_nbhs_ = nbhs;
         valid_set_size = valid_set_.size();
         valid_set_size_all = valid_set_size;
     };
@@ -824,6 +1459,612 @@ void TrainNonlinear::init_valid(std::vector<Atoms> &atoms, std::vector<Neighborh
 }
 
 #ifdef IMRMLP_GPU
+void TrainNonlinear::ReleaseGpuResources()
+{
+    gpu_cached_batches_.clear();
+    gpu_validation_batches_.clear();
+    gpu_batch_.reset();
+    gpu_evaluator_.reset();
+    if (GpuCurvatureMode())
+    {
+        decltype(gpu_cached_batches_)().swap(gpu_cached_batches_);
+        decltype(gpu_validation_batches_)().swap(gpu_validation_batches_);
+        for (auto *v : {&gpu_dloss_denergy_, &gpu_dloss_dforce_, &gpu_dloss_dstress_,
+                        &gpu_target_energy_, &gpu_energy_weight_, &gpu_target_force_,
+                        &gpu_force_weight_, &gpu_target_stress_, &gpu_stress_weight_})
+            std::vector<double>().swap(*v);
+    }
+}
+
+void TrainNonlinear::InitializeGpuResources(int device)
+{
+    // Construct only the GPU owners. Reinitializing the whole trainer here
+    // would reset the accepted optimizer point, masks and validation history.
+    auto evaluator = std::make_unique<Potentials::MTPGpuEvaluator>();
+    auto batch = std::make_unique<Potentials::MTPGpuBatch>();
+    batch->configure_gradient_reduction(gpu_deterministic_reduction, gpu_radial_parameter_tile);
+    std::string error;
+    if (GpuCurvatureMode())
+    {
+        ValidateGpuCurvatureSettings();
+        MLIPCore::GpuDirect::MTPGpuDirect memory_probe;
+        size_t total = 0;
+        if (!memory_probe.set_device(device, &error) ||
+            !memory_probe.memory_info(&gpu_free_memory_bytes_, &total, &error))
+            GPERROR("Unable to query GPU HVP memory before model upload: " + error);
+        const size_t absolute = hvp_mib(gpu_hvp_memory_mib);
+        const size_t fraction = static_cast<size_t>(
+            static_cast<long double>(gpu_free_memory_bytes_) * gpu_memory_fraction);
+        const size_t cap = std::min(absolute, fraction);
+        if (!cap)
+            GPERROR("GPU curvature training has no available device allocation budget");
+        if (!evaluator->initialize_training_bounded(*p_pot, device, cap, &error))
+            GPERROR("Unable to initialize bounded GPU curvature training: " + error);
+        gpu_memory_budget_bytes_ = cap;
+        const size_t host_cap = hvp_mib(gpu_hvp_host_memory_mib);
+        if (gpu_hvp_host_budget_bytes_ != host_cap)
+            gpu_hvp_host_workspace_peak_bytes_ = 0;
+        gpu_hvp_host_budget_bytes_ = host_cap;
+        gpu_hvp_host_workspace_peak_bytes_ =
+            std::max(gpu_hvp_host_workspace_peak_bytes_, GpuHvpHostReserve());
+        gpu_hvp_configured_device_bytes_ = absolute;
+        gpu_hvp_configured_fraction_ = gpu_memory_fraction;
+    }
+    else if (!evaluator->initialize(*p_pot, device, &error))
+        GPERROR("Unable to initialize GPU MTP training: " + error);
+    gpu_evaluator_ = std::move(evaluator);
+    gpu_batch_ = std::move(batch);
+    gpu_initialized_device_id_ = device;
+    if (GpuCurvatureMode())
+        gpu_hvp_model_fingerprint_ = Training::gpu_validation_model_fingerprint(
+            static_cast<const Potentials::PotMTP &>(*p_pot));
+}
+
+size_t TrainNonlinear::GpuHvpValidationOwnedBytes() const
+{
+    return hvp_add(hvp_add(Training::gpu_validation_atoms_bytes(valid_set_),
+                           Training::gpu_validation_atoms_bytes(efs_valid_set_)),
+                   Training::gpu_validation_neighbors_bytes(valid_set_nbhs_));
+}
+
+void TrainNonlinear::ValidateGpuValidationState() const
+{
+    ValidateGpuValidationLabels(valid_set_);
+    if (!GpuCurvatureMode())
+        return;
+    if (valid_set_size != valid_set_.size() || valid_set_size_all != valid_set_size ||
+        valid_set_nbhs_.size() != valid_set_.size())
+        GPERROR("GPU validation dataset size changed; call init_valid again");
+    if (!valid_set_.empty() && !gpu_validation_bounded_)
+        GPERROR("GPU validation execution mode changed; call init_valid again");
+    require_gpu_validation_neighbors(valid_set_, valid_set_nbhs_);
+    (void)GpuHvpHostReserve(); // public inputs/capacity/settings can change
+    size_t observations = 0, hessian_observations = 0;
+    for (const auto &a : valid_set_)
+    {
+        const bool hvp = hvp_fit.observation_weight(a, 1.) > 0.;
+        const bool hessian = Training::hessian_observation_weight(a, hessian_fit, 1.) > 0.;
+        if (!hvp && !hessian)
+            continue;
+        if ((gpu_batch_atoms > 0 &&
+             size_t(gpu_batch_atoms) < (curvature_method == "analytic" ? 1 : 2) * a.pos_.size()) ||
+            (gpu_batch_structures > 0 &&
+             gpu_batch_structures < (curvature_method == "analytic" ? 1 : 2)))
+            GPERROR("GPU validation HVP pair exceeds configured batch limits");
+        const size_t ndof = hvp_mul(3, a.pos_.size());
+        if (hvp)
+            observations = hvp_add(observations, hvp_mul(ndof, size_t(a.hvp_directions_.cols())));
+        if (hessian)
+            hessian_observations = hvp_add(hessian_observations, hvp_mul(ndof, ndof));
+        if (observations > size_t(std::numeric_limits<int>::max()) ||
+            hessian_observations > size_t(std::numeric_limits<int>::max()))
+            GPERROR("GPU validation curvature observation count overflow");
+    }
+}
+
+std::array<std::uint64_t, 2> TrainNonlinear::GpuValidationFingerprint() const
+{
+    Training::gpu_validation_fingerprint_detail::Hash hash;
+    for (auto word : Training::gpu_validation_fingerprint(valid_set_, valid_set_nbhs_))
+        hash.word(word);
+    for (double value :
+         {hvp_fit.weight, hvp_fit.power, hvp_fit.step, hessian_fit.weight, hessian_fit.power,
+          hessian_fit.step, weight_eng, p_pot->cutoff, gpu_memory_fraction})
+        hash.real(value);
+    for (int value : {gpu_device_id, gpu_hvp_memory_mib, gpu_hvp_host_memory_mib, gpu_batch_atoms,
+                      gpu_batch_structures, gpu_radial_parameter_tile})
+        hash.word(value);
+    hash.word(gpu_deterministic_reduction);
+    hash.word(gpu_cache_batches);
+    hash.word(gpu_device_loss);
+    for (unsigned char c : training_device)
+        hash.word(c);
+    hash.word(curvature_method == "analytic");
+    hash.word(reinterpret_cast<std::uintptr_t>(p_pot));
+    return hash.finish();
+}
+
+MLIPCore::GpuDirect::MTPGpuHVPPairMetrics
+TrainNonlinear::EvaluateGpuHvpPair(const Atoms &a, int probe, double weight, bool hessian)
+{
+    if (curvature_method == "analytic")
+    {
+        require_hvp_geometry(a);
+        const size_t dof = hvp_mul(3, a.pos_.size());
+        if (probe < 0 || (hessian ? (!a.has_hessian() || probe >= a.hessian_.cols())
+                                  : (!a.has_hvp() || probe >= a.hvp_directions_.cols())))
+            GPERROR("Invalid analytical curvature column");
+        if (gpu_batch_atoms > 0 && a.size() > gpu_batch_atoms)
+            GPERROR("Analytical GPU curvature exceeds gpu_batch_atoms");
+        gpu_batch_ = std::make_unique<Potentials::MTPGpuBatch>();
+        gpu_batch_->configure_gradient_reduction(gpu_deterministic_reduction,
+                                                 gpu_radial_parameter_tile);
+        const size_t cap = gpu_hvp_host_budget_bytes_;
+        size_t owned = hvp_add(GpuHvpHostReserve(), hessian ? hvp_mul(dof, sizeof(double)) : 0);
+        owned = hvp_add(owned, sizeof(const Atoms *) + sizeof(const AnyNeighborhoods *));
+        if (owned >= cap)
+            GPERROR("Analytical GPU curvature exceeds host budget");
+        const size_t neighborhood_bytes =
+            Neighborhoods::construction_memory_bound(a, p_pot->cutoff, cap - owned);
+        owned = hvp_add(owned, neighborhood_bytes);
+        if (owned >= cap)
+            GPERROR("Analytical GPU neighborhoods leave no packing budget");
+        Neighborhoods neighbors(a, p_pot->cutoff);
+        std::vector<double> unit;
+        if (hessian)
+        {
+            unit.assign(dof, 0.);
+            unit[probe] = 1.;
+            if (unit.capacity() > dof)
+                owned = hvp_add(owned, hvp_mul(unit.capacity() - dof, sizeof(double)));
+        }
+        if (owned >= cap)
+            GPERROR("Analytical GPU unit direction exceeds host budget");
+        const double *direction = hessian ? unit.data() : a.hvp_directions_.col(probe).data();
+        const double *target =
+            hessian ? a.hessian_.col(probe).data() : a.hvp_targets_.col(probe).data();
+        std::string error;
+        if (!gpu_batch_->build_bounded({&a}, {&neighbors}, cap - owned, &error))
+            GPERROR(error);
+        gpu_hvp_host_workspace_peak_bytes_ = std::max(
+            gpu_hvp_host_workspace_peak_bytes_, hvp_add(owned, gpu_batch_->owned_host_bytes()));
+        MLIPCore::GpuDirect::MTPGpuHVPPairMetrics metrics;
+        if (!gpu_batch_->evaluate_analytic_curvature_loss(*gpu_evaluator_, direction, target, dof,
+                                                          weight, metrics, &error))
+            GPERROR("Analytical GPU curvature loss failed: " + error);
+        return metrics;
+    }
+    require_hvp_geometry(a);
+    if ((gpu_batch_atoms > 0 &&
+         size_t(gpu_batch_atoms) < (curvature_method == "analytic" ? 1 : 2) * a.pos_.size()) ||
+        (gpu_batch_structures > 0 &&
+         gpu_batch_structures < (curvature_method == "analytic" ? 1 : 2)))
+        GPERROR("GPU HVP pair exceeds configured batch limits");
+    const size_t cap = gpu_hvp_host_budget_bytes_;
+    const size_t fixed =
+        hvp_add(GpuHvpHostReserve(), hvp_mul(2, hvp_geometry_bytes(a.pos_.size())));
+    if (fixed >= cap)
+        GPERROR("GPU HVP pair geometry exceeds the host workspace budget");
+    if (hessian)
+    {
+        // Full label finiteness was checked once by the caller's preflight.
+        if (!a.has_hessian() || probe < 0 || probe >= a.hessian_.cols())
+            GPERROR("GPU Hessian column index is invalid");
+    }
+    const double epsilon =
+        hessian ? hessian_fit.step : Training::hvp_probe_epsilon(a, probe, hvp_fit.step);
+    if (!std::isfinite(1. / epsilon))
+        GPERROR("GPU HVP inverse displacement is nonfinite");
+    gpu_batch_ = std::make_unique<Potentials::MTPGpuBatch>();
+    gpu_batch_->configure_gradient_reduction(gpu_deterministic_reduction,
+                                             gpu_radial_parameter_tile);
+    Atoms plus = Training::gpu_hvp_geometry_copy(a), minus = Training::gpu_hvp_geometry_copy(a);
+    gpu_hvp_host_workspace_peak_bytes_ = std::max(gpu_hvp_host_workspace_peak_bytes_, fixed);
+    if (hessian)
+    {
+        plus.pos_[probe / 3][probe % 3] += epsilon;
+        minus.pos_[probe / 3][probe % 3] -= epsilon;
+        if (!plus.pos_[probe / 3].allFinite() || !minus.pos_[probe / 3].allFinite())
+            GPERROR("GPU HVP perturbed position is nonfinite");
+    }
+    else
+    {
+        const auto direction = a.hvp_directions_.col(probe);
+        for (int i = 0; i < a.size(); ++i)
+        {
+            const Eigen::RowVector3d delta = epsilon * direction.segment<3>(3 * i).transpose();
+            plus.pos_[i] += delta;
+            minus.pos_[i] -= delta;
+            if (!plus.pos_[i].allFinite() || !minus.pos_[i].allFinite())
+                GPERROR("GPU HVP perturbed position is nonfinite");
+        }
+    }
+    const size_t positive =
+        Neighborhoods::construction_memory_bound(plus, p_pot->cutoff, cap - fixed);
+    const size_t negative =
+        Neighborhoods::construction_memory_bound(minus, p_pot->cutoff, cap - fixed - positive);
+    const size_t owned = hvp_add(fixed, hvp_add(positive, negative));
+    if (owned >= cap)
+        GPERROR("GPU HVP neighborhoods leave no host packing budget");
+    gpu_hvp_host_workspace_peak_bytes_ = std::max(gpu_hvp_host_workspace_peak_bytes_, owned);
+    Neighborhoods plus_nbhs(plus, p_pot->cutoff), minus_nbhs(minus, p_pot->cutoff);
+    const std::vector<const Atoms *> atoms{&plus, &minus};
+    const std::vector<const AnyNeighborhoods *> neighbors{&plus_nbhs, &minus_nbhs};
+    std::string error;
+    try
+    {
+        if (!gpu_batch_->build_bounded(atoms, neighbors, cap - owned, &error))
+            GPERROR(error);
+        gpu_hvp_host_workspace_peak_bytes_ = std::max(
+            gpu_hvp_host_workspace_peak_bytes_, hvp_add(owned, gpu_batch_->owned_host_bytes()));
+        MLIPCore::GpuDirect::MTPGpuHVPPairMetrics metrics;
+        const double *target =
+            hessian ? a.hessian_.col(probe).data() : a.hvp_targets_.col(probe).data();
+        if (!gpu_batch_->evaluate_hvp_pair_loss(*gpu_evaluator_, target, 3 * a.pos_.size(), epsilon,
+                                                weight, metrics, &error))
+            GPERROR("GPU HVP loss failed: " + error);
+        return metrics; // batch owns packing/token; input scratch can expire
+    }
+    catch (...)
+    {
+        gpu_hvp_host_workspace_peak_bytes_ = std::max(
+            gpu_hvp_host_workspace_peak_bytes_, hvp_add(owned, gpu_batch_->owned_host_bytes()));
+        throw;
+    }
+}
+
+size_t TrainNonlinear::GpuCurvatureRetainedHostBytes(bool include_active_batch) const
+{
+    size_t bytes = include_active_batch && gpu_batch_ ? gpu_batch_->owned_host_bytes() : 0;
+    for (const auto *cache : {&gpu_cached_batches_, &gpu_validation_batches_})
+    {
+        bytes = hvp_add(bytes, hvp_mul(cache->capacity(), sizeof(GpuCachedBatch)));
+        for (const auto &c : *cache)
+        {
+            bytes = hvp_add(bytes, hvp_mul(c.indices.capacity(), sizeof(int)));
+            for (const auto *v : {&c.target_energy, &c.energy_weight, &c.target_force,
+                                  &c.force_weight, &c.target_stress, &c.stress_weight})
+                bytes = hvp_add(bytes, hvp_mul(v->capacity(), sizeof(double)));
+            if (c.batch)
+                bytes = hvp_add(bytes, c.batch->owned_host_bytes());
+        }
+    }
+    for (const auto *v : {&gpu_dloss_denergy_, &gpu_dloss_dforce_, &gpu_dloss_dstress_,
+                          &gpu_target_energy_, &gpu_energy_weight_, &gpu_target_force_,
+                          &gpu_force_weight_, &gpu_target_stress_, &gpu_stress_weight_})
+        bytes = hvp_add(bytes, hvp_mul(v->capacity(), sizeof(double)));
+    return hvp_add(bytes, hvp_mul(gpu_reciprocal_bytes_.capacity(), sizeof(size_t)));
+}
+
+size_t TrainNonlinear::GpuHvpHostReserve() const
+{
+    if (n_relax_coeffs < 0 || (gpu_evaluator_ && gpu_evaluator_->full_gradient_count() < 0))
+        GPERROR("GPU curvature parameter dimensions are invalid");
+    if (gpu_curvature_ready_ &&
+        (training_set_.size() != train_set_size || trainint_set_nbhs_.size() != train_set_size ||
+         train_set_size_all != train_set_size))
+        GPERROR("GPU curvature training dataset size changed; call init again");
+    const size_t n = size_t(n_relax_coeffs);
+    const size_t full = gpu_evaluator_ ? size_t(gpu_evaluator_->full_gradient_count()) : n;
+    // Complete training/validation references share the cap with scratch.
+    // Active pair packing is charged at its allocation site, not twice here.
+    size_t bytes = GpuCurvatureParameterBytes(n, full, training_set_.size());
+    bytes = hvp_add(bytes, GpuTrainingOwnedBytes());
+    bytes = hvp_add(bytes, GpuHvpValidationOwnedBytes());
+    bytes = hvp_add(bytes, GpuCurvatureRetainedHostBytes(false));
+    bytes = hvp_add(bytes, gpu_curvature_external_host_bytes_);
+    if (bytes >= hvp_mib(gpu_hvp_host_memory_mib))
+        GPERROR("GPU curvature references/parameter workspace exceeds gpu_hvp_host_memory_mib");
+    return bytes;
+}
+
+void TrainNonlinear::EnsureGpuHvpResources()
+{
+    ValidateGpuCurvatureSettings();
+    if (!GpuCurvatureMode())
+        return;
+    const size_t absolute = hvp_mib(gpu_hvp_memory_mib);
+    const size_t host = hvp_mib(gpu_hvp_host_memory_mib);
+    if (host != gpu_hvp_host_budget_bytes_)
+        gpu_hvp_host_workspace_peak_bytes_ = 0;
+    gpu_hvp_host_budget_bytes_ = host;
+    (void)GpuHvpHostReserve();
+    if (!gpu_evaluator_ || !gpu_batch_ ||
+        gpu_evaluator_->context().memory_stats().training_memory_budget_bytes == 0 ||
+        absolute != gpu_hvp_configured_device_bytes_ ||
+        gpu_memory_fraction != gpu_hvp_configured_fraction_ ||
+        (gpu_device_id >= 0 && gpu_device_id != gpu_initialized_device_id_))
+    {
+        std::string error;
+        const int requested = gpu_device_id >= 0 ? gpu_device_id : gpu_initialized_device_id_;
+        const int device = select_gpu_device(requested, &error);
+        if (device < 0)
+            GPERROR("Unable to select GPU curvature training device: " + error);
+        ReleaseGpuResources(); // keep accepted coefficients, masks and optimizer history
+        InitializeGpuResources(device);
+    }
+    gpu_cached_batches_.clear();
+    gpu_validation_batches_.clear();
+}
+
+struct TrainNonlinear::GpuObjectiveTransaction
+{
+    TrainNonlinear &trainer;
+    int exceptions;
+    double *output;
+    Eigen::VectorXd *gradient;
+    std::array<unsigned char, sizeof(double)> old_output{};
+    double old_loss, old_penalty;
+    Eigen::VectorXd old_gradient, old_local_gradient, old_penalty_gradient;
+    ErrorMonitor old_monitor, old_validation_monitor;
+    ChargeErrorMonitor old_charge, old_validation_charge;
+    std::vector<double> old_validation_coefficients;
+    bool old_validation_current, old_validation_report_cached;
+    std::array<std::uint64_t, 2> old_validation_fingerprint;
+    size_t old_validation_evaluations;
+
+    GpuObjectiveTransaction(TrainNonlinear &t, double *f = nullptr, Eigen::VectorXd *g = nullptr)
+        : trainer(t), exceptions(std::uncaught_exceptions()), output(f), gradient(g)
+    {
+        try
+        {
+            t.ValidateGpuCurvatureSettings();
+            // A caller may lower the host cap between objectives. Retire the
+            // previous packed batch before allocating fresh rollback buffers.
+            if (t.gpu_batch_)
+                t.gpu_batch_ = std::make_unique<Potentials::MTPGpuBatch>();
+            (void)t.GpuHvpHostReserve(); // before copying any rollback buffers
+            // Outputs may be uninitialized on entry; copy their representation
+            // without evaluating an indeterminate floating-point value.
+            if (f)
+                std::memcpy(old_output.data(), f, sizeof(double));
+            old_loss = t.loss;
+            old_penalty = t.ploss;
+            if (g)
+            {
+                if (g->size() != t.n_relax_coeffs)
+                    GPERROR("GPU HVP gradient output shape differs from the parameter layout");
+                old_gradient.resize(g->size());
+                std::memcpy(old_gradient.data(), g->data(), size_t(g->size()) * sizeof(double));
+            }
+            old_local_gradient = t.loss_gard;
+            old_penalty_gradient = t.pgard;
+            old_monitor = t.emonitor;
+            old_validation_monitor = t.emonitor_valid;
+            old_charge = t.qmonitor;
+            old_validation_charge = t.qmonitor_valid;
+            old_validation_coefficients = t.validation_coefficients_;
+            old_validation_current = t.validation_current_;
+            old_validation_report_cached = t.validation_report_cached_;
+            old_validation_fingerprint = t.validation_fingerprint_;
+            old_validation_evaluations = t.validation_evaluations;
+        }
+        catch (...)
+        {
+            // A throwing constructor has no destructor. Caller outputs and
+            // accepted coefficients are still untouched at this point.
+            if (t.gpu_evaluator_)
+                t.gpu_evaluator_->context().invalidate_training_state();
+            throw;
+        }
+    }
+
+    ~GpuObjectiveTransaction()
+    {
+        if (std::uncaught_exceptions() <= exceptions)
+            return;
+        if (output)
+            std::memcpy(output, old_output.data(), sizeof(double));
+        if (gradient)
+            gradient->swap(old_gradient);
+        trainer.loss = old_loss;
+        trainer.ploss = old_penalty;
+        trainer.loss_gard.swap(old_local_gradient);
+        trainer.pgard.swap(old_penalty_gradient);
+        trainer.emonitor = old_monitor;
+        trainer.emonitor_valid = old_validation_monitor;
+        trainer.qmonitor = old_charge;
+        trainer.qmonitor_valid = old_validation_charge;
+        trainer.validation_coefficients_.swap(old_validation_coefficients);
+        trainer.validation_current_ = old_validation_current;
+        trainer.validation_report_cached_ = old_validation_report_cached;
+        trainer.validation_fingerprint_ = old_validation_fingerprint;
+        trainer.validation_evaluations = old_validation_evaluations;
+        if (trainer.gpu_evaluator_)
+            trainer.gpu_evaluator_->context().invalidate_training_state();
+    }
+};
+
+void TrainNonlinear::AccumulateGpuHvpBatch(const std::vector<int> &indices, double &batch_loss)
+{
+    EnsureGpuHvpResources();
+    ValidateGpuValidationLabels(valid_set_);
+    const size_t reserve = GpuHvpHostReserve(), host_cap = gpu_hvp_host_budget_bytes_;
+    require_gpu_validation_neighbors(training_set_, trainint_set_nbhs_);
+    gpu_hvp_host_workspace_peak_bytes_ = std::max(gpu_hvp_host_workspace_peak_bytes_, reserve);
+    auto efs_job = [&](const Atoms &a)
+    {
+        return a.size() &&
+               ((weight_eng > 0. && a.has_energy()) || (weight_force > 0. && a.has_forces()) ||
+                (weight_stress > 0. && a.has_stresses()));
+    };
+    size_t jobs = 0, hvp_observations = 0, hessian_observations = 0;
+    for (int index : indices)
+    {
+        if (index < 0 || size_t(index) >= training_set_.size() ||
+            size_t(index) >= trainint_set_nbhs_.size())
+            GPERROR("GPU HVP minibatch contains an invalid structure index");
+        const auto &a = training_set_[index];
+        a.validate_hvp();
+        validate_hessian_label(a);
+        const double weight = hvp_fit.observation_weight(a, efs_weights().normalization(a));
+        const double hessian_weight =
+            Training::hessian_observation_weight(a, hessian_fit, efs_weights().normalization(a));
+        if (efs_job(a))
+            jobs = hvp_add(jobs, 1);
+        if (weight > 0. || hessian_weight > 0.)
+        {
+            require_hvp_geometry(a);
+            if ((gpu_batch_atoms > 0 &&
+                 size_t(gpu_batch_atoms) <
+                     (curvature_method == "analytic" ? 1 : 2) * size_t(a.size())) ||
+                (gpu_batch_structures > 0 &&
+                 gpu_batch_structures < (curvature_method == "analytic" ? 1 : 2)))
+                GPERROR(
+                    "GPU HVP pair requires gpu_batch_atoms >= 2N and gpu_batch_structures >= 2 (or automatic zero)");
+            const size_t ndof = hvp_mul(3, a.pos_.size());
+            if (weight > 0.)
+            {
+                jobs = hvp_add(jobs, size_t(a.hvp_directions_.cols()));
+                hvp_observations =
+                    hvp_add(hvp_observations, hvp_mul(ndof, size_t(a.hvp_directions_.cols())));
+            }
+            if (hessian_weight > 0.)
+            {
+                jobs = hvp_add(jobs, ndof);
+                hessian_observations = hvp_add(hessian_observations, hvp_mul(ndof, ndof));
+            }
+            if (hvp_observations > size_t(std::numeric_limits<int>::max()) ||
+                hessian_observations > size_t(std::numeric_limits<int>::max()))
+                GPERROR("GPU curvature observation count overflow");
+        }
+    }
+    Eigen::VectorXd staged = Eigen::VectorXd::Zero(n_relax_coeffs);
+    ErrorMonitor monitor;
+    monitor.t_size_all = emonitor.t_size_all;
+    double value = 0.;
+    std::string error;
+    if (!gpu_evaluator_->update_coefficients(*p_pot, &error))
+        GPERROR("GPU HVP parameter update failed: " + error);
+    size_t job = 0, efs_count = 0;
+    for (int index : indices)
+        if (efs_job(training_set_[index]))
+            ++efs_count;
+    size_t efs_done = 0, workspace_base = reserve;
+    auto fresh_batch = [&]
+    {
+        gpu_batch_ = std::make_unique<Potentials::MTPGpuBatch>();
+        gpu_batch_->configure_gradient_reduction(gpu_deterministic_reduction,
+                                                 gpu_radial_parameter_tile);
+    };
+    try
+    {
+        // One original structure per EFS chunk avoids dataset-wide packed and
+        // label caches while retaining the same device gradient accumulator.
+        for (int index : indices)
+        {
+            const auto &a = training_set_[index];
+            if (!efs_job(a))
+                continue;
+            require_hvp_geometry(a);
+            if (gpu_batch_atoms > 0 && a.size() > gpu_batch_atoms)
+                GPERROR("GPU EFS structure exceeds gpu_batch_atoms");
+            const size_t label_bytes = hvp_add(hvp_mul(size_t(a.size()), 4 * sizeof(double)),
+                                               12 * sizeof(double) + 2 * sizeof(int));
+            const size_t fixed = hvp_add(reserve, label_bytes);
+            if (fixed >= host_cap)
+                GPERROR("GPU HVP mixed EFS labels exceed the host workspace budget");
+            fresh_batch();
+            workspace_base = fixed;
+            const std::vector<const Atoms *> atoms{&a};
+            const std::vector<const AnyNeighborhoods *> neighbors{&trainint_set_nbhs_[index]};
+            if (!gpu_batch_->build_bounded(atoms, neighbors, host_cap - fixed, &error))
+                GPERROR(error);
+            GpuCachedBatch labels;
+            const std::vector<int> selected{index};
+            PrepareGpuDeviceLabels(selected, labels.target_energy, labels.energy_weight,
+                                   labels.target_force, labels.force_weight, labels.target_stress,
+                                   labels.stress_weight, labels.energy_count, labels.force_count,
+                                   labels.stress_count);
+            gpu_hvp_host_workspace_peak_bytes_ = std::max(
+                gpu_hvp_host_workspace_peak_bytes_, hvp_add(fixed, gpu_batch_->owned_host_bytes()));
+            AccumulateGpuDeviceChunkStaged(*gpu_batch_, selected, &labels, job == 0, job + 1 == jobs,
+                                     value, efs_done == 0, efs_done + 1 == efs_count, staged.data(),
+                                     monitor);
+            ++job;
+            ++efs_done;
+            gpu_hvp_host_workspace_peak_bytes_ = std::max(
+                gpu_hvp_host_workspace_peak_bytes_, hvp_add(fixed, gpu_batch_->owned_host_bytes()));
+        }
+        for (int index : indices)
+        {
+            const auto &a = training_set_[index];
+            for (bool hessian : {false, true})
+            {
+                const double weight =
+                    hessian ? Training::hessian_observation_weight(a, hessian_fit,
+                                                                   efs_weights().normalization(a))
+                            : hvp_fit.observation_weight(a, efs_weights().normalization(a));
+                if (weight == 0.)
+                    continue;
+                const int columns = hessian ? 3 * a.size() : int(a.hvp_directions_.cols());
+                for (int k = 0; k < columns; ++k)
+                {
+                    const auto metrics = EvaluateGpuHvpPair(a, k, weight, hessian);
+                    if (!gpu_batch_->accumulate_prepared_gradient(*gpu_evaluator_, staged.data(),
+                                                                  n_relax_coeffs, job == 0,
+                                                                  job + 1 == jobs, &error))
+                        GPERROR("GPU curvature gradient failed: " + error);
+                    ++job;
+                    value += metrics.loss;
+                    double &curvature_loss = hessian ? monitor.loss_h : monitor.loss_hvp;
+                    double &squared = hessian ? monitor.sq_hessian_error : monitor.sq_hvp_error;
+                    int &count = hessian ? monitor.nhessian : monitor.nhvp;
+                    curvature_loss += metrics.loss;
+                    squared += metrics.squared_error;
+                    count += 3 * a.size();
+                    if (!std::isfinite(value) || !std::isfinite(squared) ||
+                        !std::isfinite(curvature_loss))
+                        GPERROR("GPU curvature accumulated objective is nonfinite");
+                }
+            }
+        }
+        if (job != jobs || !staged.allFinite() || !std::isfinite(value) ||
+            !std::isfinite(batch_loss + value))
+            GPERROR("GPU HVP objective did not finish with finite loss/gradient");
+        auto count = [](int a, int b)
+        {
+            if (a < 0 || b < 0 || b > std::numeric_limits<int>::max() - a)
+                GPERROR("GPU HVP monitor count overflow");
+            return a + b;
+        };
+        ErrorMonitor published = emonitor;
+        published.nenergy = count(published.nenergy, monitor.nenergy);
+        published.nforces = count(published.nforces, monitor.nforces);
+        published.nstresstensor = count(published.nstresstensor, monitor.nstresstensor);
+        published.nhvp = count(published.nhvp, monitor.nhvp);
+        published.nhessian = count(published.nhessian, monitor.nhessian);
+        published.loss_e += monitor.loss_e;
+        published.loss_f += monitor.loss_f;
+        published.loss_s += monitor.loss_s;
+        published.sq_energy_at_error += monitor.sq_energy_at_error;
+        published.sq_force_error += monitor.sq_force_error;
+        published.sq_stress_error += monitor.sq_stress_error;
+        published.loss_hvp += monitor.loss_hvp;
+        published.sq_hvp_error += monitor.sq_hvp_error;
+        published.loss_h += monitor.loss_h;
+        published.sq_hessian_error += monitor.sq_hessian_error;
+        for (double v :
+             {published.loss_e, published.loss_f, published.loss_s, published.loss_hvp,
+              published.loss_h, published.sq_hessian_error, published.sq_energy_at_error,
+              published.sq_force_error, published.sq_stress_error, published.sq_hvp_error})
+            if (!std::isfinite(v))
+                GPERROR("GPU HVP monitor is nonfinite");
+        batch_loss += value;
+        loss_gard = std::move(staged);
+        emonitor = published;
+    }
+    catch (...)
+    {
+        if (gpu_batch_)
+            gpu_hvp_host_workspace_peak_bytes_ =
+                std::max(gpu_hvp_host_workspace_peak_bytes_,
+                         hvp_add(workspace_base, gpu_batch_->owned_host_bytes()));
+        gpu_evaluator_->context().invalidate_training_state();
+        throw;
+    }
+}
+
 size_t TrainNonlinear::EstimateGpuBytes(size_t atoms, size_t neighbors, size_t structures,
                                         size_t reciprocal_bytes) const
 {
@@ -1104,8 +2345,90 @@ void TrainNonlinear::AccumulateGpuDeviceChunk(Potentials::MTPGpuBatch &batch,
     }
 }
 
+void TrainNonlinear::AccumulateGpuDeviceChunkStaged(Potentials::MTPGpuBatch &batch,
+                                              const std::vector<int> &indices,
+                                              const GpuCachedBatch *cached, bool reset_gradient,
+                                              bool finalize_gradient, double &batch_loss,
+                                              bool reset_metrics, bool finalize_metrics,
+                                              double *gradient, ErrorMonitor &monitor)
+{
+    int energy_count = 0;
+    int force_count = 0;
+    int stress_count = 0;
+    const std::vector<double> *target_energy = nullptr;
+    const std::vector<double> *energy_weights = nullptr;
+    const std::vector<double> *target_force = nullptr;
+    const std::vector<double> *force_weights = nullptr;
+    const std::vector<double> *target_stress = nullptr;
+    const std::vector<double> *stress_weights = nullptr;
+    if (cached != nullptr)
+    {
+        target_energy = &cached->target_energy;
+        energy_weights = &cached->energy_weight;
+        target_force = &cached->target_force;
+        force_weights = &cached->force_weight;
+        target_stress = &cached->target_stress;
+        stress_weights = &cached->stress_weight;
+        energy_count = cached->energy_count;
+        force_count = cached->force_count;
+        stress_count = cached->stress_count;
+    }
+    else
+    {
+        PrepareGpuDeviceLabels(indices, gpu_target_energy_, gpu_energy_weight_, gpu_target_force_,
+                               gpu_force_weight_, gpu_target_stress_, gpu_stress_weight_,
+                               energy_count, force_count, stress_count);
+        target_energy = &gpu_target_energy_;
+        energy_weights = &gpu_energy_weight_;
+        target_force = &gpu_target_force_;
+        force_weights = &gpu_force_weight_;
+        target_stress = &gpu_target_stress_;
+        stress_weights = &gpu_stress_weight_;
+    }
+
+    std::array<double, MLIPCore::GpuDirect::MTPGpuLossRequest::metric_count> metrics{};
+    std::string gpu_error;
+    if (!batch.evaluate_loss(*gpu_evaluator_, *target_energy, *energy_weights, *target_force,
+                             *force_weights, *target_stress, *stress_weights, metrics,
+                             reset_metrics, finalize_metrics, &gpu_error))
+    {
+        GPERROR("GPU MTP device loss evaluation failed: " + gpu_error);
+    }
+    if (finalize_metrics)
+    {
+        batch_loss += metrics[0];
+        monitor.loss_e += metrics[1];
+        monitor.loss_f += metrics[2];
+        monitor.loss_s += metrics[3];
+        monitor.sq_energy_at_error += metrics[4];
+        monitor.sq_force_error += metrics[5];
+        monitor.sq_stress_error += metrics[6];
+    }
+    auto add_count = [](int &current, int count)
+    {
+        if (count < 0 || current < 0 || count > std::numeric_limits<int>::max() - current)
+            GPERROR("GPU EFS monitor count overflow");
+        current += count;
+    };
+    add_count(monitor.nenergy, energy_count);
+    add_count(monitor.nforces, force_count);
+    add_count(monitor.nstresstensor, stress_count);
+
+    if (!batch.accumulate_prepared_gradient(*gpu_evaluator_, gradient, n_relax_coeffs,
+                                            reset_gradient, finalize_gradient, &gpu_error))
+    {
+        GPERROR("GPU MTP prepared gradient evaluation failed: " + gpu_error);
+    }
+}
+
 void TrainNonlinear::AccumulateGpuBatch(const std::vector<int> &indices, double &batch_loss)
 {
+    ValidateGpuCurvatureSettings();
+    if (GpuCurvatureMode())
+    {
+        AccumulateGpuHvpBatch(indices, batch_loss);
+        return;
+    }
     if (train_set_size == 0 || indices.empty())
         return;
     const auto wall_start = std::chrono::steady_clock::now();
@@ -1321,10 +2644,182 @@ void TrainNonlinear::AccumulateGpuBatch(const std::vector<int> &indices, double 
 #endif
 
 #ifdef IMRMLP_GPU
-void TrainNonlinear::EvaluateGpuValidation()
+double TrainNonlinear::EvaluateGpuValidation()
 {
+    ValidateGpuCurvatureSettings();
+    if (GpuCurvatureMode())
+        ValidateGpuValidationState();
     if (valid_set_size == 0)
-        return;
+        return 0.;
+    if (GpuCurvatureMode())
+    {
+        try
+        {
+            ValidateGpuValidationState();
+            EnsureGpuHvpResources();
+            const size_t reserve = GpuHvpHostReserve();
+            ErrorMonitor monitor = emonitor_valid;
+            double curvature_loss = 0.;
+            auto add_count = [](int &count, size_t amount)
+            {
+                if (count < 0 || amount > size_t(std::numeric_limits<int>::max() - count))
+                    GPERROR("GPU EFS validation observation count overflow");
+                count += int(amount);
+            };
+            std::string error;
+            if (!gpu_evaluator_->update_coefficients(*p_pot, &error))
+                GPERROR(error);
+            for (size_t i = 0; i < valid_set_size; ++i)
+            {
+                const Atoms &reference = valid_set_[i];
+                if (!reference.size())
+                    continue;
+                require_hvp_geometry(reference);
+                if (gpu_batch_atoms > 0 && reference.size() > gpu_batch_atoms)
+                    GPERROR("GPU EFS validation structure exceeds gpu_batch_atoms");
+                if (curvature_method == "analytic")
+                {
+                    const bool energy = weight_eng > 0. && reference.has_energy();
+                    const bool forces = reference.has_forces(), stress = reference.has_stresses();
+                    if (!energy && !forces && !stress)
+                        continue;
+                    // Validation needs only raw E/F/S error metrics. Unit weights select
+                    // present labels; no predictions or residuals leave the device.
+                    const size_t fixed =
+                        hvp_add(reserve, hvp_add(hvp_mul(reference.size(), 4 * sizeof(double)),
+                                                 12 * sizeof(double) + sizeof(const Atoms *) +
+                                                     sizeof(const AnyNeighborhoods *)));
+                    if (fixed >= gpu_hvp_host_budget_bytes_)
+                        GPERROR("Analytical GPU validation labels exceed the host budget");
+                    gpu_batch_ = std::make_unique<Potentials::MTPGpuBatch>();
+                    gpu_batch_->configure_gradient_reduction(gpu_deterministic_reduction,
+                                                             gpu_radial_parameter_tile);
+                    if (!gpu_batch_->build_bounded({&reference}, {&valid_set_nbhs_.at(i)},
+                                                   gpu_hvp_host_budget_bytes_ - fixed, &error))
+                        GPERROR("Analytical GPU validation packing failed: " + error);
+                    std::vector<double> te(1, energy ? reference.energy_ : 0.),
+                        ew(1, energy ? 1. : 0.), tf(3 * reference.size(), 0.),
+                        fw(reference.size(), forces ? 1. : 0.), ts(9, 0.), sw(1, stress ? 1. : 0.);
+                    if (forces)
+                        for (int atom = 0; atom < reference.size(); ++atom)
+                            for (int axis = 0; axis < 3; ++axis)
+                                tf[3 * atom + axis] = reference.forces_[atom][axis];
+                    if (stress)
+                        for (int row = 0; row < 3; ++row)
+                            for (int col = 0; col < 3; ++col)
+                                ts[3 * row + col] = reference.stress_(row, col);
+                    std::array<double, MLIPCore::GpuDirect::MTPGpuLossRequest::metric_count>
+                        metrics{};
+                    if (!gpu_batch_->evaluate_loss(*gpu_evaluator_, te, ew, tf, fw, ts, sw, metrics,
+                                                   true, true, &error))
+                        GPERROR("Analytical GPU validation metrics failed: " + error);
+                    monitor.sq_energy_at_error += metrics[4];
+                    monitor.sq_force_error += metrics[5];
+                    monitor.sq_stress_error += metrics[6];
+                    for (double value : {monitor.sq_energy_at_error, monitor.sq_force_error,
+                                         monitor.sq_stress_error})
+                        if (!std::isfinite(value))
+                            GPERROR("Analytical GPU validation errors are nonfinite");
+                    add_count(monitor.nenergy, energy ? 1 : 0);
+                    add_count(monitor.nforces, forces ? reference.size() : 0);
+                    add_count(monitor.nstresstensor, stress ? 1 : 0);
+                    gpu_hvp_host_workspace_peak_bytes_ =
+                        std::max(gpu_hvp_host_workspace_peak_bytes_,
+                                 hvp_add(fixed, gpu_batch_->owned_host_bytes()));
+                    continue;
+                }
+                // resetEFS also owns N forces and N site energies. Stress is
+                // inline in Atoms; geometry-only copies never borrow labels.
+                size_t prediction_bytes = hvp_add(hvp_geometry_bytes(reference.size()),
+                                                  hvp_mul(reference.size(), sizeof(double)));
+#ifndef _ENABLE_FORCE_ONLY_PREDICTION_
+                prediction_bytes = hvp_add(prediction_bytes,
+                                           hvp_mul(reference.size(), sizeof(Eigen::RowVector3d)));
+#endif
+                const size_t fixed = hvp_add(reserve, prediction_bytes);
+                if (fixed >= gpu_hvp_host_budget_bytes_)
+                    GPERROR("GPU EFS validation prediction exceeds the HVP host workspace budget");
+                // Release the previous packed batch before allocating the
+                // next prediction, including the last training pair's cache.
+                gpu_batch_ = std::make_unique<Potentials::MTPGpuBatch>();
+                const std::vector<const Atoms *> atoms{&reference};
+                const std::vector<const AnyNeighborhoods *> neighbors{&valid_set_nbhs_.at(i)};
+                if (!gpu_batch_->build_bounded(atoms, neighbors, gpu_hvp_host_budget_bytes_ - fixed,
+                                               &error))
+                    GPERROR("Bounded GPU EFS validation failed: " + error);
+                gpu_hvp_host_workspace_peak_bytes_ =
+                    std::max(gpu_hvp_host_workspace_peak_bytes_,
+                             hvp_add(fixed, gpu_batch_->owned_host_bytes()));
+                std::vector<Atoms> predictions;
+                predictions.push_back(Training::gpu_hvp_geometry_copy(reference));
+                if (!gpu_batch_->evaluate(*gpu_evaluator_, predictions, true, &error))
+                    GPERROR("Bounded GPU EFS validation failed: " + error);
+                const Atoms &prediction = predictions.front();
+                if (cg_active_)
+                    ValidateCGPrediction(prediction, reference, true);
+                if (reference.has_forces())
+                {
+                    for (int atom = 0; atom < reference.size(); ++atom)
+                        monitor.sq_force_error +=
+                            (prediction.forces_[atom] - reference.forces_[atom]).squaredNorm();
+                    add_count(monitor.nforces, reference.size());
+                }
+                if (reference.has_stresses())
+                {
+                    monitor.sq_stress_error +=
+                        (prediction.stress_ - reference.stress_).squaredNorm();
+                    add_count(monitor.nstresstensor, 1);
+                }
+                if (weight_eng > 0. && reference.has_energy())
+                {
+                    const double error = prediction.energy_ - reference.energy_;
+                    monitor.sq_energy_at_error +=
+                        error * error / reference.size() / reference.size();
+                    add_count(monitor.nenergy, 1);
+                }
+                for (double value :
+                     {monitor.sq_force_error, monitor.sq_stress_error, monitor.sq_energy_at_error})
+                    if (!std::isfinite(value))
+                        GPERROR("GPU EFS validation errors are nonfinite");
+            }
+            for (const auto &reference : valid_set_)
+            {
+                for (bool hessian : {false, true})
+                {
+                    const double weight =
+                        hessian ? Training::hessian_observation_weight(reference, hessian_fit, 1.)
+                                : hvp_fit.observation_weight(reference, 1.);
+                    if (weight == 0.)
+                        continue;
+                    const int columns =
+                        hessian ? 3 * reference.size() : int(reference.hvp_directions_.cols());
+                    for (int k = 0; k < columns; ++k)
+                    {
+                        const auto metrics = EvaluateGpuHvpPair(reference, k, weight, hessian);
+                        curvature_loss += metrics.loss;
+                        double &value = hessian ? monitor.loss_h : monitor.loss_hvp;
+                        double &squared = hessian ? monitor.sq_hessian_error : monitor.sq_hvp_error;
+                        int &count = hessian ? monitor.nhessian : monitor.nhvp;
+                        value += metrics.loss;
+                        squared += metrics.squared_error;
+                        add_count(count, 3 * reference.pos_.size());
+                        if (!std::isfinite(curvature_loss) || !std::isfinite(value) ||
+                            !std::isfinite(squared))
+                            GPERROR("GPU curvature validation errors are nonfinite");
+                    }
+                }
+            }
+            // No backward/final-gradient download: commit only complete metrics.
+            emonitor_valid = monitor;
+            return curvature_loss;
+        }
+        catch (...)
+        {
+            if (gpu_evaluator_)
+                gpu_evaluator_->context().invalidate_training_state();
+            throw;
+        }
+    }
     if (!gpu_evaluator_)
         GPERROR("GPU validation requires an initialized training evaluator");
     std::string error;
@@ -1361,12 +2856,20 @@ void TrainNonlinear::EvaluateGpuValidation()
         if (!cached.batch->evaluate(*gpu_evaluator_, efs_valid_set_, cached.indices, true, &error))
             GPERROR("GPU validation EFS failed: " + error);
     }
+    return 0.;
 }
 #endif
 
 void TrainNonlinear::AccumulateGard(double &f, Eigen::VectorXd &gard)
 {
     RequireCurrentParameterLayout();
+    if (!GpuCurvatureMode())
+        ValidateGpuCurvatureSettings();
+#ifdef IMRMLP_GPU
+    std::optional<GpuObjectiveTransaction> transaction;
+    if (GpuCurvatureMode())
+        transaction.emplace(*this, &f, &gard);
+#endif
     loss = 0;
     f = 0;
     emonitor.init();
@@ -1393,7 +2896,7 @@ void TrainNonlinear::AccumulateGard(double &f, Eigen::VectorXd &gard)
             for (int i = 0; i < train_set_size; ++i)
                 AddLossGard(i, loss);
         };
-        if (collective_evaluation_errors_)
+        if (collective_evaluation_errors_ || properties->active())
             Training::collective_try(accumulate);
         else
             accumulate();
@@ -1421,7 +2924,7 @@ void TrainNonlinear::AccumulateGard(double &f, Eigen::VectorXd &gard)
     gard = loss_gard;
     f = loss;
 #endif
-    if (collective_evaluation_errors_)
+    if (collective_evaluation_errors_ || properties->active())
         Training::collective_try(
             [&]
             {
@@ -1455,6 +2958,12 @@ void TrainNonlinear::AccumulateGard(double &f, Eigen::VectorXd &gard)
                             mpi_sync_seconds, mpi_reduce_seconds, mpi_broadcast_seconds));
     }
 #endif
+    if (properties->active())
+    {
+        Eigen::VectorXd property_gradient;
+        f += properties->evaluate(*p_pot, &property_gradient);
+        gard += property_gradient;
+    }
     emonitor.report();
     qmonitor.report(train_set_size_all);
     if (!defer_validation_)
@@ -1474,6 +2983,13 @@ void TrainNonlinear::AccumulateGard(double &f, alglib::real_1d_array &gard)
 void TrainNonlinear::AccumulateLoss(double &f)
 {
     RequireCurrentParameterLayout();
+    if (!GpuCurvatureMode())
+        ValidateGpuCurvatureSettings();
+#ifdef IMRMLP_GPU
+    std::optional<GpuObjectiveTransaction> transaction;
+    if (GpuCurvatureMode())
+        transaction.emplace(*this, &f, nullptr);
+#endif
     loss = 0;
     f = 0;
     emonitor.init();
@@ -1494,8 +3010,15 @@ void TrainNonlinear::AccumulateLoss(double &f)
     else
 #endif
     {
-        for (int i = 0; i < train_set_size; ++i)
-            AddLoss(i, loss);
+        const auto accumulate = [&]
+        {
+            for (int i = 0; i < train_set_size; ++i)
+                AddLoss(i, loss);
+        };
+        if (properties->active())
+            Training::collective_try(accumulate);
+        else
+            accumulate();
     }
 #ifdef IMRMLP_MPI
     MPI_Reduce(&loss, &f, 1, MPI_DOUBLE, MPI_SUM, 0, mpi.comm);
@@ -1511,6 +3034,7 @@ void TrainNonlinear::AccumulateLoss(double &f)
 #ifdef IMRMLP_MPI
     MPI_Bcast(&f, 1, MPI_DOUBLE, 0, mpi.comm);
 #endif
+    f += properties->evaluate(*p_pot);
     emonitor.report();
     qmonitor.report(train_set_size_all);
     if (!defer_validation_)
@@ -1519,21 +3043,55 @@ void TrainNonlinear::AccumulateLoss(double &f)
 
 void TrainNonlinear::EvaluateValidation()
 {
+#ifdef IMRMLP_GPU
+    GpuValidationFailureGuard failure_guard{gpu_evaluator_};
+#endif
     RequireCurrentParameterLayout();
+#ifdef IMRMLP_GPU
+    if (GpuCurvatureMode())
+        ValidateGpuValidationState();
+#endif
     if (valid_set_size_all == 0)
         return;
+    ValidateGpuValidationLabels(valid_set_);
+    if (!GpuCurvatureMode() && efs_valid_set_.size() != valid_set_.size())
+        GPERROR("Validation execution mode changed; call init_valid again before evaluation");
+#ifdef IMRMLP_GPU
+    std::optional<GpuObjectiveTransaction> transaction;
+    std::array<std::uint64_t, 2> fingerprint{};
+    if (GpuCurvatureMode())
+    {
+        ValidateGpuValidationState();
+        transaction.emplace(*this);
+        fingerprint = GpuValidationFingerprint();
+    }
+#endif
     const auto start = std::chrono::steady_clock::now();
+    const ErrorMonitor previous_monitor = emonitor_valid;
+    const ChargeErrorMonitor previous_charge = qmonitor_valid;
     emonitor_valid.init();
     qmonitor_valid.init();
     double unused = 0.;
-    if (collective_evaluation_errors_)
-        Training::collective_try(
-            [&]
-            {
-                AccumulateTestErr(unused);
-            });
-    else
-        AccumulateTestErr(unused);
+    try
+    {
+        if (collective_evaluation_errors_)
+            Training::collective_try(
+                [&]
+                {
+                    AccumulateTestErr(unused);
+                });
+        else
+            AccumulateTestErr(unused);
+    }
+    catch (...)
+    {
+        if (GpuCurvatureMode())
+        {
+            emonitor_valid = previous_monitor;
+            qmonitor_valid = previous_charge;
+        }
+        throw;
+    }
     if (cg_active_)
         Training::collective_try(
             [&]
@@ -1569,6 +3127,11 @@ void TrainNonlinear::EvaluateValidation()
         !Eigen::Map<const Eigen::VectorXd>(validation_coefficients_.data(), n_relax_coeffs)
              .allFinite())
         GPERROR("CG validation returned non-finite coefficients");
+#ifdef IMRMLP_GPU
+    if (GpuCurvatureMode())
+        validation_fingerprint_ = fingerprint;
+#endif
+    validation_report_cached_ = true;
     validation_current_ = true;
     ++validation_evaluations;
     Message(fmt::format(
@@ -1577,10 +3140,44 @@ void TrainNonlinear::EvaluateValidation()
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count()));
 }
 
+void TrainNonlinear::ConsiderPropertyValidation()
+{
+    if (properties->selects_validation())
+        properties->consider_validation(*p_pot, valid_set_, validation_metric);
+}
+
 void TrainNonlinear::ValidateAcceptedPoint(const double *coeffs, int iteration, bool force)
 {
-    if (valid_set_size_all == 0 || (!force && iteration % validation_interval != 0))
+    RequireCurrentParameterLayout();
+#ifdef IMRMLP_GPU
+    GpuValidationFailureGuard failure_guard{gpu_evaluator_};
+    // Retire previous host packing before new rollback/current-point storage,
+    // including calls that will reuse a report under a lowered host cap.
+    if (GpuCurvatureMode() && gpu_batch_)
+        gpu_batch_ = std::make_unique<Potentials::MTPGpuBatch>();
+#endif
+    ValidateGpuCurvatureSettings();
+    if (validation_interval < 1)
+        GPERROR("fit:validation_interval must be positive");
+#ifdef IMRMLP_GPU
+    if (GpuCurvatureMode())
+        ValidateGpuValidationState();
+#endif
+    if (!force && iteration % validation_interval != 0)
         return;
+    if (valid_set_size_all == 0)
+    {
+        if (properties->selects_validation())
+        {
+            Training::collective_try(
+                [&]
+                {
+                    SetOptimizerCoeffs(coeffs);
+                });
+            ConsiderPropertyValidation();
+        }
+        return;
+    }
     // The last line-search probe need not be the accepted optimizer point.
     std::vector<double> current(n_relax_coeffs);
     auto set_current = [&]
@@ -1593,6 +3190,14 @@ void TrainNonlinear::ValidateAcceptedPoint(const double *coeffs, int iteration, 
     else
         set_current();
     int changed = current != validation_coefficients_;
+#ifdef IMRMLP_GPU
+    if (GpuCurvatureMode())
+    {
+        ValidateGpuValidationState(); // even a cache hit must enforce current guards/cap
+        changed = changed || !validation_report_cached_ ||
+                  GpuValidationFingerprint() != validation_fingerprint_;
+    }
+#endif
 #ifdef IMRMLP_MPI
     // Every rank must participate, even ranks with no local validation data.
     MPI_Allreduce(MPI_IN_PLACE, &changed, 1, MPI_INT, MPI_MAX, mpi.comm);
@@ -1604,11 +3209,32 @@ void TrainNonlinear::ValidateAcceptedPoint(const double *coeffs, int iteration, 
     Message(fmt::format("Validation at accepted iteration {}{}", iteration,
                         changed ? "" : " (reused current metrics)"));
     DisplayValidation();
+    ConsiderPropertyValidation();
 }
 
 void TrainNonlinear::AccumulateTestErr(double &f)
 {
+#ifdef IMRMLP_GPU
+    GpuValidationFailureGuard failure_guard{gpu_evaluator_};
+    // Retire previous host packing before new rollback/current-point storage,
+    // including calls that will reuse a report under a lowered host cap.
+    if (GpuCurvatureMode() && gpu_batch_)
+        gpu_batch_ = std::make_unique<Potentials::MTPGpuBatch>();
+#endif
     RequireCurrentParameterLayout();
+    ValidateGpuValidationLabels(valid_set_);
+    if (!GpuCurvatureMode() && efs_valid_set_.size() != valid_set_.size())
+        GPERROR("Validation execution mode changed; call init_valid again before evaluation");
+#ifdef IMRMLP_GPU
+    if (GpuCurvatureMode())
+    {
+        const double value = EvaluateGpuValidation();
+        f = value;
+        validation_report_cached_ = false;
+        validation_current_ = false;
+        return;
+    }
+#endif
     f = 0;
 #ifdef IMRMLP_GPU
     if (training_device != "cpu")
@@ -1771,6 +3397,31 @@ void gnl_bfgsrep(const alglib::real_1d_array &x, double func, void *ptr)
 // TODO: adopt a diagonal Hessian-based preconditioner
 void TrainNonlinear::TrainNonLinearBFGS(int limit)
 {
+    if (properties->needs_recovery())
+    {
+        const double previous_step = scaled_step_max;
+        try
+        {
+            properties->optimize(
+                *p_pot,
+                [&]
+                {
+                    TrainNonLinearBFGS(limit);
+                },
+                [&](double bound)
+                {
+                    scaled_step_max = previous_step > 0 ? std::min(previous_step, bound) : bound;
+                });
+        }
+        catch (...)
+        {
+            scaled_step_max = previous_step;
+            throw;
+        }
+        scaled_step_max = previous_step;
+        return;
+    }
+
     RequireCurrentParameterLayout();
     InvalidateCGResult();
     ValidationDeferral defer(defer_validation_);
@@ -2160,7 +3811,20 @@ void TrainNonlinear::ValidateLinearRefitSettings(bool respect_mask) const
     if (linear_refit_settings.mode == "off")
         return;
     if (training_device != "cpu")
-        GPERROR("Linear refit requires CPU observations");
+    {
+        if (weight_charge != 0. || hvp_fit.weight != 0. || hessian_fit.weight != 0.)
+            GPERROR("GPU linear refit supports E/F/S observations only");
+        if (linear_refit_gpu_workspace_mib <= 0 ||
+            size_t(linear_refit_gpu_workspace_mib) > (std::numeric_limits<size_t>::max() >> 20))
+            GPERROR("fit:linear_refit_gpu_workspace_mib must be positive and fit in size_t bytes");
+        if (p_pot && (typeid(*p_pot) != typeid(Potentials::PotMTP) ||
+                      static_cast<const Potentials::PotMTP *>(p_pot)->radial_mode != 0))
+            GPERROR("GPU linear refit requires ordinary PotMTP with radial_mode=0");
+#ifdef IMRMLP_GPU
+        if (p_pot && (!gpu_evaluator_ || !gpu_batch_ || gpu_initialized_device_id_ < 0))
+            GPERROR("Reinitialize the trainer before switching linear refit to a GPU backend");
+#endif
+    }
     if (linear_refit_settings.solver != "qr_svd")
         GPERROR("Unknown linear refit solver");
     if (!std::isfinite(linear_refit_settings.rtol) || linear_refit_settings.rtol < 0. ||
@@ -2185,7 +3849,10 @@ void TrainNonlinear::ValidateLinearRefitSettings(bool respect_mask) const
 
 void TrainNonlinear::TrainLinearRefit()
 {
+    ConsiderPropertyValidation();
     TrainLinearRefitImpl(false);
+    ConsiderPropertyValidation();
+    properties->apply_selection(*p_pot);
 }
 
 void TrainNonlinear::TrainLinearRefitImpl(bool validate_final)
@@ -2225,8 +3892,10 @@ void TrainNonlinear::TrainLinearRefitImpl(bool validate_final)
                         *p_pot, Training::model_output_suffix(potfilesave, ".pre-refit"), sample);
             });
         auto observation_settings = linear_refit_settings;
+        observation_settings.properties = properties;
         observation_settings.hvp = hvp_fit;
         observation_settings.hessian = hessian_fit;
+        observation_settings.observations.device = training_device;
         if (weight_charge > 0.)
         {
             observation_settings.charge_weight = [&](const Atoms &atom)
@@ -2238,8 +3907,74 @@ void TrainNonlinear::TrainLinearRefitImpl(bool validate_final)
                 return total_charge_target(atom);
             };
         }
-        linear_refit(*p_pot, training_set_, trainint_set_nbhs_, efs_weights(), weight_penatly,
-                     observation_settings);
+#ifdef IMRMLP_GPU
+        if (training_device != "cpu")
+        {
+            auto &options = observation_settings.observations;
+            options.gpu_id = gpu_initialized_device_id_;
+            options.gpu_workspace_bytes = size_t(linear_refit_gpu_workspace_mib) << 20;
+            if (gpu_memory_budget_bytes_ <= options.gpu_workspace_bytes)
+                GPERROR("GPU linear refit workspace leaves no forward memory budget");
+            options.gpu_memory_bytes = gpu_memory_budget_bytes_ - options.gpu_workspace_bytes;
+            std::vector<int> indices(train_set_size);
+            std::iota(indices.begin(), indices.end(), 0);
+            const auto chunks = MakeGpuChunks(indices);
+            size_t max_atoms = 1, max_structures = 1;
+            for (const auto &chunk : chunks)
+            {
+                size_t atoms = 0;
+                for (int index : chunk)
+                {
+                    if (training_set_[index].size() >
+                        size_t(std::numeric_limits<int>::max()) - atoms)
+                        GPERROR("GPU linear refit batch atom count exceeds integer indexing");
+                    atoms += training_set_[index].size();
+                }
+                max_atoms = std::max(max_atoms, atoms);
+                max_structures = std::max(max_structures, chunk.size());
+            }
+            if (max_atoms > size_t(std::numeric_limits<int>::max()) ||
+                max_structures > size_t(std::numeric_limits<int>::max()))
+                GPERROR("GPU linear refit batch exceeds integer indexing");
+            options.gpu_batch_atoms = int(max_atoms);
+            options.gpu_batch_structures = int(max_structures);
+            options.validate();
+            gpu_cached_batches_.clear();
+            gpu_validation_batches_.clear();
+            gpu_batch_.reset();
+            gpu_evaluator_.reset();
+            auto restore_resources = [&]
+            {
+                Training::collective_try(
+                    [&]
+                    {
+                        auto evaluator = std::make_unique<Potentials::MTPGpuEvaluator>();
+                        auto batch = std::make_unique<Potentials::MTPGpuBatch>();
+                        batch->configure_gradient_reduction(gpu_deterministic_reduction,
+                                                            gpu_radial_parameter_tile);
+                        std::string error;
+                        if (!evaluator->initialize(*p_pot, gpu_initialized_device_id_, &error))
+                            GPERROR("Unable to restore GPU training after linear refit: " + error);
+                        gpu_evaluator_ = std::move(evaluator);
+                        gpu_batch_ = std::move(batch);
+                    });
+            };
+            try
+            {
+                linear_refit(*p_pot, training_set_, trainint_set_nbhs_, efs_weights(),
+                             weight_penatly, observation_settings);
+                restore_resources();
+            }
+            catch (...)
+            {
+                restore_resources();
+                throw;
+            }
+        }
+        else
+#endif
+            linear_refit(*p_pot, training_set_, trainint_set_nbhs_, efs_weights(),
+                         weight_penatly, observation_settings);
         validation_current_ = false;
         validation_coefficients_.clear();
         if (validate_final)
@@ -2247,7 +3982,7 @@ void TrainNonlinear::TrainLinearRefitImpl(bool validate_final)
         Training::collective_try(
             [&]
             {
-                if (mpi.rank == 0)
+                if (!properties->configured() && mpi.rank == 0)
                     Training::publish_conditional_linear(*p_pot, potfilesave, sample);
             });
         p_pot->nl_get_coeffs(x.data());
@@ -2399,6 +4134,8 @@ void TrainNonlinear::TrainNonLinearSGD(int epochs)
             Message(" loss: " + std::to_string(loss_mpi));
             ++bfgs_iter;
         }
+        properties->evaluate(*p_pot);
+        ConsiderPropertyValidation();
         if (iepoch % save_every_it == 0)
             Training::collective_try(
                 [&]
@@ -2658,62 +4395,127 @@ void TrainNonlinear::SGDUpdate(int local_batch_size)
         return;
     }
 
-    // sum all loss and penalty, and broadcast
-    loss_mpi = 0;
-    memset(loss_gard_mpi.data(), 0, n_relax_coeffs * sizeof(double));
-    MPI_Reduce(&loss, &loss_mpi, 1, MPI_DOUBLE, MPI_SUM, 0, mpi.comm);
-    MPI_Reduce(loss_gard.data(), loss_gard_mpi.data(), n_relax_coeffs, MPI_DOUBLE, MPI_SUM, 0,
-               mpi.comm);
-    // update coeffs
-    if (mpi.rank == 0)
+    Eigen::VectorXd property_initial;
+    Eigen::VectorXd previous_update, previous_momentum;
+    std::unique_ptr<Training::SGDScheduler> previous_scheduler;
+    const auto previous_random = properties->sampling_engine;
+    const auto previous_sampled_updates = properties->sampled_updates;
+    const auto previous_step_scale = properties->sgd_step_scale;
+    if (properties->active())
     {
-        int soffset = 0;
-        double inv_batch = 1.0 / static_cast<double>(global_batch_size);
-        for (int i = soffset; i < n_relax_coeffs; ++i)
+        Training::collective_try(
+            [&]
+            {
+                property_initial.resize(p_pot->get_NL_coeffs_count());
+                p_pot->nl_get_coeffs(property_initial.data());
+                previous_update = update_vector;
+                previous_momentum = update_vector_last;
+                if (sgd_scheduler)
+                    previous_scheduler = sgd_scheduler->clone();
+            });
+        if (properties->sampling != "full")
+            properties->evaluate(*p_pot);
+    }
+    try
+    {
+        // sum all loss and penalty, and broadcast
+        loss_mpi = 0;
+        memset(loss_gard_mpi.data(), 0, n_relax_coeffs * sizeof(double));
+        MPI_Reduce(&loss, &loss_mpi, 1, MPI_DOUBLE, MPI_SUM, 0, mpi.comm);
+        MPI_Reduce(loss_gard.data(), loss_gard_mpi.data(), n_relax_coeffs, MPI_DOUBLE, MPI_SUM, 0,
+                   mpi.comm);
+        Eigen::VectorXd property_gradient;
+        const double property_loss =
+            properties->active() ? properties->evaluate_sampled(*p_pot, &property_gradient) : 0.;
+        // update coeffs
+        if (mpi.rank == 0)
         {
-            loss_gard_mpi[i] *= inv_batch;
-            loss_gard_mpi[i] += pgard[i];
-            if (!trainable_mask.empty() && !trainable_mask[i])
-                loss_gard_mpi[i] = 0.0;
-        }
-        // Gradient clipping
-        if (clip_gradient > 0.0)
-        {
+            loss_mpi += global_batch_size * property_loss;
+            int soffset = 0;
+            double inv_batch = 1.0 / static_cast<double>(global_batch_size);
             for (int i = soffset; i < n_relax_coeffs; ++i)
             {
-                loss_gard_mpi[i] =
-                    std::max(-clip_gradient, std::min(loss_gard_mpi[i], clip_gradient));
+                loss_gard_mpi[i] *= inv_batch;
+                loss_gard_mpi[i] += pgard[i];
+                if (properties->active())
+                    loss_gard_mpi[i] += property_gradient[i];
+                if (!trainable_mask.empty() && !trainable_mask[i])
+                    loss_gard_mpi[i] = 0.0;
             }
-        }
-        p_pot->nl_get_coeffs(x.data());
-        double current_lr = learning_rate;
-        if (sgd_scheduler)
-        {
-            sgd_scheduler->on_step(bfgs_iter);
-            current_lr = sgd_scheduler->get_lr();
-        }
-        for (int i = 0; i < n_relax_coeffs; ++i)
-        {
-            if (!trainable_mask.empty() && !trainable_mask[i])
+            // Gradient clipping
+            if (clip_gradient > 0.0)
             {
-                update_vector[i] = update_vector_last[i] = 0.;
-                continue;
+                for (int i = soffset; i < n_relax_coeffs; ++i)
+                {
+                    loss_gard_mpi[i] =
+                        std::max(-clip_gradient, std::min(loss_gard_mpi[i], clip_gradient));
+                }
             }
-            update_vector[i] = current_lr * loss_gard_mpi[i] + momentum * update_vector_last[i];
-            x[i] -= update_vector[i];
-            update_vector_last[i] = update_vector[i];
+            p_pot->nl_get_coeffs(x.data());
+            double current_lr = learning_rate;
+            if (sgd_scheduler)
+            {
+                sgd_scheduler->on_step(bfgs_iter);
+                current_lr = sgd_scheduler->get_lr();
+            }
+            for (int i = 0; i < n_relax_coeffs; ++i)
+            {
+                if (!trainable_mask.empty() && !trainable_mask[i])
+                {
+                    update_vector[i] = update_vector_last[i] = 0.;
+                    continue;
+                }
+                update_vector[i] = current_lr *
+                                       (properties->active() ? properties->sgd_step_scale : 1.) *
+                                       loss_gard_mpi[i] +
+                                   momentum * update_vector_last[i];
+                x[i] -= update_vector[i];
+                update_vector_last[i] = update_vector[i];
+            }
         }
-    }
-    // Broadcast
+        // Broadcast
 #ifdef IMRMLP_MPI
-    MPI_Bcast(x.data(), n_relax_coeffs, MPI_DOUBLE, 0, mpi.comm);
+        MPI_Bcast(x.data(), n_relax_coeffs, MPI_DOUBLE, 0, mpi.comm);
 #endif
-    Training::collective_try(
-        [&]
+        Training::collective_try(
+            [&]
+            {
+                p_pot->nl_set_coeffs(x.data());
+            });
+        if (properties->active())
         {
-            p_pot->nl_set_coeffs(x.data());
-            InitPenaltyGard();
-        });
+            const double fraction = properties->backtrack(*p_pot, property_initial, x);
+            p_pot->nl_get_coeffs(x.data());
+            update_vector *= fraction;
+            update_vector_last *= fraction;
+            properties->sgd_step_scale *= fraction;
+        }
+        Training::collective_try(
+            [&]
+            {
+                InitPenaltyGard();
+            });
+    }
+    catch (...)
+    {
+        if (properties->active())
+        {
+            Training::collective_try(
+                [&]
+                {
+                    p_pot->nl_set_coeffs(property_initial.data());
+                    p_pot->nl_get_coeffs(x.data());
+                    update_vector = previous_update;
+                    update_vector_last = previous_momentum;
+                    sgd_scheduler = std::move(previous_scheduler);
+                    properties->sampling_engine = previous_random;
+                    properties->sampled_updates = previous_sampled_updates;
+                    properties->sgd_step_scale = previous_step_scale;
+                    InitPenaltyGard();
+                });
+        }
+        throw;
+    }
 }
 
 void TrainNonlinear::InvalidateCGResult()
@@ -2730,9 +4532,9 @@ void TrainNonlinear::ValidateCGSettingsImpl(int limit, bool terminal_refit) cons
         if (!MLIPCore::GpuDirect::valid_device(training_device) ||
             !MLIPCore::GpuDirect::device_supported(training_device))
             GPERROR("CG requested an unavailable GPU backend");
-        if (weight_charge > 0. || hvp_fit.weight > 0. || hessian_fit.weight > 0.)
-            GPERROR(
-                "GPU CG supports E/F/S objectives; charge, HVP and full-Hessian losses require CPU");
+        ValidateGpuCurvatureSettings();
+        if (weight_charge > 0.)
+            GPERROR("GPU CG does not support charge objectives");
 #ifdef IMRMLP_GPU
         if (p_pot && (!gpu_evaluator_ || !gpu_evaluator_->initialized()))
             GPERROR("Reinitialize the trainer before switching CG to a GPU backend");
@@ -2922,6 +4724,11 @@ void TrainNonlinear::SaveCGPoint(const std::string &path)
 {
     if (mpi.rank != 0)
         return;
+    if (properties->configured())
+    {
+        properties->verify_local(*p_pot, path);
+        return;
+    }
     namespace fs = std::filesystem;
     const fs::path destination(path);
     if (destination.empty() || destination.filename().empty())
@@ -3103,6 +4910,31 @@ double TrainNonlinear::operator()(const Eigen::VectorXd &x_, Eigen::VectorXd &g_
 
 void TrainNonlinear::TrainNonLinearCG(int limit)
 {
+    if (properties->needs_recovery())
+    {
+        const double previous_step = scaled_step_max;
+        try
+        {
+            properties->optimize(
+                *p_pot,
+                [&]
+                {
+                    TrainNonLinearCG(limit);
+                },
+                [&](double bound)
+                {
+                    scaled_step_max = previous_step > 0 ? std::min(previous_step, bound) : bound;
+                });
+        }
+        catch (...)
+        {
+            scaled_step_max = previous_step;
+            throw;
+        }
+        scaled_step_max = previous_step;
+        return;
+    }
+
     RequireCurrentParameterLayout();
     ValidationDeferral active(cg_active_);
     ValidationDeferral defer(defer_validation_);
@@ -3531,7 +5363,12 @@ void TrainNonlinear::TrainNonLinearCG(int limit)
 void TrainNonlinear::save_current(std::string fnm)
 {
     RequireCurrentParameterLayout();
-    if (mpi.rank == 0)
+    if (properties->configured())
+    {
+        if (fnm != potfilesave)
+            properties->verify_local(*p_pot, fnm);
+    }
+    else if (mpi.rank == 0)
         Training::save_trained_model(*p_pot, fnm);
 }
 
@@ -3637,8 +5474,9 @@ void TrainNonlinear::check_grad(int ind, double nudge)
 void TrainNonlinear::display_iteration_log(double &f)
 {
     if (hessian_fit.weight > 0)
-        Message(fmt::format(" Full Hessian FD monitor: loss = {} RMS = {}", emonitor.loss_h,
-                            emonitor.hrms));
+        Message(fmt::format(" Full Hessian {} monitor: loss = {} RMS = {}",
+                            curvature_method == "finite_difference" ? "FD" : "analytic",
+                            emonitor.loss_h, emonitor.hrms));
     if (hvp_fit.weight > 0)
     {
         Message(
@@ -3646,9 +5484,9 @@ void TrainNonlinear::display_iteration_log(double &f)
     }
 
     Message(fmt::format(
-        "Iteration {} : loss_f = {} f_real = {} f_eng = {} f_fce = {} f_str = {} f_charge = {} f_pnal = {} ",
+        "Iteration {} : loss_f = {} f_real = {} f_eng = {} f_fce = {} f_str = {} f_charge = {} f_phys = {} f_pnal = {} ",
         bfgs_iter, f, f - ploss, emonitor.loss_e, emonitor.loss_f, emonitor.loss_s, qmonitor.loss_q,
-        ploss));
+        properties->active() ? properties->last_loss : 0., ploss));
     Message(fmt::format(" Train monitor: EATRMS = {:.5f} FRMS = {:.5f} SRMS = {:.5f}",
                         emonitor.erms * 1000, emonitor.frms * 1000, emonitor.srms));
     if (p_pot->supports_total_charge_training())
@@ -3664,7 +5502,9 @@ void TrainNonlinear::DisplayValidation() const
     if (validation_current_ && valid_set_size_all > 0)
     {
         if (hessian_fit.weight > 0)
-            Message(fmt::format(" Test full Hessian FD: RMS = {}", emonitor_valid.hrms));
+            Message(fmt::format(" Test full Hessian {}: RMS = {}",
+                                curvature_method == "finite_difference" ? "FD" : "analytic",
+                                emonitor_valid.hrms));
         if (hvp_fit.weight > 0)
             Message(fmt::format(" Test HVP: RMS = {}", emonitor_valid.hvp_rms));
         Message(fmt::format(" Test monitor: EATRMS = {:.5f} FRMS = {:.5f} SRMS = {:.5f}",
@@ -3693,8 +5533,10 @@ void TrainNonlinear::AddHVPLoss(const Atoms &atom, double normalization, double 
             p_pot->AccumulateEFSCombinationGard(prediction, nbhs, 0., weights, stress, fweights,
                                                 loss_gard.data());
         };
-    const auto result =
-        Training::finite_difference_hvp_loss(*p_pot, atom, hvp_fit, normalization, backward);
+    const auto result = Training::curvature_loss(
+        *p_pot, atom, hvp_fit, false, curvature_method, normalization,
+        gradient ? std::span<double>(loss_gard.data(), loss_gard.size()) : std::span<double>{},
+        backward);
     loss += result.loss;
     monitor.add_hvp(result);
 }
@@ -3706,13 +5548,6 @@ void TrainNonlinear::AddHessianLoss(const Atoms &atom, double normalization, dou
     if (hessian_fit.weight == 0 || !atom.have_hessian)
         return;
     validate_hessian_label(atom);
-    const int ndof = 3 * atom.size();
-    Atoms probes = atom;
-    probes.hvp_directions_ = Eigen::MatrixXd::Identity(ndof, ndof);
-    probes.hvp_targets_ = atom.hessian_;
-    auto fit = hessian_fit;
-    // HVP loss averages over probes; a full matrix uses its Frobenius sum.
-    fit.weight *= ndof;
     Training::ForcePullback backward;
     if (gradient)
         backward =
@@ -3722,8 +5557,10 @@ void TrainNonlinear::AddHessianLoss(const Atoms &atom, double normalization, dou
             p_pot->AccumulateEFSCombinationGard(prediction, nbhs, 0., weights, stress, fweights,
                                                 loss_gard.data());
         };
-    const auto result =
-        Training::finite_difference_hvp_loss(*p_pot, probes, fit, normalization, backward);
+    const auto result = Training::curvature_loss(
+        *p_pot, atom, hessian_fit, true, curvature_method, normalization,
+        gradient ? std::span<double>(loss_gard.data(), loss_gard.size()) : std::span<double>{},
+        backward);
     loss += result.loss;
     monitor.sq_hessian_error += result.squared_error;
     monitor.loss_h += result.loss;
@@ -3816,7 +5653,7 @@ Eigen::Index TrainNonlinear::WeightedResidualCount() const
         if (hessian_fit.weight > 0. && a.has_hessian())
             count += ndof * ndof;
     }
-    return count;
+    return count + properties->local_residual_count();
 }
 
 void TrainNonlinear::AccumulateResidualVJP(const Eigen::VectorXd &cotangents,
@@ -3891,23 +5728,24 @@ void TrainNonlinear::AccumulateResidualVJP(const Eigen::VectorXd &cotangents,
             for (int j = 0; j < weights.cols(); ++j)
                 for (int i = 0; i < ndof; ++i)
                     weights(i, j) = weight * cotangents[row++];
-            Training::finite_difference_hvp_vjp(*p_pot, a, hvp_fit.step, weights, backward);
+            Eigen::Map<const Eigen::VectorXd> seeds(weights.data(), weights.size());
+            Training::curvature_vjp(*p_pot, a, hvp_fit.step, false, curvature_method, seeds,
+                                    {gradient.data(), size_t(gradient.size())}, backward);
         }
         if (hessian_fit.weight > 0. && a.has_hessian())
         {
-            Atoms probes = a;
-            probes.hvp_directions_ = Eigen::MatrixXd::Identity(ndof, ndof);
-            probes.hvp_targets_ = a.hessian_;
             Eigen::MatrixXd weights(ndof, ndof);
             const double weight = root_weight(hessian_fit.weight * a.fitness * cc /
                                               std::pow(a.size(), hessian_fit.power));
             for (int j = 0; j < ndof; ++j)
                 for (int i = 0; i < ndof; ++i)
                     weights(i, j) = weight * cotangents[row++];
-            Training::finite_difference_hvp_vjp(*p_pot, probes, hessian_fit.step, weights,
-                                                backward);
+            Eigen::Map<const Eigen::VectorXd> seeds(weights.data(), weights.size());
+            Training::curvature_vjp(*p_pot, a, hessian_fit.step, true, curvature_method, seeds,
+                                    {gradient.data(), size_t(gradient.size())}, backward);
         }
     }
+    gradient += properties->local_residual_vjp(*p_pot, cotangents.tail(cotangents.size() - row));
     if (!gradient.allFinite())
         GPERROR("Non-finite weighted residual VJP");
     if (!trainable_mask.empty())

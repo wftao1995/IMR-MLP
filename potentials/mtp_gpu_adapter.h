@@ -260,6 +260,10 @@ class MTPGpuBatch
                              const std::vector<double> &dloss_dstress, double *gradient,
                              int gradient_count, bool accumulate = false,
                              std::string *error = nullptr);
+    bool evaluate_analytic_curvature_loss(MTPGpuEvaluator &, const double *direction,
+                                          const double *target, size_t count, double weight,
+                                          MLIPCore::GpuDirect::MTPGpuHVPPairMetrics &,
+                                          std::string *error = nullptr);
     bool evaluate_hvp_pair_loss(MTPGpuEvaluator &evaluator, const double *target,
                                 size_t target_count, double epsilon, double observation_weight,
                                 MLIPCore::GpuDirect::MTPGpuHVPPairMetrics &metrics,

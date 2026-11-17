@@ -70,6 +70,18 @@
       "destination": "mlip-core/gpu-direct/mtp_gpu_direct.h"
     },
     {
+      "source": "runtime/mtp/gpu-direct/analytic_curvature_training.cuh",
+      "destination": "mlip-core/gpu-direct/analytic_curvature_training.cuh"
+    },
+    {
+      "source": "runtime/mtp/gpu-direct/analytic_curvature_training_impl.cuh",
+      "destination": "mlip-core/gpu-direct/analytic_curvature_training_impl.cuh"
+    },
+    {
+      "source": "potentials/mtp_directional_jet.h",
+      "destination": "mlip-core/gpu-direct/mtp_directional_jet.h"
+    },
+    {
       "source": "runtime/mtp/gpu-direct/sog_gpu.cu",
       "destination": "mlip-core/gpu-direct/sog_gpu.cu"
     },

@@ -2039,6 +2039,28 @@ bool MTPGpuBatch::evaluate_loss(
     return guard.success;
 }
 
+bool MTPGpuBatch::evaluate_analytic_curvature_loss(
+    MTPGpuEvaluator &evaluator, const double *direction, const double *target, size_t count,
+    double weight, MLIPCore::GpuDirect::MTPGpuHVPPairMetrics &metrics, std::string *error)
+{
+    TrainingCallGuard guard{evaluator};
+    prepared_loss_token_ = {};
+    if (!built_ || !complete_cartesian_ || !host_memory_budget_bytes_ || !evaluator.initialized() ||
+        evaluator.linear_energy_column_count() <= 0 ||
+        !evaluator.context().memory_stats().training_memory_budget_bytes || count != 3 * types_.size())
+        return set_error(error,
+                         "Analytical curvature requires a bounded complete ordinary MTP batch");
+    auto compute = request();
+    compute.memory_budget_bytes = evaluator.context().memory_stats().training_memory_budget_bytes;
+    compute.reuse_topology = can_reuse_topology(evaluator, true);
+    if (!evaluator.context().prepare_analytic_curvature_loss(
+            compute, direction, target, count, weight, metrics, prepared_loss_token_, error))
+        return false;
+    record_uploaded_topology(evaluator);
+    guard.success = true;
+    return true;
+}
+
 bool MTPGpuBatch::evaluate_hvp_pair_loss(MTPGpuEvaluator &evaluator, const double *target,
                                          size_t target_count, double epsilon,
                                          double observation_weight,

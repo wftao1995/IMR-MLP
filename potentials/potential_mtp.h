@@ -1557,6 +1557,10 @@ class PotMTP : public AnyPotential
         return true;
     }
 
+    bool supports_analytical_hvp_parameter_gradient() const override;
+    void AccumulateHVPParameterGradient(Atoms &, AnyNeighborhoods &, const Eigen::VectorXd &,
+                                        const Eigen::VectorXd &, std::span<double>) override;
+
     using AnyPotential::applyHessianVectorProduct;
     /// Columns are the Cartesian H_j * direction for each linear basis j.
     /// Does not construct any dense coordinate Hessian.

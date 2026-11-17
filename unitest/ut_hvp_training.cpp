@@ -239,6 +239,67 @@ TEST_CASE("Generic nonlinear trainer includes HVP-only data in loss and gradient
     REQUIRE(trainer.emonitor.nhvp == 24);
 }
 
+TEST_CASE("Nonlinear training adds the physical property loss and gradient",
+          "[training][properties]")
+{
+    Potentials::PotMTP pot("unitest/test-data/case-mtp-les/les.mtp");
+    pot.train_init();
+    pot.set_inited();
+    std::vector<Atoms> atoms{structure()};
+    std::vector<Neighborhoods> nbhs;
+    nbhs.emplace_back(atoms[0], pot.cutoff);
+    auto s = generic_settings();
+    TrainNonlinear baseline(s);
+    baseline.init(atoms, nbhs, &pot);
+    double baseline_loss = 0.;
+    Eigen::VectorXd baseline_gradient(pot.get_NL_coeffs_count());
+    baseline.AccumulateGard(baseline_loss, baseline_gradient);
+
+    using namespace Training::Properties;
+    PropertyProblem problem;
+    State state;
+    state.id = "a";
+    state.atoms = atoms[0];
+    problem.states = {state};
+    Expression energy;
+    energy.kind = Expression::Quantity;
+    energy.state = "a";
+    energy.quantity = "energy";
+    Observation observation;
+    observation.id = "energy";
+    observation.unit = "eV";
+    observation.scale = 0.4;
+    observation.components = {energy};
+    observation.targets = Eigen::VectorXd::Constant(1, 0.7);
+    problem.observations = {observation};
+    PropertyEvaluation expected(pot, problem);
+    TrainNonlinear joint(s);
+    joint.properties->set_problem(problem);
+    joint.properties->weight = 2.3;
+    joint.init(atoms, nbhs, &pot);
+    double joint_loss = 0.;
+    Eigen::VectorXd joint_gradient(pot.get_NL_coeffs_count());
+    joint.AccumulateGard(joint_loss, joint_gradient);
+    REQUIRE(joint_loss - baseline_loss == Approx(2.3 * expected.result().loss).margin(1e-10));
+    REQUIRE((joint_gradient - baseline_gradient).isApprox(2.3 * expected.loss_gradient(), 1e-9));
+    double value = 0.;
+    joint.AccumulateLoss(value);
+    REQUIRE(value == Approx(joint_loss).margin(1e-10));
+
+    LinearRefitSettings refit;
+    refit.mode = "sr";
+    refit.report.clear();
+    refit.hvp = {.7, 0., 1e-4};
+    refit.properties = joint.properties;
+    refit.acceptance_tolerance = 1e-7;
+    EFSFitWeights weights;
+    weights.energy = weights.force = weights.stress = 0.;
+    const auto fitted = linear_refit(pot, atoms, nbhs, weights, 0., refit);
+    joint.AccumulateLoss(value);
+    REQUIRE(value == Approx(fitted.after).margin(1e-8));
+    REQUIRE(fitted.after <= fitted.before + 1e-8);
+}
+
 TEST_CASE("MTP HVP-only linear fit reduces projected Hessian error", "[hvp][training][mtp]")
 {
     const bool fast = GENERATE(false, true);
@@ -276,6 +337,68 @@ TEST_CASE("MTP HVP-only linear fit reduces projected Hessian error", "[hvp][trai
     trainer.AccumulateLoss(after);
     REQUIRE(before > 1e-8);
     REQUIRE(after < before * 1e-6);
+}
+
+TEST_CASE("Analytical nonlinear curvature matches force differences", "[hvp][training][analytic]")
+{
+    const bool hessian = GENERATE(false, true);
+    Potentials::PotMTP pot("unitest/test-data/case-mtp-les/les.mtp");
+    pot.train_init();
+    pot.set_inited();
+    auto atom = structure();
+    if (hessian)
+    {
+        atom.clear_hvp();
+        atom.have_hessian = true;
+        atom.hessian_ = 1.3 * Eigen::MatrixXd::Identity(12, 12);
+    }
+    std::vector<Atoms> atoms{atom};
+    std::vector<Neighborhoods> nbhs;
+    nbhs.emplace_back(atom, pot.cutoff);
+    auto s = generic_settings();
+    if (hessian)
+    {
+        s.Modify("hvp_weight", "0");
+        s.Modify("hessian_weight", "0.7");
+    }
+    TrainNonlinear finite(s);
+    finite.init(atoms, nbhs, &pot);
+    double fd_loss = 0.;
+    Eigen::VectorXd fd_gradient(pot.get_NL_coeffs_count());
+    finite.AccumulateGard(fd_loss, fd_gradient);
+
+    s.Modify("curvature_method", "analytic");
+    TrainNonlinear analytic(s);
+    analytic.init(atoms, nbhs, &pot);
+    double exact_loss = 0.;
+    Eigen::VectorXd exact_gradient(pot.get_NL_coeffs_count());
+    analytic.AccumulateGard(exact_loss, exact_gradient);
+    REQUIRE(exact_loss == Approx(fd_loss).epsilon(1e-5));
+    REQUIRE((exact_gradient - fd_gradient).norm() <=
+            1e-4 * std::max(1., fd_gradient.norm()));
+
+    auto mtp_settings = settings();
+    if (hessian)
+    {
+        mtp_settings.Modify("hvp_weight", "0");
+        mtp_settings.Modify("hessian_weight", "0.7");
+    }
+    mtp_settings.Modify("final_linear_refit", "false");
+    Trainer_MTP mtp_finite(mtp_settings);
+    mtp_finite.init(atoms, nbhs, &pot);
+    alglib::real_1d_array mtp_fd, mtp_exact;
+    mtp_fd.setlength(pot.get_NL_coeffs_count());
+    mtp_exact.setlength(pot.get_NL_coeffs_count());
+    double mtp_fd_loss = 0., mtp_exact_loss = 0.;
+    mtp_finite.AccumulateGard(mtp_fd_loss, mtp_fd);
+    mtp_settings.Modify("curvature_method", "analytic");
+    Trainer_MTP mtp_analytic(mtp_settings);
+    mtp_analytic.init(atoms, nbhs, &pot);
+    mtp_analytic.AccumulateGard(mtp_exact_loss, mtp_exact);
+    REQUIRE(mtp_exact_loss == Approx(mtp_fd_loss).epsilon(1e-5));
+    Eigen::Map<const Eigen::VectorXd> actual(mtp_exact.getcontent(), mtp_exact.length());
+    Eigen::Map<const Eigen::VectorXd> expected(mtp_fd.getcontent(), mtp_fd.length());
+    REQUIRE((actual - expected).norm() <= 1e-4 * std::max(1., expected.norm()));
 }
 
 TEST_CASE("MTP nonlinear HVP gradient matches parameter differences", "[hvp][training][mtp]")

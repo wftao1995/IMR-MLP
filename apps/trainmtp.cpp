@@ -297,6 +297,14 @@ int trainmtp(int argc, char *argv[])
     // Init trainer
     Message("Construct trainer");
     Trainer_MTP trainer(settings.ExtractSubSettings("fit"));
+    if (!trainer.properties->file.empty())
+        Training::collective_try(
+            [&]
+            {
+                trainer.properties->protected_inputs = {pfile};
+                trainer.properties->validate_output(poutfile);
+                trainer.properties->validate_output(trainer.CurrentSettings()["save_to"]);
+            });
     if (atoms_valid.size() > 0)
     {
         trainer.monit_valid_err = true;
@@ -430,6 +438,7 @@ int trainmtp(int argc, char *argv[])
                 goto end;
         }
     }
+    trainer.SelectPropertyValidation();
     trainer.ladder_fin();
     if (has_training_action)
     {
@@ -437,6 +446,11 @@ int trainmtp(int argc, char *argv[])
             poutfile, save_maxvol_state,
             [&](const std::string &output)
             {
+                if (trainer.properties->configured())
+                {
+                    trainer.properties->verify(potential, output);
+                    return;
+                }
                 Training::collective_try(
                     [&]
                     {

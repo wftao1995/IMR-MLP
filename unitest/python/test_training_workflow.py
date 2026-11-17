@@ -1,5 +1,6 @@
 """Three-set fitting and validation-only L2 selection through real entry points."""
 
+import json
 import re
 
 import numpy as np
@@ -127,3 +128,69 @@ def test_python_heldout_metrics_and_refit(tmp_path, monkeypatch):
     assert result.test_stress_gpa == pytest.approx(0, abs=1e-12)
     assert result.selected_l2_multiplier is None
     assert (tmp_path / 'fitted.mtp').exists()
+
+
+def test_python_property_objective_and_optimizer(tmp_path, monkeypatch):
+    pytest.importorskip('imrmlp._imrmlp')
+    import imrmlp
+    from training_cli_fixture import MODEL
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / 'base.mtp').write_text(MODEL)
+    potential = imrmlp.Potential(tmp_path / 'base.mtp', 'mtp')
+    atom = imrmlp.Atoms(
+        numbers=[1, 1, 1],
+        elements=['H'],
+        positions=[[6, 6, 6], [8, 6.1, 6.2], [6.3, 8.9, 6.4]],
+        cell=np.eye(3) * 20,
+        pbc=False,
+    )
+    potential.calculate(atom)
+    problem = imrmlp.PropertyProblem(
+        {
+            'schema_version': 1,
+            'states': [{'id': 'reference'}],
+            'observations': [
+                {
+                    'id': 'energy',
+                    'unit': 'eV',
+                    'scale': 1.0,
+                    'target': [0.1],
+                    'components': [{'state': 'reference', 'quantity': 'energy'}],
+                }
+            ],
+        },
+        states={'reference': atom},
+    )
+    assert imrmlp.evaluate_properties(potential, problem) is not None
+    trainer = imrmlp.NonlinearTrainer(max_iterations=2, bfgs_m=2, penalty_weight=0, save_to='fitted.gpm')
+    result = trainer.train(potential, [atom], properties=problem, optimizer='bfgs')
+    assert result.properties is not None
+    assert (tmp_path / 'fitted.gpm').is_file()
+    with pytest.raises(ValueError, match='optimizer'):
+        trainer.train(potential, [atom], optimizer='shlbfgs')
+
+
+@pytest.mark.parametrize('optimizer', ['--do-lbfgs', '--do-sgd', '--do-varpro'])
+def test_cli_property_objective(tmp_path, optimizer):
+    prepare_fixture(tmp_path)
+    (tmp_path / 'properties.json').write_text(json.dumps({
+        'schema_version': 1,
+        'states': [{'id': 'a', 'file': 'train.cfg', 'format': 'mlpcfg', 'frame': 0}],
+        'observations': [{
+            'id': 'energy', 'unit': 'eV', 'scale': 1., 'target': [0.1],
+            'components': [{'state': 'a', 'quantity': 'energy'}],
+        }],
+    }))
+    write_settings(tmp_path, {
+        'output': 'final.gpm',
+        'fit:save_to': 'fitted.gpm',
+        'fit:properties': 'properties.json',
+        'fit:bfgs_maxiteration': '1',
+        'fit:epoch_limit': '1',
+        'fit:batch_size': '6',
+        'fit:penalty_weight': '0',
+    })
+    result = run_command('imrmlp', ['trainnlpot', 'settings.ini', optimizer, '--num_threads', '1'], tmp_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / 'final.gpm').is_file()

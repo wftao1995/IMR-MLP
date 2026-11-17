@@ -197,6 +197,14 @@ int trainnlpot(int argc, char *argv[])
     Message("Construct potential loader");
     Potentials::potential_wrapper wrapper(settings.ExtractSubSettings("pot"));
     Potentials::AnyPotential *p_pot = wrapper.pot;
+    if (!trainer.properties->file.empty())
+        Training::collective_try(
+            [&]
+            {
+                trainer.properties->protected_inputs = {wrapper.potfile, fixed_core_file};
+                trainer.properties->validate_output(poutfile);
+                trainer.properties->validate_output(trainer.CurrentSettings()["save_to"]);
+            });
     std::unique_ptr<Potentials::AnyPotential> fixed_core;
     if (!fixed_core_file.empty())
         Training::collective_try(
@@ -213,11 +221,11 @@ int trainnlpot(int argc, char *argv[])
                     GPERROR("--fixed-core-type must be zbl or mtp");
                 Training::validate_fixed_core(*p_pot, *fixed_core);
                 atoms = Training::fixed_core_residuals(*fixed_core, atoms, trainer.hvp_fd_step(),
-                                                       trainer.hessian_fd_step());
+                                                       trainer.hessian_fd_step(), trainer.curvature_fit_method());
                 atoms_valid = Training::fixed_core_residuals(
-                    *fixed_core, atoms_valid, trainer.hvp_fd_step(), trainer.hessian_fd_step());
+                    *fixed_core, atoms_valid, trainer.hvp_fd_step(), trainer.hessian_fd_step(), trainer.curvature_fit_method());
                 atoms_test = Training::fixed_core_residuals(
-                    *fixed_core, atoms_test, trainer.hvp_fd_step(), trainer.hessian_fd_step());
+                    *fixed_core, atoms_test, trainer.hvp_fd_step(), trainer.hessian_fd_step(), trainer.curvature_fit_method());
             });
     if (do_varpro && (do_sgd || do_bfgs || do_cg || do_calcgrad || check_grad || check_grad_all ||
                       do_curv_test || linear_refit_only))
@@ -241,6 +249,8 @@ int trainnlpot(int argc, char *argv[])
             std::to_string(seconds_since(neighborhood_start)));
     Message("Init trainer");
     const auto trainer_init_start = std::chrono::steady_clock::now();
+    if (fixed_core && !trainer.properties->file.empty())
+        trainer.properties->set_fixed_core(*p_pot, *fixed_core);
     trainer.init(atoms, nbhs, p_pot);
     nbhs_valid = Training::training_neighborhoods(atoms_valid, p_pot->cutoff);
     trainer.init_valid(atoms_valid, nbhs_valid);
@@ -336,6 +346,11 @@ int trainnlpot(int argc, char *argv[])
             poutfile, save_maxvol_state,
             [&](const std::string &output)
             {
+                if (active.properties->configured())
+                {
+                    active.properties->verify(*p_pot, output, true, &atoms_test);
+                    return;
+                }
                 if (fixed_core)
                     Training::collective_try(
                         [&]

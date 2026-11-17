@@ -54,6 +54,18 @@ bool bfgs_linear_fit_step(int iteration)
 
 void Trainer_MTP::InitSettings()
 {
+    Connect(properties->file, "properties");
+    Connect(properties->weight, "property_weight");
+    Connect(properties->report, "property_report");
+    Connect(properties->sampling, "property_sampling");
+    Connect(properties->groups_per_update, "property_groups_per_update");
+    Connect(properties->sampling_seed, "property_seed");
+    Connect(properties->retries, "property_retries");
+    Connect(properties->validation_mode, "validation_objective");
+    Connect(properties->validation_efs_scale, "validation_efs_scale");
+    Connect(properties->validation_efs_weight, "validation_efs_weight");
+    Connect(properties->validation_property_weight, "validation_property_weight");
+    Connect(validation_metric, "validation_metric");
     // The vendored LBFGSpp constructor leaves this exposed option unset.
     // Settings snapshots (including MPI agreement) must never read it uninitialized.
     lbfgs_param.epsgmax = 0.;
@@ -98,12 +110,15 @@ void Trainer_MTP::InitSettings()
     Connect(skip_pre_init, "skip_preinit");
     Connect(pre_init_iter, "pre_init_iter");
     Connect(linear_fit_eng_only, "lfit_eng_only");
+    Connect(final_linear_refit, "final_linear_refit");
     Connect(fast_lfit, "lfit_fastalgo");
     Connect(save_every_it, "save_every");
     // Weights
     Connect(hvp_fit.weight, "hvp_weight");
     Connect(hvp_fit.power, "hvp_pow");
     Connect(hvp_fit.step, "hvp_fd_step");
+    Connect(curvature_method, "curvature_method",
+            "finite_difference or analytic for nonlinear curvature fitting");
     Connect(weight_eng, "energy_weight");
     Connect(weight_force, "force_weight");
     Connect(weight_stress, "stress_weight");
@@ -2196,6 +2211,10 @@ void Trainer_MTP::TrainLinearAlg()
         return;
     }
     RequireCurrentParameterLayout();
+    std::vector<int> property_indices(n_size_mat);
+    std::iota(property_indices.begin(), property_indices.end(),
+              p_mtp->radial_coeff_size + (fix_species_coeffs ? p_mtp->species_count : 0));
+    properties->require_affine(*p_mtp, property_indices);
     const auto assembly_start = std::chrono::steady_clock::now();
     auto assemble = [&]
     {
@@ -2257,6 +2276,12 @@ void Trainer_MTP::TrainLinearAlg()
         gpu_linear_report_.reduction_seconds =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - reduction_start)
                 .count();
+    auto property_quadratic = properties->quadratic(*p_mtp, property_indices);
+    Eigen::VectorXd property_anchor(p_mtp->get_NL_coeffs_count());
+    p_mtp->nl_get_coeffs(property_anchor.data());
+    Eigen::VectorXd selected_anchor(n_size_mat);
+    for (int i = 0; i < n_size_mat; ++i)
+        selected_anchor[i] = property_anchor[property_indices[i]];
     const auto solve_start = std::chrono::steady_clock::now();
     // solve the matrix on one processor and broadcast to all others
     std::string solve_error;
@@ -2313,6 +2338,16 @@ void Trainer_MTP::TrainLinearAlg()
                 lin_matrix_mpi(i, i) +=
                     p_mtp->reg_L2_vector[coeff_offset + i] * (double)train_set_size_all;
 
+            if (properties->active())
+            {
+                const Eigen::VectorXd rhs = property_quadratic.h * selected_anchor - property_quadratic.b;
+                for (int i = 0; i < n_size_mat; ++i)
+                {
+                    lin_vector_mpi[i] += train_set_size_all * rhs[i];
+                    for (int j = i; j < n_size_mat; ++j)
+                        lin_matrix_mpi(i, j) += train_set_size_all * property_quadratic.h(i, j);
+                }
+            }
             std::vector<double> coordinate_scale(n_size_mat, 1.);
             if (linear_precondition == "diagonal")
                 coordinate_scale = Training::equilibrate_linear_system(
@@ -2379,6 +2414,10 @@ void Trainer_MTP::TrainLinearFast()
         return;
     }
     RequireCurrentParameterLayout();
+    std::vector<int> property_indices(n_size_mat);
+    std::iota(property_indices.begin(), property_indices.end(),
+              p_mtp->radial_coeff_size + (fix_species_coeffs ? p_mtp->species_count : 0));
+    properties->require_affine(*p_mtp, property_indices);
     const auto assembly_start = std::chrono::steady_clock::now();
     auto assemble = [&]
     {
@@ -2455,6 +2494,12 @@ void Trainer_MTP::TrainLinearFast()
         gpu_linear_report_.reduction_seconds =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - reduction_start)
                 .count();
+    auto property_quadratic = properties->quadratic(*p_mtp, property_indices);
+    Eigen::VectorXd property_anchor(p_mtp->get_NL_coeffs_count());
+    p_mtp->nl_get_coeffs(property_anchor.data());
+    Eigen::VectorXd selected_anchor(n_size_mat);
+    for (int i = 0; i < n_size_mat; ++i)
+        selected_anchor[i] = property_anchor[property_indices[i]];
     const auto solve_start = std::chrono::steady_clock::now();
     // solve the matrix on one processor and broadcast to all others
     std::string solve_error;
@@ -2513,6 +2558,16 @@ void Trainer_MTP::TrainLinearFast()
             {
                 writeMatrixToFile("MATATA", eigen_lin_matrix_mpi);
                 writeMatrixToFile("VECATA", eigen_lin_vector_mpi);
+            }
+            if (properties->active())
+            {
+                const Eigen::VectorXd rhs = property_quadratic.h * selected_anchor - property_quadratic.b;
+                for (int i = 0; i < n_size_mat; ++i)
+                {
+                    eigen_lin_vector_mpi[i] += train_set_size_all * rhs[i];
+                    for (int j = 0; j < i + 1; ++j)
+                        eigen_lin_matrix_mpi(i, j) += train_set_size_all * property_quadratic.h(i, j);
+                }
             }
             std::vector<double> coordinate_scale(n_size_mat, 1.);
             if (linear_precondition == "diagonal")
@@ -2697,6 +2752,11 @@ void Trainer_MTP::allocate()
 void Trainer_MTP::init(std::vector<Atoms> &atoms, std::vector<Neighborhoods> &nbhs,
                        Potentials::PotMTP *pot)
 {
+    if (pot)
+    {
+        properties->verification_data(training_set_, valid_set_);
+        properties->initialize(*pot, UsesGpu() ? "gpu" : "cpu");
+    }
     ReleaseGpuNonlinear();
     const bool gpu_linear = PreflightGpuLinear(pot, atoms, nbhs, false);
     const bool gpu_curvature =
@@ -2725,6 +2785,14 @@ void Trainer_MTP::init(std::vector<Atoms> &atoms, std::vector<Neighborhoods> &nb
         if (hvp_fit.weight > 0 && linear_fit_eng_only)
             GPERROR("HVP fitting cannot be combined with lfit_eng_only");
 
+        Training::validate_curvature_method(curvature_method);
+        if (curvature_method == "analytic" && (hvp_fit.weight > 0. || weight_hessian > 0.))
+        {
+            Training::validate_analytic_curvature(*pot, curvature_method);
+            if (UsesGpu() || radial_reg_type != 0 || linear_fit_during_bfgs || bfgs_rescale_final ||
+                final_linear_refit || !skip_pre_init)
+                GPERROR("Analytical trainmtp curvature requires CPU, radial_reg_type=0, skip_preinit=true, final_linear_refit=false, linear_fit_bfgs=false and bfgs_rescale=false");
+        }
         hvp_fit.validate();
         Training::HVPFitSettings{weight_hessian, weight_hessian_power, hessian_fd_step}.validate();
         for (const auto &a : atoms)
@@ -3057,6 +3125,13 @@ void Trainer_MTP::AccumulateGard(double &f, alglib::real_1d_array &gard)
                 InitPenaltyGard();
             });
     }
+    else if (properties->active())
+        Training::collective_try(
+            [&]
+            {
+                for (int i = 0; i < train_set_size; ++i)
+                    AddLossGard(i, loss);
+            });
     else
         for (int i = 0; i < train_set_size; ++i)
             AddLossGard(i, loss);
@@ -3084,6 +3159,19 @@ void Trainer_MTP::AccumulateGard(double &f, alglib::real_1d_array &gard)
     MPI_Bcast(&f, 1, MPI_DOUBLE, 0, mpi.comm);
     MPI_Bcast(gard.getcontent(), gard.length(), MPI_DOUBLE, 0, mpi.comm);
 #endif
+    if (properties->active())
+    {
+        Eigen::VectorXd property_gradient;
+        f += properties->evaluate(*p_mtp, &property_gradient);
+        const int offset = fix_radial_coeffs ? n_radial_coeffs : 0;
+        for (int i = 0; i < n_relax_coeffs; ++i)
+        {
+            const int index = offset + i;
+            if (!fix_species_coeffs || index < n_radial_coeffs ||
+                index >= n_radial_coeffs + p_mtp->species_count)
+                gard[i] += property_gradient[index];
+        }
+    }
     emonitor.report();
     if (valid_set_size_all > 0)
     {
@@ -3112,6 +3200,13 @@ void Trainer_MTP::AccumulateLoss(double &f)
                 InitPenaltyGard();
             });
     }
+    else if (properties->active())
+        Training::collective_try(
+            [&]
+            {
+                for (int i = 0; i < train_set_size; ++i)
+                    AddLoss(i, loss);
+            });
     else
         for (int i = 0; i < train_set_size; ++i)
             AddLoss(i, loss);
@@ -3130,6 +3225,7 @@ void Trainer_MTP::AccumulateLoss(double &f)
 #ifdef IMRMLP_MPI
     MPI_Bcast(&f, 1, MPI_DOUBLE, 0, mpi.comm);
 #endif
+    f += properties->evaluate(*p_mtp);
     emonitor.report();
     if (valid_set_size_all > 0)
     {
@@ -3218,8 +3314,26 @@ void bfgsgard(const alglib::real_1d_array &x, double &func, alglib::real_1d_arra
         ptrainer->bfgs_iter % ptrainer->save_every_it == 0);
 }
 
-void bfgsrep(const alglib::real_1d_array &, double, void *)
+void Trainer_MTP::ConsiderPropertyValidation()
 {
+    if (properties->selects_validation())
+        properties->consider_validation(*p_mtp, valid_set_, validation_metric);
+}
+
+void Trainer_MTP::SelectPropertyValidation()
+{
+    ConsiderPropertyValidation();
+    properties->apply_selection(*p_mtp);
+}
+
+void bfgsrep(const alglib::real_1d_array &x, double, void *ptr)
+{
+    auto *trainer = static_cast<Trainer_MTP *>(ptr);
+    if (trainer->properties->selects_validation())
+    {
+        trainer->p_mtp->ae_set_coeffs(x, trainer->fix_radial_coeffs, trainer->fix_linear_coeffs);
+        trainer->ConsiderPropertyValidation();
+    }
     _DEBUG_OUTPUT_("REP CALLED");
 }
 
@@ -3342,6 +3456,16 @@ void Trainer_MTP::RefitBFGS(const char *reason)
 // Optional diagonal Hessian preconditioning is applied to each L-BFGS solve.
 void Trainer_MTP::TrainNonLinearBFGS(int limit)
 {
+    if (properties->needs_recovery())
+    {
+        properties->optimize(*p_mtp,
+                             [&]
+                             {
+                                 TrainNonLinearBFGS(limit);
+                             });
+        return;
+    }
+
     if (!gpu_nonlinear_running_ &&
         PreflightGpuLinear(p_mtp, training_set_, trainint_set_nbhs_, true, true))
     {
@@ -3378,6 +3502,8 @@ void Trainer_MTP::TrainNonLinearBFGS(int limit)
     {
         auto &callback = *static_cast<CallbackState *>(ptr);
         auto &trainer = *callback.trainer;
+        trainer.p_mtp->ae_set_coeffs(x, trainer.fix_radial_coeffs, trainer.fix_linear_coeffs);
+        trainer.ConsiderPropertyValidation();
         if (callback.initial_report)
         {
             callback.initial_report = false;
@@ -3546,6 +3672,7 @@ void Trainer_MTP::TrainBFGS()
         Rescale();
     else if (linear_fit_during_bfgs && bfgs_last_linear_fit_iter != bfgs_iter)
         RefitBFGS("end");
+    SelectPropertyValidation();
     if (UsesGpu())
         SaveCheckpoint(potfilesave);
     else
@@ -3565,6 +3692,7 @@ void Trainer_MTP::TrainDF()
         }
     }
     TrainNonLinearDF(maxiter);
+    SelectPropertyValidation();
     if (UsesGpu())
         SaveCheckpoint(potfilesave);
     else
@@ -3775,6 +3903,7 @@ void Trainer_MTP::TrainSGD()
         SaveCheckpoint(potfilesave);
     }
 
+    ConsiderPropertyValidation();
     bfgs_iter = 0;
     for (int iepoch = 0; iepoch < maxepoches; ++iepoch)
     {
@@ -3812,12 +3941,15 @@ void Trainer_MTP::TrainSGD()
             SGDUpdate(this_batch);
             ++bfgs_iter;
         }
+        properties->evaluate(*p_mtp);
+        ConsiderPropertyValidation();
         SaveCheckpoint(
             Training::model_checkpoint(potfilesave, iepoch, potfilesave + std::to_string(iepoch)),
             iepoch % save_every_it == 0);
     }
 
     // postprocessing
+    SelectPropertyValidation();
     if (!linear_fit_eng_only && bfgs_rescale_final)
         Rescale();
     SaveCheckpoint(potfilesave);
@@ -4144,69 +4276,138 @@ void Trainer_MTP::SGDUpdate(int local_batch_size)
         return;
     }
 
-    // sum all loss and penalty, and broadcast
-    loss_mpi = 0;
-    memset(loss_gard_mpi.getcontent(), 0, n_relax_coeffs * sizeof(double));
-    MPI_Reduce(&loss, &loss_mpi, 1, MPI_DOUBLE, MPI_SUM, 0, mpi.comm);
-    MPI_Reduce(loss_gard.getcontent(), loss_gard_mpi.getcontent(), n_relax_coeffs, MPI_DOUBLE,
-               MPI_SUM, 0, mpi.comm);
-    // update coeffs
-    auto update = [&]
+    Eigen::VectorXd property_initial;
+    alglib::real_1d_array previous_update, previous_momentum;
+    std::unique_ptr<Training::SGDScheduler> previous_scheduler;
+    const auto previous_random = properties->sampling_engine;
+    const auto previous_sampled_updates = properties->sampled_updates;
+    const auto previous_step_scale = properties->sgd_step_scale;
+    if (properties->active())
     {
-        if (mpi.rank == 0)
-        {
-            double inv_batch = 1.0 / static_cast<double>(global_batch_size);
-            // Frozen species already have zero gradients; radial coordinates come first.
-            for (int i = 0; i < n_relax_coeffs; ++i)
-            {
-                loss_gard_mpi[i] *= inv_batch;
-                loss_gard_mpi[i] += pgard[i];
-            }
-            // Gradient clipping
-            if (clip_gradient > 0.0)
-            {
-                for (int i = 0; i < n_relax_coeffs; ++i)
-                {
-                    loss_gard_mpi[i] =
-                        std::max(-clip_gradient, std::min(loss_gard_mpi[i], clip_gradient));
-                }
-            }
-            p_mtp->ae_get_coeffs(optimization_coeffs, fix_radial_coeffs, fix_linear_coeffs);
-            double current_lr = learning_rate;
-            if (sgd_scheduler)
-            {
-                sgd_scheduler->on_step(bfgs_iter);
-                current_lr = sgd_scheduler->get_lr();
-            }
-            for (int i = 0; i < n_relax_coeffs; ++i)
-            {
-                update_vector[i] = current_lr * loss_gard_mpi[i] + momentum * update_vector_last[i];
-                optimization_coeffs[i] -= update_vector[i];
-                update_vector_last[i] = update_vector[i];
-            }
-        }
-        if (UsesGpu() && mpi.rank == 0)
-            for (int i = 0; i < optimization_coeffs.length(); ++i)
-                if (!std::isfinite(optimization_coeffs[i]))
-                    GPERROR("Non-finite GPU trainmtp SGD update");
-    };
-    if (UsesGpu())
-        Training::collective_try(update);
-    else
-        update();
-    // Broadcast
-#ifdef IMRMLP_MPI
-    MPI_Bcast(optimization_coeffs.getcontent(), n_relax_coeffs, MPI_DOUBLE, 0, mpi.comm);
-#endif
-    p_mtp->ae_set_coeffs(optimization_coeffs, fix_radial_coeffs, fix_linear_coeffs);
-    if (UsesGpu())
         Training::collective_try(
             [&]
             {
-                InitPenaltyGard();
+                property_initial.resize(p_mtp->get_NL_coeffs_count());
+                p_mtp->nl_get_coeffs(property_initial.data());
+                previous_update = update_vector;
+                previous_momentum = update_vector_last;
+                if (sgd_scheduler)
+                    previous_scheduler = sgd_scheduler->clone();
             });
-    else
-        InitPenaltyGard();
+        if (properties->sampling != "full")
+            properties->evaluate(*p_mtp);
+    }
+    try
+    {
+        // sum all loss and penalty, and broadcast
+        loss_mpi = 0;
+        memset(loss_gard_mpi.getcontent(), 0, n_relax_coeffs * sizeof(double));
+        MPI_Reduce(&loss, &loss_mpi, 1, MPI_DOUBLE, MPI_SUM, 0, mpi.comm);
+        MPI_Reduce(loss_gard.getcontent(), loss_gard_mpi.getcontent(), n_relax_coeffs, MPI_DOUBLE,
+                   MPI_SUM, 0, mpi.comm);
+        Eigen::VectorXd property_gradient;
+        const double property_loss =
+            properties->active() ? properties->evaluate_sampled(*p_mtp, &property_gradient) : 0.;
+        // update coeffs
+        auto update = [&]
+        {
+            if (mpi.rank == 0)
+            {
+                loss_mpi += global_batch_size * property_loss;
+                double inv_batch = 1.0 / static_cast<double>(global_batch_size);
+                // Frozen species already have zero gradients; radial coordinates come first.
+                for (int i = 0; i < n_relax_coeffs; ++i)
+                {
+                    loss_gard_mpi[i] *= inv_batch;
+                    loss_gard_mpi[i] += pgard[i];
+                    const int index = i + (fix_radial_coeffs ? n_radial_coeffs : 0);
+                    if (properties->active() && (!fix_species_coeffs || index < n_radial_coeffs ||
+                                                 index >= n_radial_coeffs + p_mtp->species_count))
+                        loss_gard_mpi[i] += property_gradient[index];
+                }
+                // Gradient clipping
+                if (clip_gradient > 0.0)
+                {
+                    for (int i = 0; i < n_relax_coeffs; ++i)
+                    {
+                        loss_gard_mpi[i] =
+                            std::max(-clip_gradient, std::min(loss_gard_mpi[i], clip_gradient));
+                    }
+                }
+                p_mtp->ae_get_coeffs(optimization_coeffs, fix_radial_coeffs, fix_linear_coeffs);
+                double current_lr = learning_rate;
+                if (sgd_scheduler)
+                {
+                    sgd_scheduler->on_step(bfgs_iter);
+                    current_lr = sgd_scheduler->get_lr();
+                }
+                for (int i = 0; i < n_relax_coeffs; ++i)
+                {
+                    update_vector[i] =
+                        current_lr * (properties->active() ? properties->sgd_step_scale : 1.) *
+                            loss_gard_mpi[i] +
+                        momentum * update_vector_last[i];
+                    optimization_coeffs[i] -= update_vector[i];
+                    update_vector_last[i] = update_vector[i];
+                }
+            }
+            if (UsesGpu() && mpi.rank == 0)
+                for (int i = 0; i < optimization_coeffs.length(); ++i)
+                    if (!std::isfinite(optimization_coeffs[i]))
+                        GPERROR("Non-finite GPU trainmtp SGD update");
+        };
+        if (UsesGpu())
+            Training::collective_try(update);
+        else
+            update();
+        // Broadcast
+#ifdef IMRMLP_MPI
+        MPI_Bcast(optimization_coeffs.getcontent(), n_relax_coeffs, MPI_DOUBLE, 0, mpi.comm);
+#endif
+        p_mtp->ae_set_coeffs(optimization_coeffs, fix_radial_coeffs, fix_linear_coeffs);
+        if (properties->active())
+        {
+            Eigen::VectorXd proposed(property_initial.size());
+            p_mtp->nl_get_coeffs(proposed.data());
+            const double fraction = properties->backtrack(*p_mtp, property_initial, proposed);
+            p_mtp->ae_get_coeffs(optimization_coeffs, fix_radial_coeffs, fix_linear_coeffs);
+            for (int i = 0; i < n_relax_coeffs; ++i)
+            {
+                update_vector[i] *= fraction;
+                update_vector_last[i] *= fraction;
+            }
+            properties->sgd_step_scale *= fraction;
+        }
+
+        if (UsesGpu())
+            Training::collective_try(
+                [&]
+                {
+                    InitPenaltyGard();
+                });
+        else
+            InitPenaltyGard();
+    }
+    catch (...)
+    {
+        if (properties->active())
+        {
+            Training::collective_try(
+                [&]
+                {
+                    p_mtp->nl_set_coeffs(property_initial.data());
+                    p_mtp->ae_get_coeffs(optimization_coeffs, fix_radial_coeffs, fix_linear_coeffs);
+                    update_vector = previous_update;
+                    update_vector_last = previous_momentum;
+                    sgd_scheduler = std::move(previous_scheduler);
+                    properties->sampling_engine = previous_random;
+                    properties->sampled_updates = previous_sampled_updates;
+                    properties->sgd_step_scale = previous_step_scale;
+                    InitPenaltyGard();
+                });
+        }
+        throw;
+    }
 }
 
 void Trainer_MTP::TrainCG()
@@ -4245,8 +4446,9 @@ void Trainer_MTP::TrainCG()
     TrainNonLinearCG(maxiter);
     if (!linear_fit_eng_only && bfgs_rescale_final)
         Rescale();
-    else if (!linear_fit_eng_only)
+    else if (!linear_fit_eng_only && final_linear_refit)
         TrainLinear();
+    SelectPropertyValidation();
     if (UsesGpu())
         SaveCheckpoint(potfilesave);
     else
@@ -4298,6 +4500,33 @@ double Trainer_MTP::operator()(const Eigen::VectorXd &x_, Eigen::VectorXd &g_in)
 
 void Trainer_MTP::TrainNonLinearLBFGS(int it_limit)
 {
+    if (properties->needs_recovery())
+    {
+        const auto previous_options = lbfgs_param;
+        try
+        {
+            properties->optimize(
+                *p_mtp,
+                [&]
+                {
+                    p_mtp->get_coeffs(x_in, fix_radial_coeffs, fix_linear_coeffs);
+                    x_in.array() *= scaling_coeffs.array();
+                    TrainNonLinearLBFGS(it_limit);
+                },
+                [&](double bound)
+                {
+                    lbfgs_param.max_step_move = std::min(previous_options.max_step_move, bound);
+                });
+        }
+        catch (...)
+        {
+            lbfgs_param = previous_options;
+            throw;
+        }
+        lbfgs_param = previous_options;
+        return;
+    }
+
     if (!gpu_nonlinear_running_ &&
         PreflightGpuLinear(p_mtp, training_set_, trainint_set_nbhs_, true, true))
     {
@@ -4314,26 +4543,35 @@ void Trainer_MTP::TrainNonLinearLBFGS(int it_limit)
     int olditmax = lbfgs_param.max_iterations;
     lbfgs_param.max_iterations = it_limit;
     double emf;
+    ConsiderPropertyValidation();
+    auto accepted = [&](const Eigen::VectorXd &point, double, const Eigen::VectorXd &)
+    {
+        if (!properties->selects_validation())
+            return;
+        Eigen::VectorXd physical = point.array() / scaling_coeffs.array();
+        p_mtp->set_coeffs(physical, fix_radial_coeffs, fix_linear_coeffs);
+        ConsiderPropertyValidation();
+    };
 
     if (lbfgs_param.linesearch == LBFGSpp::LBFGS_LINESEARCH_BACKTRACKING)
     {
         LBFGSpp::LBFGSSolver<double, LBFGSpp::LineSearchBacktracking> solver(lbfgs_param);
-        nppiter = solver.minimize(*this, x_in, emf);
+        nppiter = solver.minimize(*this, x_in, emf, accepted);
     }
     else if (lbfgs_param.linesearch == LBFGSpp::LBFGS_LINESEARCH_BACKTRACKING_ARMIJO)
     {
         LBFGSpp::LBFGSSolver<double, LBFGSpp::LineSearchBracketing> solver(lbfgs_param);
-        nppiter = solver.minimize(*this, x_in, emf);
+        nppiter = solver.minimize(*this, x_in, emf, accepted);
     }
     else if (lbfgs_param.linesearch == LBFGSpp::LBFGS_LINESEARCH_BACKTRACKING_STRONG_WOLFE)
     {
         LBFGSpp::LBFGSSolver<double, LBFGSpp::LineSearchNocedalWright> solver(lbfgs_param);
-        nppiter = solver.minimize(*this, x_in, emf);
+        nppiter = solver.minimize(*this, x_in, emf, accepted);
     }
     else if (lbfgs_param.linesearch == LBFGSpp::LBFGS_LINESEARCH_LEWIS_OVERTON)
     {
         LBFGSpp::LBFGSSolver<double, LBFGSpp::LineSearchLewisOverton> solver(lbfgs_param);
-        nppiter = solver.minimize(*this, x_in, emf);
+        nppiter = solver.minimize(*this, x_in, emf, accepted);
     }
     else
     {
@@ -4405,8 +4643,9 @@ void Trainer_MTP::TrainLBFGS()
     TrainNonLinearLBFGS(maxiter);
     if (!linear_fit_eng_only && bfgs_rescale_final)
         Rescale();
-    else if (!linear_fit_eng_only)
+    else if (!linear_fit_eng_only && final_linear_refit)
         TrainLinear();
+    SelectPropertyValidation();
     if (UsesGpu())
         SaveCheckpoint(potfilesave);
     else
@@ -4459,6 +4698,16 @@ void Trainer_MTP::TrainRadialLBFGSThenLinear(int it_limit)
 
 void Trainer_MTP::TrainNonLinearCG(int it_limit)
 {
+    if (properties->needs_recovery())
+    {
+        properties->optimize(*p_mtp,
+                             [&]
+                             {
+                                 TrainNonLinearCG(it_limit);
+                             });
+        return;
+    }
+
     if (!gpu_nonlinear_running_ &&
         PreflightGpuLinear(p_mtp, training_set_, trainint_set_nbhs_, true, true))
     {
@@ -4480,6 +4729,7 @@ void Trainer_MTP::TrainNonLinearCG(int it_limit)
     bfgs_iter = 0;
     alglib::mincgcreate(n_relax_coeffs, x, cgstate);
     alglib::mincgsetcond(cgstate, bfgs_grad_tol, bfgs_step_tol, bfgs_conv_tol, it_limit);
+    alglib::mincgsetxrep(cgstate, properties->selects_validation());
     Message("CG start");
     MPI_Barrier(mpi.comm);
     alglib::mincgoptimize(cgstate, bfgsgard, bfgsrep, this);
@@ -4552,7 +4802,12 @@ void Trainer_MTP::save_current(std::string fnm)
     {
         ladder_fin();
     }
-    if (UsesGpu())
+    if (properties->configured())
+    {
+        if (fnm != potfilesave)
+            properties->verify_local(*p_mtp, fnm);
+    }
+    else if (UsesGpu())
         Training::publish_conditional_linear(*p_mtp, fnm);
     else
         Training::save_trained_model(*p_mtp, fnm);
@@ -4782,8 +5037,9 @@ void Trainer_MTP::display_iteration_log(double &f)
     }
 
     Message(fmt::format(
-        "Iteration {} : loss_f = {} f_real = {} f_eng = {} f_fce = {} f_str = {} f_pnal = {} ",
-        bfgs_iter, f, f - ploss, emonitor.loss_e, emonitor.loss_f, emonitor.loss_s, ploss));
+        "Iteration {} : loss_f = {} f_real = {} f_eng = {} f_fce = {} f_str = {} f_phys = {} f_pnal = {} ",
+        bfgs_iter, f, f - ploss, emonitor.loss_e, emonitor.loss_f, emonitor.loss_s,
+        properties->active() ? properties->last_loss : 0., ploss));
     Message(fmt::format(" Train monitor: EATRMS = {:.5f} FRMS = {:.5f} SRMS = {:.5f}",
                         emonitor.erms * 1000, emonitor.frms * 1000, emonitor.srms));
     if (valid_set_size > 0)
@@ -4877,8 +5133,23 @@ void Trainer_MTP::AddHVPLoss(const Atoms &atom, double normalization, double &lo
                 p_mtp->AccumulateEFSCombinationGard(prediction, nbhs, 0., weights, stress,
                                                     loss_gard.getcontent());
         };
+    Eigen::VectorXd full;
+    if (gradient && curvature_method == "analytic")
+        full = Eigen::VectorXd::Zero(p_mtp->get_NL_coeffs_count());
     const auto result =
-        Training::finite_difference_hvp_loss(*p_mtp, atom, hvp_fit, normalization, backward);
+        Training::curvature_loss(*p_mtp, atom, hvp_fit, false, curvature_method, normalization,
+                                 {full.data(), size_t(full.size())}, backward);
+    if (full.size())
+    {
+        if (fix_radial_coeffs)
+            Eigen::Map<Eigen::VectorXd>(loss_gard.getcontent(), p_mtp->lin_coeff_size) +=
+                full.tail(p_mtp->lin_coeff_size);
+        else if (fix_linear_coeffs)
+            Eigen::Map<Eigen::VectorXd>(loss_gard.getcontent(), p_mtp->radial_coeff_size) +=
+                full.head(p_mtp->radial_coeff_size);
+        else
+            Eigen::Map<Eigen::VectorXd>(loss_gard.getcontent(), full.size()) += full;
+    }
     loss += result.loss;
     monitor.add_hvp(result);
 }
@@ -4888,12 +5159,7 @@ void Trainer_MTP::AddHessianLoss(const Atoms &atom, double normalization, double
 {
     if (weight_hessian == 0 || !atom.has_hessian())
         return;
-    const int ndof = 3 * atom.size();
-    Atoms probes = atom;
-    probes.hvp_directions_ = Eigen::MatrixXd::Identity(ndof, ndof);
-    probes.hvp_targets_ = atom.hessian_;
-    // Cancel the shared HVP operator's probe average for the full Frobenius sum.
-    Training::HVPFitSettings fit{weight_hessian * ndof, weight_hessian_power, hessian_fd_step};
+    Training::HVPFitSettings fit{weight_hessian, weight_hessian_power, hessian_fd_step};
     Training::ForcePullback backward;
     if (gradient)
         backward =
@@ -4910,8 +5176,23 @@ void Trainer_MTP::AddHessianLoss(const Atoms &atom, double normalization, double
                 p_mtp->AccumulateEFSCombinationGard(prediction, nbhs, 0., weights, stress,
                                                     loss_gard.getcontent());
         };
+    Eigen::VectorXd full;
+    if (gradient && curvature_method == "analytic")
+        full = Eigen::VectorXd::Zero(p_mtp->get_NL_coeffs_count());
     const auto result =
-        Training::finite_difference_hvp_loss(*p_mtp, probes, fit, normalization, backward);
+        Training::curvature_loss(*p_mtp, atom, fit, true, curvature_method, normalization,
+                                 {full.data(), size_t(full.size())}, backward);
+    if (full.size())
+    {
+        if (fix_radial_coeffs)
+            Eigen::Map<Eigen::VectorXd>(loss_gard.getcontent(), p_mtp->lin_coeff_size) +=
+                full.tail(p_mtp->lin_coeff_size);
+        else if (fix_linear_coeffs)
+            Eigen::Map<Eigen::VectorXd>(loss_gard.getcontent(), p_mtp->radial_coeff_size) +=
+                full.head(p_mtp->radial_coeff_size);
+        else
+            Eigen::Map<Eigen::VectorXd>(loss_gard.getcontent(), full.size()) += full;
+    }
     loss += result.loss;
     monitor.sq_hessian_error += result.squared_error;
     monitor.loss_h += result.loss;
@@ -4944,7 +5225,7 @@ void Trainer_MTP::TrainSpeciesOnly()
     for (const auto *key : {"energy_weight",  "force_weight",      "stress_weight",
                             "energy_pow",     "force_pow",         "stress_pow",
                             "hessian_weight", "hessian_pow",       "hessian_fd_step",
-                            "hvp_weight",     "hvp_pow",           "hvp_fd_step",
+                            "hvp_weight",     "hvp_pow",           "hvp_fd_step", "curvature_method",
                             "force_wgt_d",    "force_wgt_f",       "force_wgt_p",
                             "weight_L1",      "weight_L2",         "penalty_weight",
                             "bfgs_m",         "bfgs_conv_tol",     "bfgs_grad_tol",
@@ -4955,6 +5236,7 @@ void Trainer_MTP::TrainSpeciesOnly()
     translated.Modify("do_orthogonalization", "false");
     translated.Modify("skip_preinit", "true");
     TrainNonlinear trainer(translated);
+    *trainer.properties = *properties;
     trainer.init(training_set_, trainint_set_nbhs_, p_mtp);
     trainer.init_valid(valid_set_, valid_set_nbhs_);
     trainer.TrainBFGS();

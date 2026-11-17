@@ -3,6 +3,11 @@
 
 #include "mtp_gpu_direct.h"
 #include "radial_gpu_math.h"
+#if __has_include("mtp_directional_jet.h")
+#include "mtp_directional_jet.h"
+#else
+#include "../../../potentials/mtp_directional_jet.h"
+#endif
 
 #include "../mlip.h"
 
@@ -6178,6 +6183,7 @@ __global__ void linear_score_reduce_kernel(const double *b, const double *scales
     }
 }
 
+#include "analytic_curvature_training.cuh"
 #include "precision_inference.cuh"
 
 } // namespace
@@ -6185,6 +6191,7 @@ __global__ void linear_score_reduce_kernel(const double *b, const double *scales
 struct MTPGpuDirect::AnalyticHvpOperation : MTPGpuAnalyticHvpRequest
 {
     const MTPGpuLinearHvpRequest *linear = nullptr;
+    bool training = false;
 };
 
 struct MTPGpuDirect::State
@@ -6374,6 +6381,7 @@ struct MTPGpuDirect::State
                 gpuStreamSynchronize(s.input_transfer_stream);
             if (s.label_transfer_stream)
                 gpuStreamSynchronize(s.label_transfer_stream);
+            s.prepared_curvature_token = {};
             s.forward_valid = s.prepared_loss_valid = s.gradient_valid = s.inference_moments_valid =
                 false;
             s.forward_site_energy_valid = s.forward_site_virial_valid = false;
@@ -6387,6 +6395,9 @@ struct MTPGpuDirect::State
 
     bool forward_valid = false;
     bool inference_moments_valid = false;
+    GpuCacheToken prepared_curvature_token;
+    double *d_curvature_workspace = nullptr;
+    size_t capacity_curvature_workspace = 0;
     bool gradient_valid = false;
     bool forward_deterministic_reduction = false;
     bool prepared_loss_deterministic_reduction = false;
@@ -6564,6 +6575,10 @@ struct MTPGpuDirect::State
         gpuFree(d_dmom_mixed);
         gpuFree(d_directional);
         gpuFree(d_directional_adjoint);
+        gpuFree(d_curvature_workspace);
+        d_curvature_workspace = nullptr;
+        capacity_curvature_workspace = 0;
+        prepared_curvature_token = {};
         gpuFree(d_analytic_direction);
         gpuFree(d_analytic_product);
         d_analytic_direction = nullptr;
@@ -7399,6 +7414,7 @@ bool MTPGpuDirect::update_coefficients(const double *radial_coeffs, const double
     }
     state_->forward_valid = state_->inference_moments_valid = false;
     state_->gradient_valid = false;
+    state_->prepared_curvature_token = {};
     if (state_->reduced && fp32_compute(state_->precision))
     {
         try
@@ -7444,7 +7460,8 @@ std::uint64_t MTPGpuDirect::context_identity() const
 
 bool MTPGpuDirect::has_input(GpuCacheToken token) const
 {
-    return token.valid() && token == state_->input_token && state_->forward_valid;
+    return token.valid() && token == state_->input_token &&
+           (state_->forward_valid || state_->prepared_curvature_token.valid());
 }
 
 bool MTPGpuDirect::has_linear_energy_input(GpuCacheToken token) const
@@ -8177,6 +8194,7 @@ void MTPGpuDirect::invalidate_forward()
     state_->forward_valid = state_->prepared_loss_valid = state_->inference_moments_valid = false;
     state_->forward_site_energy_valid = state_->forward_site_virial_valid = false;
     state_->prepared_loss_token = {};
+    state_->prepared_curvature_token = {};
 }
 
 void MTPGpuDirect::invalidate_training_state()
@@ -8284,7 +8302,7 @@ MTPGpuMemoryStats MTPGpuDirect::memory_stats() const
                             state_->capacity_target_force + state_->capacity_force_weight +
                             state_->capacity_target_stress + state_->capacity_stress_weight +
                             state_->capacity_radial_partials + state_->capacity_hvp_target +
-                            state_->capacity_hvp_metrics) *
+                            state_->capacity_hvp_metrics + state_->capacity_curvature_workspace) *
             sizeof(double) +
         state_->capacity_training_status * sizeof(int) +
         (state_->d_loss_metrics != nullptr ? MTPGpuLossRequest::metric_count * sizeof(double) : 0);
@@ -8389,11 +8407,16 @@ bool MTPGpuDirect::compute_analytic_hvp_impl(const MTPGpuBatchRequest &geometry,
                                              const AnalyticHvpOperation &hvp, std::string *error)
 {
     State::CallGuard guard{*state_};
-    invalidate_training_state();
+    if (hvp.training)
+        invalidate_forward();
+    else
+        invalidate_training_state();
     if (!state_->initialized || state_->precision != MTPGpuPrecision::FP64 ||
         state_->pot.model_type != int(MTPGpuModel::Linear) || state_->pot.scalar_gather ||
-        state_->sog || state_->training_memory_budget_bytes || !geometry.memory_budget_bytes ||
-        geometry.device_input || geometry.center_energy_weights ||
+        state_->sog ||
+        (hvp.training ? !state_->training_memory_budget_bytes
+                      : state_->training_memory_budget_bytes != 0) ||
+        !geometry.memory_budget_bytes || geometry.device_input || geometry.center_energy_weights ||
         geometry.device_center_energy_weights || geometry.device_response ||
         geometry.device_projection || geometry.device_unweighted_site_energy ||
         geometry.device_moments.present() || geometry.sog_grid)
@@ -8410,7 +8433,8 @@ bool MTPGpuDirect::compute_analytic_hvp_impl(const MTPGpuBatchRequest &geometry,
         geometry.center_count != geometry.ntotal || geometry.nlocal != geometry.ntotal ||
         hvp.direction_count != size_t(geometry.ntotal) * 3 ||
         (!hvp.linear && hvp.product_count != hvp.direction_count) ||
-        (hvp.direction_count && !hvp.direction) || (hvp.product_count && !hvp.product))
+        (hvp.direction_count && !hvp.direction) ||
+        (hvp.product_count && !hvp.product && !hvp.training))
     {
         set_error(error, "analytic HVP requires complete structures and matching direction/output");
         return false;
@@ -9031,8 +9055,12 @@ bool MTPGpuDirect::prepare_hvp_pair_loss(const MTPGpuHVPForcePairLossRequest &re
     return true;
 }
 
+#include "analytic_curvature_training_impl.cuh"
+
 bool MTPGpuDirect::accumulate_gradient(const MTPGpuGradientRequest &request, std::string *error)
 {
+    if (state_->prepared_curvature_token.valid())
+        return accumulate_analytic_curvature_gradient(request, error);
     State::CallGuard guard{*state_};
     const auto reserve_training =
         [&](auto **ptr, size_t *capacity, size_t needed, std::string *detail)
@@ -9553,7 +9581,7 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
         MTP_GPU_CHECK(gpuSetDevice(state_->device_id));
     }
     if (state_->training_memory_budget_bytes &&
-        (!batch || request.inference_only || request.device_input ||
+        (!batch || (request.inference_only && !(hvp && hvp->training)) || request.device_input ||
          request.device_center_energy_weights || request.center_energy_weights ||
          request.device_response || request.device_projection ||
          request.device_unweighted_site_energy || request.device_moments.present()))
@@ -10967,12 +10995,27 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
                 }
                 MTP_GPU_CHECK(gpuGetLastError());
                 state_->runtime_stats.analytic_propagation_launches += 2;
-                analytic_pair_kernel<true><<<grid_basic, block_pair, basic_shmem>>>(
-                    state_->pot, chunk_center_ids, chunk_offsets, state_->d_neighbors,
-                    request.neighbor_vectors ? state_->d_neighbor_vectors : nullptr, state_->d_type,
-                    state_->d_x, state_->d_analytic_direction, state_->d_moment_vals,
-                    state_->d_dmom, state_->d_directional, state_->d_directional_adjoint,
-                    state_->d_analytic_product, basic_tile);
+                if (hvp->training && request.deterministic_reduction)
+                {
+                    const size_t shared = 3 * size_t(state_->pot.rb_size) * sizeof(double);
+                    if (shared > size_t(props.sharedMemPerBlock))
+                        MTP_GPU_CHECK(gpuFuncSetAttribute(
+                            curvature_ordered_product_kernel,
+                            gpuFuncAttributeMaxDynamicSharedMemorySize, int(shared)));
+                    curvature_ordered_product_kernel<<<1, 1, shared>>>(
+                        state_->pot, active_centers, chunk_center_ids, chunk_offsets,
+                        state_->d_neighbors,
+                        request.neighbor_vectors ? state_->d_neighbor_vectors : nullptr,
+                        state_->d_type, state_->d_x, state_->d_analytic_direction, state_->d_dmom,
+                        state_->d_directional_adjoint, state_->d_analytic_product);
+                }
+                else
+                    analytic_pair_kernel<true><<<grid_basic, block_pair, basic_shmem>>>(
+                        state_->pot, chunk_center_ids, chunk_offsets, state_->d_neighbors,
+                        request.neighbor_vectors ? state_->d_neighbor_vectors : nullptr,
+                        state_->d_type, state_->d_x, state_->d_analytic_direction,
+                        state_->d_moment_vals, state_->d_dmom, state_->d_directional,
+                        state_->d_directional_adjoint, state_->d_analytic_product, basic_tile);
                 MTP_GPU_CHECK(gpuGetLastError());
                 ++state_->runtime_stats.analytic_product_launches;
                 continue;
@@ -11519,13 +11562,16 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
             set_error(error, "non-finite analytic HVP result");
             return false;
         }
-        if (hvp->product_count)
+        if (hvp->product_count && !hvp->training)
             MTP_GPU_CHECK(gpuMemcpy(hvp->product, state_->d_analytic_product,
                                     hvp->product_count * sizeof(double), gpuMemcpyDeviceToHost));
         auto &download_bytes = hvp->linear ? state_->runtime_stats.linear_hvp_output_download_bytes
                                            : state_->runtime_stats.analytic_output_download_bytes;
-        download_bytes += hvp->product_count * sizeof(double);
-        state_->runtime_stats.output_download_bytes += hvp->product_count * sizeof(double);
+        if (!hvp->training)
+        {
+            download_bytes += hvp->product_count * sizeof(double);
+            state_->runtime_stats.output_download_bytes += hvp->product_count * sizeof(double);
+        }
     }
 
     if (request.copy_outputs_to_host)

@@ -19,6 +19,7 @@
 #include "train/efs_fit_weights.h"
 #include "train/efs_objective.h"
 #include "train/linear_refit.h"
+#include "train/property_training.h"
 #include "train/nonlinear_workflow.h"
 #include "libalglib/stdafx.h"
 #include "libalglib/interpolation.h"
@@ -68,13 +69,29 @@ class TrainNonlinear : public ConnectSettings
 
     // internal variables
     int n_relax_coeffs = 0;
+    bool gpu_curvature_init_required_ = false;
+    bool gpu_curvature_ready_ = false;
+    bool gpu_curvature_initializing_ = false;
+    size_t gpu_curvature_external_host_bytes_ = 0;
+    size_t gpu_hvp_host_budget_bytes_ = 0;
+    size_t gpu_hvp_host_workspace_peak_bytes_ = 0;
 
     void RequireCurrentParameterLayout() const
     {
+        if (!gpu_curvature_initializing_ && (gpu_curvature_init_required_ || GpuCurvatureMode()) &&
+            !gpu_curvature_ready_)
+            GPERROR("GPU curvature initialization is incomplete; call init before using the trainer");
         if (!p_pot || p_pot->get_NL_coeffs_count() != n_relax_coeffs)
             GPERROR(
                 "Potential parameter layout changed; reinitialize the trainer after appending species");
     }
+
+    size_t GpuTrainingOwnedBytes() const;
+    size_t GpuCurvatureExternalHostBaseBytes() const;
+    size_t GpuCurvatureParameterBytes(size_t native, size_t full, size_t frames) const;
+    size_t PrepareGpuCurvatureInit(const std::vector<Atoms> &, const std::vector<Neighborhoods> &,
+                                   const Potentials::AnyPotential *, std::vector<Atoms> &,
+                                   std::vector<Neighborhoods> &) const;
 
     Eigen::VectorXd loss_gard; // local one
     Eigen::VectorXd update_vector;
@@ -106,6 +123,15 @@ class TrainNonlinear : public ConnectSettings
     int gpu_device_id = -1;
     int gpu_batch_atoms = 0;
     int gpu_batch_structures = 0;
+    int linear_refit_gpu_workspace_mib = 64;
+    int gpu_hvp_memory_mib = 256;
+    int gpu_hvp_host_memory_mib = 128;
+    bool GpuCurvatureMode() const
+    {
+        return training_device != "cpu" && (hvp_fit.weight > 0. || hessian_fit.weight > 0.);
+    }
+    void ValidateGpuCurvatureSettings(bool initializing = false) const;
+    void ValidateGpuValidationLabels(const std::vector<Atoms> &) const;
     double gpu_memory_fraction = 0.75;
     bool gpu_device_loss = true;
     bool gpu_deterministic_reduction = false;
@@ -125,9 +151,13 @@ class TrainNonlinear : public ConnectSettings
     void ValidateCGPrediction(const Atoms &, const Atoms &, bool validation) const;
     void SaveCGPoint(const std::string &path);
     bool validation_current_ = false;
+    bool validation_report_cached_ = false;
+    std::array<std::uint64_t, 2> validation_fingerprint_{};
+    bool gpu_validation_bounded_ = false;
 
     std::vector<double> validation_coefficients_;
     void EvaluateValidation();
+    void ConsiderPropertyValidation();
     void DisplayValidation() const;
 
     // Common variables
@@ -148,6 +178,7 @@ class TrainNonlinear : public ConnectSettings
         hessian_fit; // Full Frobenius matrix loss through force finite differences.
     void AddHessianLoss(const Atoms &, double, double &, bool, ErrorMonitor &);
     Training::HVPFitSettings hvp_fit;
+    std::string curvature_method = "finite_difference";
     void AddHVPLoss(const Atoms &, double, double &, bool, ErrorMonitor &);
     double weight_eng = 1;           // energy weight
     double weight_force = 0.01;      // force weight
@@ -228,6 +259,20 @@ class TrainNonlinear : public ConnectSettings
     Eigen::VectorXd frozen_coeffs;
 
 #ifdef IMRMLP_GPU
+    int gpu_initialized_device_id_ = -1;
+    std::array<std::uint64_t, 2> gpu_hvp_model_fingerprint_{};
+    void ReleaseGpuResources();
+    void InitializeGpuResources(int device);
+    struct GpuObjectiveTransaction;
+    size_t GpuHvpHostReserve() const;
+    size_t GpuHvpValidationOwnedBytes() const;
+    size_t GpuCurvatureRetainedHostBytes(bool include_active_batch) const;
+    void ValidateGpuValidationState() const;
+    std::array<std::uint64_t, 2> GpuValidationFingerprint() const;
+    MLIPCore::GpuDirect::MTPGpuHVPPairMetrics
+    EvaluateGpuHvpPair(const Atoms &, int probe, double weight, bool hessian = false);
+    void EnsureGpuHvpResources();
+    void AccumulateGpuHvpBatch(const std::vector<int> &, double &);
     std::unique_ptr<Potentials::MTPGpuEvaluator> gpu_evaluator_;
     std::unique_ptr<Potentials::MTPGpuBatch> gpu_batch_;
 
@@ -260,6 +305,8 @@ class TrainNonlinear : public ConnectSettings
     size_t gpu_free_memory_bytes_ = 0;
     std::vector<size_t> gpu_reciprocal_bytes_;
     size_t gpu_memory_budget_bytes_ = 0;
+    size_t gpu_hvp_configured_device_bytes_ = 0;
+    double gpu_hvp_configured_fraction_ = 0.;
     size_t EstimateGpuBytes(size_t atoms, size_t neighbors, size_t structures,
                             size_t reciprocal_bytes = 0) const;
     size_t EstimateGpuChunkBytes(const std::vector<int> &indices) const;
@@ -268,7 +315,7 @@ class TrainNonlinear : public ConnectSettings
                                                 const std::vector<Atoms> &atoms,
                                                 const std::vector<Neighborhoods> &neighbors,
                                                 const std::vector<size_t> &reciprocal_bytes) const;
-    void EvaluateGpuValidation();
+    double EvaluateGpuValidation();
     void PrepareGpuDeviceLabels(const std::vector<int> &indices, std::vector<double> &target_energy,
                                 std::vector<double> &energy_weights,
                                 std::vector<double> &target_force,
@@ -279,6 +326,9 @@ class TrainNonlinear : public ConnectSettings
     void AccumulateGpuDeviceChunk(Potentials::MTPGpuBatch &batch, const std::vector<int> &indices,
                                   const GpuCachedBatch *cached, bool reset_gradient,
                                   bool finalize_gradient, double &batch_loss);
+    void AccumulateGpuDeviceChunkStaged(Potentials::MTPGpuBatch &, const std::vector<int> &,
+                                        const GpuCachedBatch *, bool, bool, double &, bool, bool,
+                                        double *, ErrorMonitor &);
     void AccumulateGpuBatch(const std::vector<int> &indices, double &batch_loss);
 #endif
 
@@ -288,7 +338,31 @@ class TrainNonlinear : public ConnectSettings
     bool do_orthgonalization = true;
 
   public:
+    void ValidateGpuCurvatureRequest(const Potentials::AnyPotential &) const;
+    size_t gpu_curvature_host_budget_bytes() const;
+    void SetGpuCurvatureExternalHostBytes(size_t bytes);
+    size_t gpu_curvature_host_available_bytes() const;
+    size_t PreflightGpuCurvatureHostWorkspace(size_t additional_bytes);
+    size_t gpu_hvp_training_owned_bytes() const { return GpuTrainingOwnedBytes(); }
+    size_t gpu_hvp_host_workspace_peak_bytes() const { return gpu_hvp_host_workspace_peak_bytes_; }
+#ifdef IMRMLP_GPU
+    MLIPCore::GpuDirect::MTPGpuMemoryStats gpu_memory_stats() const
+    {
+        return gpu_evaluator_ ? gpu_evaluator_->context().memory_stats()
+                              : MLIPCore::GpuDirect::MTPGpuMemoryStats{};
+    }
+    MLIPCore::GpuDirect::MTPGpuRuntimeStats gpu_runtime_stats() const
+    {
+        return gpu_evaluator_ ? gpu_evaluator_->context().runtime_stats()
+                              : MLIPCore::GpuDirect::MTPGpuRuntimeStats{};
+    }
+    size_t gpu_hvp_validation_owned_bytes() const { return GpuHvpValidationOwnedBytes(); }
+#endif
+    std::shared_ptr<Training::PropertyTrainingObjective> properties =
+        std::make_shared<Training::PropertyTrainingObjective>();
     ErrorMonitor emonitor, emonitor_valid;
+
+    const std::string &curvature_fit_method() const { return curvature_method; }
 
     double hvp_fd_step() const
     {

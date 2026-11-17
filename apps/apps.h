@@ -45,6 +45,8 @@ MAKE_COMMAND(smooth_traj);
 MAKE_COMMAND(remove_duplicate_atoms);
 MAKE_COMMAND(remove_duplicate_structures);
 MAKE_COMMAND(trainmtp);
+MAKE_COMMAND(fit_properties);
+MAKE_COMMAND(eval_properties);
 MAKE_COMMAND(trainnlpot);
 MAKE_COMMAND(train_linear);
 MAKE_COMMAND(initmtpm);

@@ -167,6 +167,7 @@ struct FlagGuard
 void TrainNonlinear::TrainVarPro()
 {
     RequireCurrentParameterLayout();
+    properties->require_affine(*p_pot, {});
     Training::collective_try(
         [&]
         {
@@ -228,6 +229,7 @@ void TrainNonlinear::TrainVarPro()
             [&]
             {
                 auto observation_settings = linear_refit_settings;
+                observation_settings.properties = properties;
                 observation_settings.hvp = hvp_fit;
                 observation_settings.hessian = hessian_fit;
                 if (weight_charge > 0.)
@@ -376,6 +378,7 @@ void TrainNonlinear::TrainVarPro()
             best_valid_iteration = -1;
         double best_train = std::numeric_limits<double>::infinity(), best_data = best_train,
                best_valid = best_train;
+        double property_loss = 0.;
         auto evaluate = [&](const Eigen::VectorXd &radial)
         {
             ++evaluations;
@@ -400,6 +403,7 @@ void TrainNonlinear::TrainVarPro()
             hvp_loss = emonitor.loss_hvp;
             hessian_loss = emonitor.loss_h;
             charge_loss = qmonitor.loss_q;
+            property_loss = properties->last_loss;
             Training::collective_try(
                 [&]
                 {
@@ -448,6 +452,16 @@ void TrainNonlinear::TrainVarPro()
         };
         auto save = [&](const std::string &path)
         {
+            if (properties->configured())
+            {
+                if (path != potfilesave)
+                {
+                    auto portable = std::filesystem::path(path);
+                    portable.replace_extension(".gpm");
+                    properties->verify_local(p, portable.string());
+                }
+                return;
+            }
             const Atoms *sample = nullptr;
             for (const auto &atom : training_set_)
                 if (atom.size())
@@ -460,7 +474,7 @@ void TrainNonlinear::TrainVarPro()
         auto record = [&](const char *event, bool force_validation)
         {
             const double data_loss =
-                energy_loss + force_loss + stress_loss + hvp_loss + hessian_loss + charge_loss;
+                energy_loss + force_loss + stress_loss + hvp_loss + hessian_loss + charge_loss + property_loss;
             Training::collective_try(
                 [&]
                 {
@@ -472,6 +486,7 @@ void TrainNonlinear::TrainVarPro()
             accepted = current.coefficients;
             p.nl_set_coeffs(accepted.data());
             failure_restore = Training::conditional_physical_restore(p);
+            ConsiderPropertyValidation();
             const int iteration = bfgs_iteration_offset + accepted_steps;
             const bool validate =
                 valid_set_size_all && (force_validation || iteration % validation_interval == 0);
@@ -621,6 +636,7 @@ void TrainNonlinear::TrainVarPro()
                 }
             }
             bfgs_accepted_iter = accepted_steps;
+            properties->apply_selection(p);
             p.nl_get_coeffs(x.data());
             return;
         }
@@ -698,6 +714,7 @@ void TrainNonlinear::TrainVarPro()
             throw;
         }
         bfgs_accepted_iter = accepted_steps;
+        properties->apply_selection(p);
         p.nl_get_coeffs(x.data());
     }
     catch (...)

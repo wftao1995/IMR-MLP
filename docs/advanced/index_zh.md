@@ -13,6 +13,7 @@
 - [普通 MTP 的原生变量投影训练](mtp-native-varpro_zh.md)
 - [势训练后的线性精修](linear-refit_zh.md)
 - [HVP 监督训练与数据格式](hvp-training_zh.md)
+- [物理性质训练](property-training_zh.md)
 
 ## 长程模型
 

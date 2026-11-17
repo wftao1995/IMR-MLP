@@ -3,6 +3,7 @@
 
 #pragma once
 #include <functional>
+#include <span>
 #include "base/structures.h"
 #include "base/neighborhood.h"
 #include "utils/gputils.h"
@@ -442,6 +443,21 @@ class AnyPotential : public ConnectSettings
     {
         Neighborhoods nbhs(atom, cutoff);
         applyHessianVectorProduct(atom, nbhs, direction, product);
+    }
+
+    virtual bool supports_analytical_hvp_parameter_gradient() const
+    {
+        return false;
+    }
+    virtual bool supports_analytical_hvp_parameter_gradient_for(const Atoms &) const
+    {
+        return supports_analytical_hvp_parameter_gradient();
+    }
+    virtual void AccumulateHVPParameterGradient(Atoms &, AnyNeighborhoods &,
+                                                const Eigen::VectorXd &, const Eigen::VectorXd &,
+                                                std::span<double>)
+    {
+        GPERROR("This potential does not support analytical HVP parameter gradients");
     }
 
     virtual void getEFSHessianCellSymmOMP(Atoms &atom, HessianMatrix &hessian,

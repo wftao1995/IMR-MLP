@@ -5,11 +5,17 @@
 
 #include "efs_fit_weights.h"
 #include "hvp_fit.h"
+#include "linear_efs_observations.h"
+#include <memory>
+
+namespace Training { class PropertyTrainingObjective; }
 
 struct LinearRefitSettings
 {
     std::string mode = "off", solver = "qr_svd", report = "linear-refit.json";
     Training::HVPFitSettings hvp, hessian;
+    std::shared_ptr<Training::PropertyTrainingObjective> properties;
+    Training::LinearEFSOptions observations;
     // Optional total-charge observation. Trainer callbacks share its target and
     // weight semantics; advertised blocks are independent of total charge.
     std::function<double(const Atoms &)> charge_weight, charge_target;
@@ -25,6 +31,9 @@ struct LinearRefitResult
     double data_before = 0., data_after = 0., penalty_before = 0., penalty_after = 0.;
     double charge_before = 0., charge_after = 0.;
     double assembly_seconds = 0., solve_seconds = 0., verification_seconds = 0.;
+    double cpu_anchor_seconds = 0.;
+    std::string observation_backend = "cpu", solve_backend = "cpu/qr_svd";
+    Training::LinearEFSStatistics observation_statistics;
     Eigen::VectorXd delta, scales, singular_values, l2;
 };
 

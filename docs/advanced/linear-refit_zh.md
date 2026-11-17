@@ -6,6 +6,10 @@
 求解加权最小二乘问题，核验完整目标后保存结果。此功能默认关闭。它降低的是加权
 训练目标；选择精修后的模型前，还应单独检查验证集误差。
 
+CUDA 或 HIP 构建中，`fit:device` 可为普通 `radial_mode=0` MTP 选择 GPU
+E/F/virial 观测生成；QR、SVD 和完整目标核验仍在 CPU。`fit:linear_refit_gpu_workspace_mib`
+控制观测工作区预留量，默认 64 MiB。GPU 精修不支持电荷、HVP 或完整 Hessian 观测。
+
 ## 精修已保存模型
 
 将下列内容保存为 `refit.ini`，替换绝对路径并提前创建输出目录。数据单位及元素
