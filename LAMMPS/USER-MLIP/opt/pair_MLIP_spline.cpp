@@ -703,5 +703,41 @@ void PairMLIPSpline::compute(int eflag, int vflag)
 
 void PairMLIPSpline::settings(int narg, char **arg)
 {
-    PairMLIPOPT::settings(narg, arg);
+    try
+    {
+        if (metadata_arguments_.defer(narg, arg))
+            return;
+    }
+    catch (const std::exception &e)
+    {
+        error->all(FLERR, e.what());
+    }
+    if (narg == 0)
+    {
+        error->all(FLERR, "INCORRECT PAIR STYLE");
+    }
+
+    if (strlen(arg[0]) > 999)
+    {
+        error->all(FLERR, "MLIP settings file name too long");
+    }
+
+    for (int i = 0; i < MLIP_G_S; ++i)
+    {
+        spmap[i] = -1;
+    }
+    // one should put 0 1 2 ..
+    try
+    {
+        metadata_arguments_.load(narg, arg, narg, spmap, sizeof(spmap) / sizeof(spmap[0]));
+    }
+    catch (const std::exception &e)
+    {
+        error->all(FLERR, e.what());
+    }
+    // MPI_Bcast(&spmap[0], );
+
+    strcpy(MLIPpot_filename, arg[0]);
+    LoadPot();
+    metadata_arguments_.loaded = true;
 }

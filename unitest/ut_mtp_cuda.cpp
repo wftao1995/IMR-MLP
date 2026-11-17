@@ -894,7 +894,10 @@ TEST_CASE("GPU MTP precision policy parsing is explicit",
     REQUIRE(std::string(MLIPCore::GpuDirect::precision_name(parsed)) == "mixed-aggressive");
     REQUIRE(MLIPCore::GpuDirect::parse_precision("fp64", &parsed));
     REQUIRE(parsed == MTPGpuPrecision::FP64);
-    REQUIRE_FALSE(MLIPCore::GpuDirect::parse_precision("fp32", &parsed));
+    REQUIRE(MLIPCore::GpuDirect::parse_precision("fp32", &parsed));
+    REQUIRE(parsed == MTPGpuPrecision::FP32);
+    REQUIRE(MLIPCore::GpuDirect::parse_precision("mixed-compute", &parsed));
+    REQUIRE(parsed == MTPGpuPrecision::MixedCompute);
     REQUIRE_FALSE(MLIPCore::GpuDirect::parse_precision("MIXED", &parsed));
     REQUIRE_FALSE(MLIPCore::GpuDirect::parse_precision("mixed", nullptr));
 
@@ -1140,7 +1143,7 @@ TEST_CASE("GPU MTP mixed storage inference preserves FP64 interfaces",
     nonlinear.model = MTPGpuModel::MTPMQuadratic;
     MTPGpuDirect unsupported_model;
     REQUIRE(unsupported_model.set_device(0, &error));
-    REQUIRE_FALSE(unsupported_model.initialize(nonlinear, mixed_options, &error));
+    REQUIRE_FALSE(unsupported_model.initialize(nonlinear, aggressive_options, &error));
     REQUIRE(error.find("classic linear PotMTP inference only") != std::string::npos);
 
     for (const RadialBasis basis : {RadialBasis::ChebyCos, RadialBasis::ChebyshevPoly5})

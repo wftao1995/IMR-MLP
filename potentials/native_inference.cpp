@@ -301,11 +301,11 @@ void describe_radial(const AnyPotential &model, std::set<std::string> &descripti
 std::vector<std::string> model_elements(const AnyPotential &model)
 {
     if (const auto *p = dynamic_cast<const PotMTP *>(&model))
-        return p->potential_tag.elements();
+        return p->metadata.elements();
     if (const auto *p = dynamic_cast<const PotMTPNN1 *>(&model))
-        return p->p_mtp->potential_tag.elements();
+        return p->p_mtp->metadata.elements();
     if (const auto *p = dynamic_cast<const PotMTPHyb3 *>(&model))
-        return p->children().front()->potential_tag.elements();
+        return p->children().front()->metadata.elements();
     if (const auto *p = dynamic_cast<const PotentialHybrid *>(&model))
         for (const auto &child : p->ppots)
         {

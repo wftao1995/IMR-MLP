@@ -479,14 +479,14 @@ try
     les_moment_coeffs = moments.release();
     allocated_channels_ = channels();
     lr_les = has_les;
-    if (potential_tag.text("type") == "MTP_LES")
+    if (metadata.text("type") == "MTP_LES")
     {
         const auto expected = model_metadata();
-        const bool tagged = potential_tag.fields.count("long_range");
+        const bool tagged = metadata.fields.count("long_range");
         MTPMetadata::require(tagged == lr_les, "long_range conflicts with LES body");
         if (tagged)
             for (const auto &key : {"kernel", "channels"})
-                MTPMetadata::require(potential_tag.fields.at("long_range").get(key) ==
+                MTPMetadata::require(metadata.fields.at("long_range").get(key) ==
                                          expected.at("long_range").get(key),
                                      std::string("long_range.") + key + " conflicts with LES body");
     }

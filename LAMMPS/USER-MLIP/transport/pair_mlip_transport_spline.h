@@ -31,6 +31,12 @@ class PairMLIPTransportSpline : public PairMLIPTransport
     double *spline_coefficients_ = nullptr;
 
     void load_potential() override;
+
+    bool supports_mtp_m() const override
+    {
+        return false;
+    }
+
     bool evaluate_radial(int, double, Scratch &) const override;
     static void interpolate(int, double, const double *, double *);
 };

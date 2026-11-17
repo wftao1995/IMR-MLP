@@ -1,6 +1,6 @@
 # `mlip/opt`, `mlip/opt/omp`, and `mlip/spline`
 
-CPU pair styles for short-range MTP-family models. The shared entry point is
+CPU pair styles for MTP and supported GPM models. The shared entry point is
 `pair_style mlip/opt`; the OpenMP variant is `mlip/opt/omp` (enable it with
 `package omp N`), and `mlip/spline` reads the spline representation written by
 `imrmlp mtp2spline`.
@@ -22,12 +22,12 @@ coefficients. Element-name mapping requires element metadata in the model;
 use numeric indices for older files without it.
 
 `mlip/opt` and `mlip/opt/omp` accept short-range MTP-M heads (li/q2/fs/n1/n2),
-and GPM bundles. For these MTP-M/GPM inputs, restart files store model text and
+and [GPM bundles for supported model families](../standalone/README.md#gpm-deployment-and-observables).
+Restart files store the model data and
 settings, but the original model path must remain readable and its contents must
 match. Use an absolute model path when moving restart files between run
-directories. `mlip/spline` is restricted to models converted with `mtp2spline`. Long-range LES/SOG models use
-[`mlip/opt-les`](../opt-les/README.md); complete native model graphs use
-[`mlip/native`](../native/README.md).
+directories. `mlip/spline` is restricted to models converted with `mtp2spline`.
+Legacy text LES/SOG models use [`mlip/opt-les`](../opt-les/README.md).
 
 The regression harness in `tests/run_metadata_regression.py` compares legacy and
 new declarations, numeric and element mappings, 1/2/4 MPI ranks, and all six

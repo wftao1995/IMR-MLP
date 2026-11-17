@@ -195,7 +195,7 @@ void encode_mtp(Writer &w, PotMTP &p, Object &node, const std::string &id)
              {"radial_mode", Value(double(p.radial_mode))},
              {"radial_size", Value(double(p.rb_size))},
              {"moments_count", Value(double(p.alpha_moments_count))},
-             {"metadata", Value(p.potential_tag.output(p.model_metadata(), p.species_count))}};
+             {"metadata", Value(p.metadata.output(p.model_metadata(), p.species_count))}};
     Array bases;
     auto add_basis = [&](AnyBasis &b)
     {
@@ -708,7 +708,7 @@ std::string GPMCodecAccess::encode_builtin(Writer &w, AnyPotential &p, const std
     auto elements = p.gpm_elements;
     if (auto *mtp = dynamic_cast<PotMTP *>(&p))
     {
-        auto names = mtp->potential_tag.elements();
+        auto names = mtp->metadata.elements();
         for (size_t i = 0; i < names.size(); ++i)
             elements[int(i)] = names[i];
     }

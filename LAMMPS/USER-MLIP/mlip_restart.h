@@ -158,7 +158,9 @@ inline RestartState read_restart_state(FILE *file, MPI_Comm world)
         {
             payload = RestartDetail::read_payload(file);
             const auto state = RestartDetail::decode(payload);
-            if (read_model_text(state.filename.c_str()) != state.model_text)
+            const bool gpm = state.model_text.compare(0, 8, "GPMLMODL") == 0;
+            if ((gpm ? read_model_bytes(state.filename.c_str())
+                     : read_model_text(state.filename.c_str())) != state.model_text)
                 throw std::runtime_error(
                     "External MTP model differs from the model saved in restart");
         }

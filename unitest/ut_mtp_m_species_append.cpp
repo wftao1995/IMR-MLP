@@ -181,7 +181,7 @@ TEMPLATE_TEST_CASE(
             shared_moments);
     REQUIRE(p.model_les.sog_weights == sog_weights);
     REQUIRE(p.model_les.sog_log_bandwidths == widths);
-    REQUIRE(p.potential_tag.elements() == std::vector<std::string>{"Si", "C", "Ge", "Al"});
+    REQUIRE(p.metadata.elements() == std::vector<std::string>{"Si", "C", "Ge", "Al"});
     for (int property = 0; property < p.n_props; ++property)
     {
         REQUIRE(p.species_coeffs[4 + property * 4 + 2] == p.species_coeffs[4 + property * 4 + 1]);

@@ -76,9 +76,9 @@ interfaces does not improve the physical accuracy of the model.
 
 | Interface | Scope and advantages | Costs and limits | When it applies |
 | --- | --- | --- | --- |
-| **`mlip/opt`** | CPU/MPI with analytic radial bases; ordinary MTP, short-range MTP-M li/q2/fs/n1/n2 heads and their GPM bundles; no `libimrmlp` | No LES/SOG long-range terms and no transport heat-current computes | **Default starting point for ordinary MD and relaxation** |
+| **`mlip/opt`** | CPU/MPI with analytic radial bases; ordinary MTP, short-range MTP-M and supported GPM families; no `libimrmlp` | Use GPM for long-range and composite models; transport heat-current computes require a transport style | **Default starting point for ordinary MD and relaxation** |
 | `mlip/opt/omp` | Same models as `opt`; MPI + OpenMP gives each rank several CPU threads | Requires the OPENMP package and a thread count; per-thread workspaces cost memory, and more threads need not be faster | Extracting more CPU throughput on a single node |
-| `mlip/gpudirect` | CUDA or HIP/DCU; independent short-range inference without `libimrmlp`; short-range MTP and MTP-M | Requires a GPU toolchain; no LES/SOG or transport computes; MTP-M runs in FP64; transfer and launch costs can offset gains on small systems | Short-range MD on a machine with a usable GPU |
+| `mlip/gpudirect` | CUDA or HIP/DCU; independent inference without `libimrmlp`; short-range models and supported GPM families | Requires a GPU toolchain; defaults to FP64; transfer and launch costs can offset gains on small systems | Short-range MD on a machine with a usable GPU |
 | `mlip/spline` | CPU/MPI; a preconverted `RBSpline` ordinary MTP replaces analytic radial evaluation with interpolation | Adds a conversion step and introduces grid interpolation error, so energies and forces need checking after conversion; usually not faster than `opt`; not a general MTP-M interface | Radial evaluation dominates the runtime and interpolation error is acceptable |
 | `mlip/native` | Uses the native IMR-MLP model implementation; suited to deployments that keep native neural networks, hybrid potentials or more complete model compositions; CPU/CUDA/HIP for supported models | Links a matching MPI `libimrmlp` and its runtime dependencies; backend coverage depends on the model; more deployment steps; slower than `opt` / `gpudirect` for the same model | The model is unsupported by `opt` / `gpudirect`, or must match a native model workflow |
 | `mlip` | Original CPU interface that still runs existing inputs | The extended model coverage of `opt` or native does not apply | Maintaining existing calculations; start new work with `opt` |
@@ -86,10 +86,6 @@ interfaces does not improve the physical accuracy of the model.
 The speedup from GPU or OpenMP depends on the model, system size and hardware;
 switching interface or adding threads does not guarantee it. Ordinary energy,
 force and pressure calculations do not need the transport interface.
-
-For standard short-range MTP it is roughly 1.5–2× slower on CPU and more so on
-GPU. Native is mainly for models that `opt` cannot read, namely long-range
-MTP-M, native neural networks and hybrids.
 
 Complete model restrictions are given in the
 [CPU style guide](USER-MLIP/opt/README.md), the
@@ -172,7 +168,7 @@ per LAMMPS source tree or build to avoid installing duplicate style names.
 | Installation route | Suitable use | Dependencies and tradeoffs |
 | --- | --- | --- |
 | CPU copy installation on this page | Existing LAMMPS sources; installs CPU short-range, LES/SOG, transport and harmonic-reference interfaces together | Modifies the LAMMPS `src`; needs Eigen headers and a rebuild; these CPU styles need no `libimrmlp` |
-| [Standalone standard `lmp` build](USER-MLIP/standalone/README.md) | Deploying only short-range MTP/MTP-M on CPU/OpenMP or CUDA/HIP; exports a source package for compute nodes | No training library, MKL or system Eigen, using bundled Eigen headers; only supported short-range styles; the standard `lmp` entry point leaves upstream sources unchanged; usually faster than native on standard short-range models |
+| [Standalone standard `lmp` build](USER-MLIP/standalone/README.md) | Deploying MTP/MTP-M and supported GPM models on CPU/OpenMP or CUDA/HIP; exports a source package for compute nodes | No training library, MKL or system Eigen, using bundled Eigen headers; the standard `lmp` entry point leaves upstream sources unchanged; usually faster than native on standard short-range models |
 | [Native standard `lmp` build](USER-MLIP/native/lammps/README.md) / [native plugin](USER-MLIP/native/README.md) | Native model compositions, long-range models or their supported GPU paths | Links a matching MPI `libimrmlp`; the plugin additionally requires PLUGIN in the target LAMMPS and matching version, MPI and compiler ABI; usually slower than standalone on standard short-range models |
 
 For short-range GPUs, start from the standalone standard `lmp` build. The
@@ -251,7 +247,8 @@ compute.
 | Model and requirement | Interface and advantages | Limits and selection criteria |
 | --- | --- | --- |
 | Linear MTP short-range head + Coulomb LES v2 / SOG v3, v4 on CPU | [`mlip/opt-les`](USER-MLIP/opt-les/README.md): dedicated CPU/MPI implementation without `libimrmlp` | Requires full 3D periodicity; no nonlinear MTP-M heads; model and computes must be redeclared after restart |
-| Long-range MTP-M, native neural networks, MTP hybrids or long-range GPU execution | [`mlip/native`](USER-MLIP/native/README.md): native models and their CPU/GPU evaluators | Links MPI `libimrmlp`; the saved layout and the model/device combination must be supported; no CPU fallback |
+| Supported GPM models with LES/SOG, legacy NNMTP or hybrid compositions | [Standalone styles](USER-MLIP/standalone/README.md#gpm-deployment-and-observables): CPU/OpenMP or CUDA/HIP with charge and latent computes | Convert to a supported self-contained GPM bundle |
+| Other native model configurations | [`mlip/native`](USER-MLIP/native/README.md): native models and their CPU/GPU evaluators | Links MPI `libimrmlp`; the saved layout and the model/device combination must be supported; no CPU fallback |
 
 Taking the SOG interface installed by the CPU copy installation as an example:
 
@@ -279,7 +276,7 @@ run 0
 
 GPM allows the potential type to be inferred; legacy formats need an explicit
 `pottype` and may need `settings` and companion resources. Charge and
-latent-variable computes, GPU placement and total-charge constraints follow the
+latent-variable computes and GPU placement follow the
 [native guide](USER-MLIP/native/README.md). GPM is a model file format; converting
 to it does not expand the model coverage of an interface. See the
 [GPM model guide](../docs/reference/gpm-v2.md).
@@ -290,7 +287,7 @@ These features are added per task; ordinary MD does not require them.
 
 | Task | Entry point and advantage | Scope and limits |
 | --- | --- | --- |
-| Thermal conductivity, full-system heat current or static interface energy current | [`mlip/transport`, `/omp`, `/spline`](USER-MLIP/transport/README.md) with the dedicated heat computes | CPU/MPI; only linear short-range MTP and its spline form; no MTP-M, LES/SOG or GPU; the total heat-current compute rejects pair hybrids and additional bonded/kspace energy terms |
+| Thermal conductivity, full-system heat current or static interface energy current | [`mlip/transport`, `/omp`, `/spline`](USER-MLIP/transport/README.md) with the dedicated heat computes | CPU/MPI; short-range MTP and MTP-M; spline supports ordinary MTP only; no LES/SOG or GPU; the total heat-current compute rejects pair hybrids and additional bonded/kspace energy terms |
 | Identifying unfamiliar configurations during MD and collecting candidates | [`fix mlip/maxvol`](USER-MLIP/maxvol/README.md), added to an existing pair | Separate MPI `libimrmlp` plugin; requires a matching active set prepared in advance; scores and saves candidates without changing pair forces or generating reference labels |
 | Harmonic reference and thermodynamic integration | [`harmonic/reference` workflow](../docs/advanced/harmonic-ti.md) | Included in the CPU copy installation; requires a prepared reference structure, force constants and TI settings |
 

@@ -1,5 +1,9 @@
 #include "radial_basis.h"
+#if __has_include(<Eigen/Eigenvalues>)
 #include <Eigen/Eigenvalues>
+#else
+#include "../standalone/vendor/eigen3/Eigen/Eigenvalues"
+#endif
 #include <limits>
 
 namespace MLIPCore::Radial

@@ -34,7 +34,7 @@ void adjust_legacy(PotMTP &pot, const Adjustment &operation)
                 << "Add new species into potential, this part of coefs will be initialized randomly"
                 << std::endl;
         }
-        const auto old_names = pot.potential_tag.elements();
+        const auto old_names = pot.metadata.elements();
         if (operation.order.size() > static_cast<size_t>(pot.species_count) && !old_names.empty())
         {
             if (operation.elements.size() != operation.order.size())
@@ -48,7 +48,7 @@ void adjust_legacy(PotMTP &pot, const Adjustment &operation)
             }
             MTPMetadata::Tag checked;
             checked.set_elements(operation.elements, static_cast<int>(operation.order.size()));
-            pot.potential_tag.fields.erase("elements");
+            pot.metadata.fields.erase("elements");
         }
         pot.adjust_species(operation.order);
     }
@@ -264,7 +264,7 @@ void copy_common(AnyPotential &next, AnyPotential &old, const Species &plan)
         if (!plan.names[i].empty())
             next.gpm_elements[i] = plan.names[i];
     if (auto *mtp = dynamic_cast<PotMTP *>(&next))
-        mtp->potential_tag.fields.erase("elements");
+        mtp->metadata.fields.erase("elements");
     if (model_children(next).empty())
         next.set_element_map(next.gpm_elements);
 }
@@ -297,7 +297,7 @@ std::unique_ptr<AnyPotential> morph(AnyPotential &old, const std::string &id, co
         PotMTP bases(*source);
         bases.reg_L1_vector.clear();
         bases.reg_L2_vector.clear();
-        bases.potential_tag.fields.erase("elements");
+        bases.metadata.fields.erase("elements");
         auto sources = op.sources;
         if (sources.empty())
             sources.assign(op.appended.size(), 0);

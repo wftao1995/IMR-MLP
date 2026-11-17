@@ -31,6 +31,7 @@ class PairMLIPTransportOMP : public PairMLIPTransport, public ThrOMP
 
     void init_style() override;
     void compute(int, int) override;
+    double memory_usage() override;
 
   private:
     std::vector<Scratch> thread_scratch_;

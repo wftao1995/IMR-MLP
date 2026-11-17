@@ -108,6 +108,16 @@ inline bool parse_precision(std::string_view value, MTPGpuPrecision *precision)
         *precision = MTPGpuPrecision::MixedAggressive;
         return true;
     }
+    if (value == "mixed-compute")
+    {
+        *precision = MTPGpuPrecision::MixedCompute;
+        return true;
+    }
+    if (value == "fp32")
+    {
+        *precision = MTPGpuPrecision::FP32;
+        return true;
+    }
     return false;
 }
 
@@ -139,6 +149,9 @@ struct MTPGpuInitializationOptions
     // forward caches, labels, prepared adjoints and backward workspaces.
     // Fixed before initialization; zero preserves the legacy unbounded owner.
     std::size_t training_memory_budget_bytes = 0;
+    // Opt-in classic-linear FP64 inference schedule with terminal adjoints
+    // folded into model coefficients. Training/ordered requests keep the full graph.
+    bool specialize_model = false;
 };
 
 struct MTPGpuSOGView
@@ -403,6 +416,9 @@ struct MTPGpuComputeRequest
     // Explicit inference contract; gradient/loss calls are invalid afterwards.
     // Keeps batch/training requests on their original full cache layout.
     bool inference_only = false;
+    // Permit omitting energy-only terminal moments in force/virial-only inference.
+    // Invalidate the resulting moment view when pruning is used.
+    bool discard_terminal_moments = false;
     int centers_per_chunk = 0;           // zero selects all centers (or budget-derived size)
     std::size_t memory_budget_bytes = 0; // zero disables the tracked-device cap
 
@@ -645,6 +661,16 @@ struct MTPGpuRuntimeStats
     std::uint64_t analytic_product_launches = 0;
     std::uint64_t buffer_reallocations = 0;
     std::uint64_t moment_reuses = 0;
+    std::uint64_t terminal_pruned_launches = 0;
+    std::uint64_t specialized_reverse_launches = 0;
+    std::uint64_t aot_graph_launches = 0;
+    std::uint64_t radial_cache_launches = 0;
+    std::uint64_t radial_direct_launches = 0;
+    std::uint64_t angular_force_launches = 0;
+    std::uint64_t aot_basic_launches = 0;
+    std::uint64_t aot_transpose_launches = 0;
+    std::uint64_t aot_overlay_launches = 0;
+    std::uint64_t aot_warp_force_launches = 0;
     std::uint64_t chunks_executed = 0;
     std::uint64_t output_download_bytes = 0;
     int last_centers_per_chunk = 0;
@@ -689,6 +715,12 @@ struct MTPGpuPotentialStats
     int declared_moment_slots = 0;
     int active_moment_slots = 0;
     int forward_block_groups = 0;
+    bool terminal_pruning_supported = false;
+    int terminal_forward_groups = 0;
+    int folded_reverse_entries = 0;
+    bool aot_graph_matched = false;
+    bool aot_angular_matched = false;
+    bool aot_basic_matched = false;
     int reverse_block_groups = 0;
     int neural_cache_doubles_per_center = 0;
     int moment_element_bytes = static_cast<int>(sizeof(double));

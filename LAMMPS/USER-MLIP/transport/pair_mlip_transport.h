@@ -16,9 +16,20 @@ PairStyle(mlip/transport,PairMLIPTransport)
 #define LMP_PAIR_MLIP_TRANSPORT_H
 
 #include "mlip_transport_provider.h"
-#include "mlip_pair_metadata.h"
 #include "pair.h"
+#if __has_include("mlip_pair_metadata.h")
+#include "mlip_pair_metadata.h"
+#else
+#include "../mlip_pair_metadata.h"
+#endif
 #include "radial_basis_transport.h"
+#if __has_include("mlip_transport_runtime/mlip-core/cpu/mtp_cpu.h")
+#include "mlip_transport_runtime/mlip-core/cpu/mtp_cpu.h"
+#elif __has_include("mtp_cpu.h")
+#include "mtp_cpu.h"
+#else
+#include "../../../runtime/mtp/cpu/mtp_cpu.h"
+#endif
 
 #include <vector>
 
@@ -66,6 +77,8 @@ class PairMLIPTransport : public Pair, public MLIPTransportProvider
         int neighbor_capacity = 0;
         std::vector<double> heat_virial;
         std::vector<std::vector<double>> interface_force;
+        std::unique_ptr<MLIPCore::Cpu::Workspace> mtp_workspace;
+        std::array<double, 6> mtp_virial{};
 
         void allocate(int, int, int, int, int, class Memory *);
         void grow_neighbors(int, int, class Memory *);
@@ -161,6 +174,8 @@ class PairMLIPTransport : public Pair, public MLIPTransportProvider
     double *specie_coeffs = nullptr;
 
     Scratch scratch_;
+    MLIPCore::Cpu::Model mtp_model_;
+    std::unique_ptr<MLIPCore::Cpu::Executor> mtp_executor_;
 
     bool flux_enabled_ = false;
     std::vector<InterfaceChannel> interfaces_;
@@ -173,7 +188,15 @@ class PairMLIPTransport : public Pair, public MLIPTransportProvider
     void allocate();
     void deallocate();
     virtual void load_potential();
+
+    virtual bool supports_mtp_m() const
+    {
+        return true;
+    }
+
     virtual bool evaluate_radial(int, double, Scratch &) const;
+    void prepare_scratch(Scratch &, int);
+    void compute_mtp_m_range(int, int, Scratch &, double **, double *, double **, double &);
     void configure_transport_requests();
     void prepare_transport_storage(int);
     void reset_transport_storage(int);

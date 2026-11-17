@@ -67,9 +67,9 @@ run 0
 
 | 接口 | 适用范围与优势 | 代价与限制 | 选用条件 |
 | --- | --- | --- | --- |
-| **`mlip/opt`** | CPU/MPI；解析径向基；支持普通 MTP、短程 MTP-M 的 li/q2/fs/n1/n2 头及相应 GPM；不依赖 `libimrmlp` | 不计算 LES/SOG 长程项，也不提供 transport 热流 compute | **普通 MD 与结构优化的默认起点** |
+| **`mlip/opt`** | CPU/MPI；解析径向基；支持普通 MTP、短程 MTP-M 和受支持的 GPM 模型；不依赖 `libimrmlp` | 长程与组合模型使用 GPM；热流 compute 使用 transport 接口 | **普通 MD 与结构优化的默认起点** |
 | `mlip/opt/omp` | 模型范围与 `opt` 相同；MPI + OpenMP，每个 rank 可使用多个 CPU 线程 | 需启用 OPENMP 包并设置线程数；每线程工作区增加内存占用，线程越多不一定越快 | 单个节点上还想再压榨 CPU 时 |
-| `mlip/gpudirect` | CUDA 或 HIP/DCU；独立完成短程推理，不链接 `libimrmlp`；支持短程 MTP 与 MTP-M | 需 GPU 工具链；不支持 LES/SOG 与 transport compute；MTP-M 使用 FP64；体系较小时传输与启动开销可能抵消收益 | 有 GPU 可用，想让短程 MD 跑得更快时 |
+| `mlip/gpudirect` | CUDA 或 HIP/DCU；独立推理，不链接 `libimrmlp`；支持短程模型和受支持的 GPM 模型 | 需 GPU 工具链；默认使用 FP64；体系较小时传输与启动开销可能抵消收益 | 有 GPU 可用，想让短程 MD 跑得更快时 |
 | `mlip/spline` | CPU/MPI；读取预先转换的 `RBSpline` 普通 MTP，以插值代替解析径向基求值 | 增加一步转换；存在网格插值误差，转换后需核对能量与力；多数情况下不比 `opt` 快；不能作为通用 MTP-M 接口 | 径向基求值占主要耗时、且能接受插值误差时 |
 | `mlip/native` | 调用 IMR-MLP 的原生模型实现；适合需要保留原生神经网络、混合势或更完整模型组合的部署；受支持的模型可用 CPU/CUDA/HIP | 必须链接版本匹配的 MPI `libimrmlp` 并管理其运行依赖；后端支持范围取决于具体模型；部署步骤较多；同一模型上通常比 `opt` / `gpudirect` 慢 | `opt` / `gpudirect` 不支持该模型，或需与原生模型工作流统一时 |
 | `mlip` | 原始 CPU 接口，可继续运行已有输入 | 不应套用 `opt` / native 的扩展模型支持范围 | 维护既有计算；新任务从 `opt` 开始 |
@@ -77,11 +77,8 @@ run 0
 GPU 与 OpenMP 的加速比取决于模型、体系规模与硬件，换接口或加线程都不保证变快。
 普通能量、力与压力计算不需要 transport 接口。
 
-对标准短程 MTP，native 在 CPU 上约慢 1.5–2 倍，GPU 上差距更大。native 主要用来跑 `opt`
-读不了的模型，即长程 MTP-M、原生神经网络与混合势。
-
 完整模型范围见 [CPU 风格说明（英文）](USER-MLIP/opt/README.md)、
-[standalone 说明（英文）](USER-MLIP/standalone/README.md)与
+[standalone 说明](USER-MLIP/standalone/README_zh.md)与
 [native 说明（英文）](USER-MLIP/native/README.md)。
 
 ### 2.1 OpenMP
@@ -147,7 +144,7 @@ pair_coeff * * model.rbspline.mtp Al Ni
 | 安装路线 | 适用场景 | 依赖与取舍 |
 | --- | --- | --- |
 | 本页的 CPU 复制安装 | 已有 LAMMPS 源码，希望一次装入 CPU 短程、LES/SOG、transport 与简谐参考接口 | 修改 LAMMPS `src`，需 Eigen 头文件并重新编译；这些 CPU 风格不依赖 `libimrmlp` |
-| [standalone 标准 `lmp` 构建（英文）](USER-MLIP/standalone/README.md) | 只部署短程 MTP/MTP-M；CPU/OpenMP 或 CUDA/HIP；可导出独立源码包供计算节点使用 | 不需要训练库、MKL 或系统 Eigen，使用随包的 Eigen 头文件；只含受支持的短程风格；标准 `lmp` 入口不修改上游源码；标准短程模型上通常快于 native |
+| [standalone 标准 `lmp` 构建（英文）](USER-MLIP/standalone/README.md) | 部署 MTP/MTP-M 和受支持的 GPM 模型；CPU/OpenMP 或 CUDA/HIP；可导出独立源码包供计算节点使用 | 不需要训练库、MKL 或系统 Eigen，使用随包的 Eigen 头文件；标准 `lmp` 入口不修改上游源码；标准短程模型上通常快于 native |
 | [native 标准 `lmp` 构建](USER-MLIP/native/lammps/README_zh.md) / [native 插件（英文）](USER-MLIP/native/README.md) | 部署原生模型组合、长程模型或其所支持的 GPU 路径 | 链接版本匹配的 MPI `libimrmlp`；插件还要求目标 LAMMPS 启用 PLUGIN，且版本、MPI 与编译器 ABI 匹配；标准短程模型上通常慢于 standalone |
 
 短程 GPU 部署优先按 standalone 的标准 `lmp` 流程构建。下例以 NVIDIA CUDA 为例，
@@ -175,7 +172,7 @@ pair_coeff * * model.mtp Al Ni
 HIP/DCU 对应 `-DMTP_BACKEND=HIP`、`CMAKE_HIP_ARCHITECTURES` 与 `device hip`；
 CPU 部署使用 `-DMTP_BACKEND=CPU`，OpenMP 另加 `-DMTP_OPENMP=ON`。
 GPU 构建保留 CPU 风格，便于在同一可执行文件中比较。模型与径向基的限制、显存控制、
-设备检查及插件部署方法见 [standalone 说明（英文）](USER-MLIP/standalone/README.md)。
+设备检查及插件部署方法见 [standalone 说明](USER-MLIP/standalone/README_zh.md)。
 
 ## 4. 元素映射与旧模型
 
@@ -215,7 +212,8 @@ imrmlp adjustmtp legacy.mtp named.mtp --elements Al Ni
 | 模型与需求 | 接口与优势 | 限制与选择依据 |
 | --- | --- | --- |
 | 线性 MTP 短程头 + Coulomb LES v2 / SOG v3、v4，在 CPU 上运行 | [`mlip/opt-les`（英文）](USER-MLIP/opt-les/README.md)：专用 CPU/MPI 实现，不依赖 `libimrmlp` | 要求三维全周期边界；不支持非线性 MTP-M 头；restart 后需重新声明模型与 compute |
-| 长程 MTP-M、原生神经网络、MTP 混合势，或需要长程 GPU | [`mlip/native`（英文）](USER-MLIP/native/README.md)：复用原生模型及其 CPU/GPU 路径 | 链接 MPI `libimrmlp`；保存格式与模型/设备组合必须受支持；不提供 CPU 回退 |
+| 受支持的 LES/SOG、旧 NNMTP 或混合模型 | [Standalone 接口](USER-MLIP/standalone/README_zh.md#gpm-部署与-observable)：CPU/OpenMP 或 CUDA/HIP，提供电荷和隐变量 compute | 需转换为受支持的自包含 GPM |
+| 其他原生模型配置 | [`mlip/native`（英文）](USER-MLIP/native/README.md)：复用原生模型及其 CPU/GPU 路径 | 链接 MPI `libimrmlp`；保存格式与模型/设备组合必须受支持；不提供 CPU 回退 |
 
 以已通过 CPU 安装脚本安装的 SOG 接口为例：
 
@@ -239,7 +237,7 @@ run 0
 ```
 
 GPM 可自动推断势类型；旧格式需显式给出 `pottype`，可能还需 `settings` 与配套资源。
-电荷/隐变量 compute、GPU 设备分配与总电荷约束按 [native 说明（英文）](USER-MLIP/native/README.md)设置。
+电荷/隐变量 compute、GPU 设备分配按 [native 说明（英文）](USER-MLIP/native/README.md)设置。
 GPM 是模型文件格式，转换为 GPM 不会扩大接口的模型支持范围；详见
 [GPM 模型说明](../docs/reference/gpm-v2_zh.md)。
 
@@ -249,7 +247,7 @@ GPM 是模型文件格式，转换为 GPM 不会扩大接口的模型支持范�
 
 | 任务 | 入口与优势 | 适用范围与限制 |
 | --- | --- | --- |
-| 热导率、全体系热流或静态界面能流 | [`mlip/transport`、`/omp`、`/spline`（英文）](USER-MLIP/transport/README.md)，配合专用 heat compute | CPU/MPI；仅支持线性短程 MTP 及其 spline 形式；不支持 MTP-M、LES/SOG 与 GPU；总热流 compute 不接受 pair hybrid 及额外的 bonded/kspace 能量项 |
+| 热导率、全体系热流或静态界面能流 | [`mlip/transport`、`/omp`、`/spline`（英文）](USER-MLIP/transport/README.md)，配合专用 heat compute | CPU/MPI；支持短程 MTP 和 MTP-M，spline 仅支持普通 MTP；不支持 LES/SOG 与 GPU；总热流 compute 不接受 pair hybrid 及额外的 bonded/kspace 能量项 |
 | 在 MD 中识别陌生构型并收集候选 | [`fix mlip/maxvol`](USER-MLIP/maxvol/README_zh.md)，可附加在已有 pair 上 | 独立的 MPI `libimrmlp` 插件；需预先生成匹配的主动集；只打分并保存候选，不改变 pair 力，也不生成参考标签 |
 | 简谐参考与热力学积分 | [`harmonic/reference` 工作流](../docs/advanced/harmonic-ti_zh.md) | CPU 复制安装已包含；需准备参考结构、力常数与 TI 设置 |
 

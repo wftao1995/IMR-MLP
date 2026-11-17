@@ -1,7 +1,3 @@
-// Copyright (c) 2026 IMR-MLP contributors
-// SPDX-License-Identifier: GPL-2.0-only
-// Adapted for the IMR-MLP public source layout, 2026-09-22.
-
 /* -*- c++ -*- ----------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
    http://lammps.sandia.gov, Sandia National Laboratories
@@ -33,7 +29,11 @@ PairStyle(mlip/opt/omp, PairMLIPOMP)
 #include "memory.h"
 
 #include "pair.h"
+#if __has_include("mlip_pair_metadata.h")
 #include "mlip_pair_metadata.h"
+#else
+#include "../mlip_pair_metadata.h"
+#endif
 #include "radial_basis_opt.h"
 #if __has_include("mlip_restart.h")
 #include "mlip_restart.h"
@@ -47,6 +47,11 @@ PairStyle(mlip/opt/omp, PairMLIPOMP)
 #endif
 #include "thr_omp.h"
 #include <vector>
+#if __has_include("family_adapter.h")
+#include "family_adapter.h"
+#else
+#include "../family/family_adapter.h"
+#endif
 
 namespace LAMMPS_NS
 {
@@ -83,7 +88,7 @@ class PairMLIPOMP : public Pair, public ThrOMP
     };
 
     PairMLIPOMP(class LAMMPS *);
-    virtual void LoadPot();
+    void LoadPot(const std::string &model_text);
     virtual ~PairMLIPOMP();
     virtual void compute(int, int);
     void init_style();
@@ -92,10 +97,17 @@ class PairMLIPOMP : public Pair, public ThrOMP
     virtual void coeff(int, char **);
     void write_restart(FILE *) override;
     void read_restart(FILE *) override;
+    void *extract(const char *, int &) override;
 
     //void reverse_comm_callback(double *);
 
   protected:
+    MTPMetadata::PairArguments metadata_arguments_;
+    std::unique_ptr<MLIPCore::Family::Adapter> family_;
+    void compute_family();
+    void load_classic(const MLIPCore::mlip &);
+    void prepare_classic();
+    MLIPCore::Family::Options family_options_;
     MLIPCore::Cpu::Model mtp_model_;
     std::unique_ptr<MLIPCore::Cpu::Executor> mtp_executor_;
     std::vector<std::unique_ptr<MLIPCore::Cpu::Workspace>> mtp_workspaces_;
@@ -125,7 +137,6 @@ class PairMLIPOMP : public Pair, public ThrOMP
     double scaling;
     double scaling2;
     int spmap[MLIP_G_S];
-    MTPMetadata::PairArguments metadata_arguments_;
     alpha_basic_t *alpha_index_basic = NULL;
     alpha_times_t *alpha_index_times = NULL;
     alpha_times_group_t *alpha_times_groups = NULL;

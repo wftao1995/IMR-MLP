@@ -237,7 +237,7 @@ TEST_CASE("GPM MTP is closed and preserves metadata parameters and derivatives",
     PotMTP typed;
     typed.Load(dir.file());
     equivalent(p, typed);
-    REQUIRE(typed.potential_tag.elements() == p.potential_tag.elements());
+    REQUIRE(typed.metadata.elements() == p.metadata.elements());
     auto atoms = swap_lattice(2, 2);
     HessianMatrix h1, h2;
     p.getEFSHessian(atoms, h1);

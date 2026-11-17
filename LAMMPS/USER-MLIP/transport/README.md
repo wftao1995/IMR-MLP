@@ -2,13 +2,14 @@
 
 This directory is a self-contained CPU/MPI LAMMPS interface using the standard
 LAMMPS `Atom` class. It can coexist with other MLIP style names.
-It supports linear short-range MTP models; nonlinear MTP-M heads and LES/SOG
-long-range terms are outside this interface. Run the commands below from the
+It supports short-range MTP and MTP-M (`li/q2/fs/n1/n2`) models. The spline
+style supports ordinary MTP only. LES/SOG and other long-range models are outside
+this interface. Run the commands below from the
 repository root.
 
 Implemented styles:
 
-- `pair_style mlip/transport`: analytic CPU MTP evaluation.
+- `pair_style mlip/transport`: analytic CPU MTP and short-range MTP-M evaluation.
 - `pair_style mlip/transport/omp`: OpenMP CPU evaluation with thread-private
   force, standard virial, heat-virial, and interface-current buffers.
 - `pair_style mlip/transport/spline`: CPU evaluation of `RBSpline` MTP files.

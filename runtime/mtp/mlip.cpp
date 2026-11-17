@@ -24,6 +24,7 @@
 #include <string>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <sstream>
 #include <vector>
 #include <memory>
@@ -425,6 +426,23 @@ std::string read_model_text(const char *filename)
 mlip *setup(const char *filename, const int *sp, double *cutoff, std::size_t mapping_count)
 {
     return setup_from_text(read_model_text(filename), sp, cutoff, mapping_count);
+}
+
+std::string read_model_bytes(const char *filename)
+{
+    std::ifstream in(filename, std::ios::binary);
+    if (!in)
+        throw std::runtime_error("Cannot open MTP potential: " + std::string(filename));
+    char magic[8]{};
+    in.read(magic, 8);
+    if (in.gcount() != 8 || std::memcmp(magic, "GPMLMODL", 8))
+        return read_model_text(filename);
+    in.clear();
+    in.seekg(0);
+    std::string bytes((std::istreambuf_iterator<char>(in)), {});
+    if (in.bad())
+        throw std::runtime_error("Cannot read GPM potential");
+    return bytes;
 }
 
 mlip *setup_from_text(const std::string &text, const int *sp, double *cutoff,

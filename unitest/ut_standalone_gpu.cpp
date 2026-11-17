@@ -25,6 +25,7 @@
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -223,26 +224,28 @@ struct StandaloneAtoms
     }
 };
 
-void compare_standalone(const StandaloneAtoms &a, const StandaloneAtoms &b, double force_offset = 0)
+void compare_standalone(const StandaloneAtoms &a, const StandaloneAtoms &b, double force_offset = 0,
+                        double epsilon = 1e-12, double margin = 1e-11)
 {
-    REQUIRE(a.total == Catch::Approx(b.total).epsilon(1e-12).margin(1e-11));
+    REQUIRE(a.total == Catch::Approx(b.total).epsilon(epsilon).margin(margin));
     for (int i = 0; i < a.n; ++i)
     {
         for (int c = 0; c < 3; ++c)
             REQUIRE(a.force[i][c] + force_offset ==
-                    Catch::Approx(b.force[i][c]).epsilon(1e-12).margin(1e-11));
+                    Catch::Approx(b.force[i][c]).epsilon(epsilon).margin(margin));
         for (int c = 0; c < 6; ++c)
-            REQUIRE(a.virial[i][c] == Catch::Approx(b.virial[i][c]).epsilon(1e-12).margin(1e-11));
+            REQUIRE(a.virial[i][c] ==
+                    Catch::Approx(b.virial[i][c]).epsilon(epsilon).margin(margin));
     }
     for (int i = 0; i < a.local; ++i)
-        REQUIRE(a.energy[i] == Catch::Approx(b.energy[i]).epsilon(1e-12).margin(1e-11));
+        REQUIRE(a.energy[i] == Catch::Approx(b.energy[i]).epsilon(epsilon).margin(margin));
     for (int c = 0; c < 6; ++c)
     {
-        REQUIRE(a.global[c] == Catch::Approx(b.global[c]).epsilon(1e-12).margin(1e-11));
+        REQUIRE(a.global[c] == Catch::Approx(b.global[c]).epsilon(epsilon).margin(margin));
         double sum = 0;
         for (int i = 0; i < a.n; ++i)
             sum += b.virial[i][c];
-        REQUIRE(sum == Catch::Approx(b.global[c]).epsilon(1e-12).margin(1e-11));
+        REQUIRE(sum == Catch::Approx(b.global[c]).epsilon(epsilon).margin(margin));
     }
 }
 }
@@ -314,6 +317,506 @@ TEST_CASE("Native batch virial and optional force copies coexist with standalone
     }
 }
 
+TEST_CASE("Classic GPU force-only inference can omit terminal forward moments",
+          "[standalone-gpu][mtp][gpu][propagation]")
+{
+    require_standalone_device();
+    const auto kernel = GENERATE(MTPGpuForceKernel::BasicTile, MTPGpuForceKernel::CenterNeighbors);
+    const int threads = GENERATE(32, 128, 256);
+    const bool repeated_scalars = GENERATE(false, true);
+    const bool specialize = GENERATE(false, true);
+    PartitionedModel model(MTPGpuModel::Linear);
+    if (!repeated_scalars)
+        model.graph_scalars.resize(model.graph_scalars.size() - 2);
+    // Exercise a terminal block group as well as the short and warp groups.
+    for (int i = 0; i < 513; ++i)
+        model.graph_times.insert(model.graph_times.end(), {0, 1, 1, 25});
+    model.graph_scalars.push_back(25);
+    model.projection[model.graph_scalars.size() - 1] = .0003;
+    model.view.alpha_index_times_count = static_cast<int>(model.graph_times.size() / 4);
+    model.view.alpha_index_times = model.graph_times.data();
+    model.view.alpha_scalar_moments = static_cast<int>(model.graph_scalars.size());
+    model.view.alpha_moment_mapping = model.graph_scalars.data();
+    model.view.descriptor_count = 0;
+    model.view.descriptor_species_coeffs = nullptr;
+    model.view.descriptor_moment_coeffs = nullptr;
+    model.view.model_coeffs = nullptr;
+    model.view.moment_coeffs = model.projection.data();
+
+    StandaloneAtoms expected, actual;
+    MTPGpuDirect full, pruned;
+    std::string error;
+    REQUIRE(full.initialize(model.view, &error));
+    MTPGpuInitializationOptions options;
+    options.specialize_model = specialize;
+    REQUIRE(pruned.initialize(model.view, options, &error));
+    if (!pruned.potential_stats().terminal_pruning_supported)
+        SKIP("Terminal pruning requires propagation variant 1 or 2");
+    REQUIRE(pruned.potential_stats().terminal_forward_groups > 0);
+    REQUIRE((pruned.potential_stats().folded_reverse_entries > 0) == specialize);
+    auto r = expected.request();
+    r.inference_only = true;
+    r.propagate_threads = threads;
+    r.force_kernel = kernel;
+    REQUIRE(full.compute_lammps(r, &error));
+
+    auto c = actual.request();
+    c.inference_only = true;
+    c.discard_terminal_moments = true;
+    c.propagate_threads = threads;
+    c.force_kernel = kernel;
+    c.centers_per_chunk = 3;
+    c.compute_global_energy = c.compute_site_energy = false;
+    REQUIRE(pruned.compute_lammps(c, &error));
+    REQUIRE(pruned.runtime_stats().terminal_pruned_launches == 2);
+    REQUIRE(pruned.runtime_stats().specialized_reverse_launches == (specialize ? 2 : 0));
+    REQUIRE_FALSE(pruned.device_outputs().moments.present());
+    for (int i = 0; i < actual.n; ++i)
+    {
+        for (int k = 0; k < 3; ++k)
+            REQUIRE(actual.force[i][k] ==
+                    Catch::Approx(expected.force[i][k]).epsilon(1e-12).margin(1e-11));
+        for (int k = 0; k < 6; ++k)
+            REQUIRE(actual.virial[i][k] ==
+                    Catch::Approx(expected.virial[i][k]).epsilon(1e-12).margin(1e-11));
+    }
+    for (int k = 0; k < 6; ++k)
+        REQUIRE(actual.global[k] == Catch::Approx(expected.global[k]).epsilon(1e-12).margin(1e-11));
+
+    // Full and pruned requests can alternate while reusing the same workspace.
+    c.centers_per_chunk = 0;
+    REQUIRE(pruned.compute_lammps(c, &error));
+    REQUIRE(pruned.runtime_stats().terminal_pruned_launches == 3);
+    REQUIRE_FALSE(pruned.device_outputs().moments.present());
+    c.compute_global_energy = c.compute_site_energy = true;
+    REQUIRE(pruned.compute_lammps(c, &error));
+    REQUIRE(pruned.runtime_stats().terminal_pruned_launches == 3);
+    REQUIRE(pruned.device_outputs().moments.present());
+    compare_standalone(expected, actual);
+    REQUIRE(pruned.runtime_stats().specialized_reverse_launches == (specialize ? 4 : 0));
+    if (threads == 128)
+    {
+        c.compute_global_energy = c.compute_site_energy = false;
+        c.propagate_threads = 16;
+        REQUIRE(pruned.compute_lammps(c, &error));
+        REQUIRE(pruned.runtime_stats().terminal_pruned_launches == 3);
+        REQUIRE(pruned.device_outputs().moments.present());
+        c.propagate_threads = threads;
+        c.force_kernel = MTPGpuForceKernel::Auto;
+        c.deterministic_reduction = true;
+        REQUIRE(pruned.compute_lammps(c, &error));
+        REQUIRE(pruned.runtime_stats().terminal_pruned_launches == 3);
+        REQUIRE(pruned.device_outputs().moments.present());
+        c.deterministic_reduction = false;
+        c.inference_only = false;
+        REQUIRE(pruned.compute_lammps(c, &error));
+        REQUIRE(pruned.runtime_stats().terminal_pruned_launches == 3);
+    }
+    REQUIRE(pruned.runtime_stats().specialized_reverse_launches == (specialize ? 4 : 0));
+}
+
+TEST_CASE("Classic GPU pruning handles graphs with no retained forward groups",
+          "[standalone-gpu][mtp][gpu][propagation]")
+{
+    require_standalone_device();
+    StandaloneModel model(MTPGpuModel::Linear);
+    const std::array<double, 4> coefficients{{.2, .3, -.1, .4}};
+    model.view.descriptor_count = 0;
+    model.view.descriptor_species_coeffs = nullptr;
+    model.view.descriptor_moment_coeffs = nullptr;
+    model.view.model_coeffs = nullptr;
+    model.view.moment_coeffs = coefficients.data();
+    StandaloneAtoms expected, actual;
+    MTPGpuDirect full, pruned;
+    std::string error;
+    REQUIRE(full.initialize(model.view, &error));
+    REQUIRE(pruned.initialize(model.view, &error));
+    if (!pruned.potential_stats().terminal_pruning_supported)
+        SKIP("Terminal pruning requires propagation variant 1 or 2");
+    REQUIRE(pruned.potential_stats().terminal_forward_groups == 2);
+    auto r = expected.request();
+    r.inference_only = true;
+    REQUIRE(full.compute_lammps(r, &error));
+    auto c = actual.request();
+    c.inference_only = true;
+    c.discard_terminal_moments = true;
+    c.compute_global_energy = c.compute_site_energy = false;
+    REQUIRE(pruned.compute_lammps(c, &error));
+    REQUIRE(pruned.runtime_stats().terminal_pruned_launches == 1);
+    for (int i = 0; i < actual.n; ++i)
+        for (int k = 0; k < 3; ++k)
+            REQUIRE(actual.force[i][k] ==
+                    Catch::Approx(expected.force[i][k]).epsilon(1e-12).margin(1e-11));
+    for (int k = 0; k < 6; ++k)
+        REQUIRE(actual.global[k] == Catch::Approx(expected.global[k]).epsilon(1e-12).margin(1e-11));
+    c.compute_site_energy = true;
+    REQUIRE(pruned.compute_lammps(c, &error));
+    REQUIRE(pruned.runtime_stats().terminal_pruned_launches == 1);
+    REQUIRE(pruned.device_outputs().moments.present());
+    for (int i = 0; i < actual.local; ++i)
+        REQUIRE(actual.energy[i] == Catch::Approx(expected.energy[i]).epsilon(1e-12).margin(1e-11));
+    c.compute_site_energy = false;
+    c.compute_global_energy = true;
+    REQUIRE(pruned.compute_lammps(c, &error));
+    REQUIRE(pruned.runtime_stats().terminal_pruned_launches == 1);
+    REQUIRE(actual.total == Catch::Approx(expected.total).epsilon(1e-12).margin(1e-11));
+    c.compute_global_energy = false;
+    c.compute_forces = false;
+    c.force = nullptr;
+    REQUIRE(pruned.compute_lammps(c, &error));
+    REQUIRE(pruned.runtime_stats().terminal_pruned_launches == 2);
+    for (int i = 0; i < actual.n; ++i)
+        for (int k = 0; k < 6; ++k)
+            REQUIRE(actual.virial[i][k] ==
+                    Catch::Approx(expected.virial[i][k]).epsilon(1e-12).margin(1e-11));
+}
+
+TEST_CASE("Classic GPU model specialization refreshes coefficients and respects request scope",
+          "[standalone-gpu][mtp][gpu][propagation]")
+{
+    require_standalone_device();
+    StandaloneModel model(MTPGpuModel::Linear);
+    std::array<double, 4> coefficients{{.2, .3, -.1, .4}};
+    model.view.descriptor_count = 0;
+    model.view.descriptor_species_coeffs = nullptr;
+    model.view.descriptor_moment_coeffs = nullptr;
+    model.view.model_coeffs = nullptr;
+    model.view.moment_coeffs = coefficients.data();
+    MTPGpuDirect full, specialized;
+    MTPGpuInitializationOptions options;
+    options.specialize_model = true;
+    std::string error;
+    REQUIRE(full.initialize(model.view, &error));
+    REQUIRE(specialized.initialize(model.view, options, &error));
+    if (!specialized.potential_stats().terminal_pruning_supported)
+        SKIP("Model specialization requires propagation variant 1 or 2");
+    REQUIRE(full.potential_stats().folded_reverse_entries == 0);
+    REQUIRE(specialized.potential_stats().folded_reverse_entries == 4);
+    REQUIRE(specialized.memory_stats().tracked_device_bytes >
+            full.memory_stats().tracked_device_bytes);
+    StandaloneAtoms expected, actual;
+    auto r = expected.request(), c = actual.request();
+    r.inference_only = c.inference_only = true;
+    c.discard_terminal_moments = true;
+    for (int iteration = 0; iteration < 3; ++iteration)
+    {
+        coefficients = {{.2 - iteration * .1, -.3 + iteration * .2, .1, .4 - iteration * .2}};
+        model.radial[0] += .01;
+        model.species[0] -= .02;
+        REQUIRE(full.update_coefficients(model.radial.data(), model.species.data(),
+                                         coefficients.data(), &error));
+        REQUIRE(specialized.update_coefficients(model.radial.data(), model.species.data(),
+                                                coefficients.data(), &error));
+        REQUIRE(full.compute_lammps(r, &error));
+        REQUIRE(specialized.compute_lammps(c, &error));
+        compare_standalone(expected, actual);
+    }
+    REQUIRE(specialized.runtime_stats().specialized_reverse_launches == 3);
+    // Virial-only requests still need the specialized reverse pass.
+    c.compute_forces = false;
+    c.force = nullptr;
+    REQUIRE(specialized.compute_lammps(c, &error));
+    for (int k = 0; k < 6; ++k)
+        REQUIRE(actual.global[k] == Catch::Approx(expected.global[k]).epsilon(1e-12).margin(1e-11));
+    REQUIRE(specialized.runtime_stats().specialized_reverse_launches == 4);
+    c.site_virial = nullptr;
+    c.global_virial = nullptr;
+    REQUIRE(specialized.compute_lammps(c, &error));
+    REQUIRE(actual.total == Catch::Approx(expected.total).epsilon(1e-12).margin(1e-11));
+    REQUIRE(specialized.runtime_stats().specialized_reverse_launches == 4);
+    // Per-center weights change terminal adjoints: use the generic graph.
+    std::array<double, StandaloneAtoms::n> weights{{.5, -.2, 1., 0., .3}};
+    r.center_energy_weights = weights.data();
+    c = actual.request();
+    c.inference_only = true;
+    c.center_energy_weights = weights.data();
+    REQUIRE(full.compute_lammps(r, &error));
+    REQUIRE(specialized.compute_lammps(c, &error));
+    compare_standalone(expected, actual);
+    REQUIRE(specialized.runtime_stats().specialized_reverse_launches == 4);
+    // Failed updates disable folded weights; a later successful update restores them.
+    REQUIRE_FALSE(specialized.update_coefficients(nullptr, model.species.data(),
+                                                  coefficients.data(), &error));
+    REQUIRE(specialized.potential_stats().folded_reverse_entries == 0);
+    REQUIRE(specialized.update_coefficients(model.radial.data(), model.species.data(),
+                                            coefficients.data(), &error));
+    REQUIRE(specialized.potential_stats().folded_reverse_entries == 4);
+    coefficients[3] = std::numeric_limits<double>::max(); // square coefficient is two
+    REQUIRE(specialized.update_coefficients(model.radial.data(), model.species.data(),
+                                            coefficients.data(), &error));
+    REQUIRE(specialized.potential_stats().folded_reverse_entries == 0);
+    coefficients[3] = -.25;
+    REQUIRE(specialized.update_coefficients(model.radial.data(), model.species.data(),
+                                            coefficients.data(), &error));
+    REQUIRE(specialized.potential_stats().folded_reverse_entries == 4);
+    // All extra device storage is included in the model budget preflight.
+    options.memory_budget_bytes = full.potential_stats().potential_bytes;
+    MTPGpuDirect bounded;
+    REQUIRE_FALSE(bounded.initialize(model.view, options, &error));
+    REQUIRE(error.find("memory_budget_bytes") != std::string::npos);
+    options.memory_budget_bytes = 0;
+    options.precision = MTPGpuPrecision::Mixed;
+    REQUIRE(bounded.initialize(model.view, options, &error));
+    REQUIRE(bounded.potential_stats().folded_reverse_entries == 0);
+}
+
+TEST_CASE("Layered GPU AOT validates topology and handles coefficients chunks and budgets",
+          "[standalone-gpu][mtp][gpu][aot]")
+{
+    require_standalone_device();
+    // Matches generate_mtp_gpu_aot.py --test-fixture. Holes, repeated scalars,
+    // squares and 33/513-term groups exercise remapping and reduction changes.
+    StandaloneModel model(MTPGpuModel::Linear);
+    std::vector<int> times;
+    for (int i = 0; i < 33; ++i)
+        times.insert(times.end(), {0, 1, 1, 3});
+    times.insert(times.end(), {0, 0, 2, 4});
+    for (int i = 0; i < 513; ++i)
+        times.insert(times.end(), {3, 4, -1, 7});
+    times.insert(times.end(), {7, 7, 1, 9});
+    // Basic 2 is a scalar, but never a product operand. Its duplicate scalar
+    // seeds must survive the terminal/adjoint overlay without a reverse row.
+    std::array<int, 12> basic{{0, 1, 1, 0, 1, 1, 1, 0, 0, 0, 0, 2}};
+    std::array<int, 3> nu{{2, 2, 2}};
+    std::array<int, 7> mapping{{0, 3, 3, 7, 9, 2, 2}};
+    std::array<double, 7> coefficients{{.2, .3, -.1, .0001, 1.e-10, .17, -.03}};
+    model.view.alpha_index_basic_count = 3;
+    model.view.alpha_index_basic = basic.data();
+    model.view.nu_arr_list = nu.data();
+    model.view.alpha_moments_count = 10;
+    model.view.alpha_index_times_count = times.size() / 4;
+    model.view.alpha_index_times = times.data();
+    model.view.alpha_scalar_moments = mapping.size();
+    model.view.alpha_moment_mapping = mapping.data();
+    model.view.descriptor_count = 0;
+    model.view.descriptor_species_coeffs = nullptr;
+    model.view.descriptor_moment_coeffs = nullptr;
+    model.view.model_coeffs = nullptr;
+    model.view.moment_coeffs = coefficients.data();
+    const int radial_case = GENERATE(0, 1, 2, 3);
+    std::array<double, 4> polynomial{{1., .2, -.1, .5}};
+    std::array<double, 2> normalizations{{.7, 1.2}};
+    MTPGpuRadialBasisView basis;
+    if (radial_case)
+    {
+        basis.radial_basis = radial_case == 1   ? RadialBasis::PolyB
+                             : radial_case == 2 ? RadialBasis::PolyBCos
+                                                : RadialBasis::ChebyshevConfigurable;
+        basis.min_dist = 1.2;
+        basis.max_dist = 3.;
+        basis.scaling = .01;
+        basis.one_minus_chebyshev = true;
+        basis.polynomial_matrix = polynomial.data();
+        basis.polynomial_normalizations = normalizations.data();
+        model.view.pair_radial_basis_count = 1;
+        model.view.pair_radial_bases = &basis;
+    }
+    MTPGpuInitializationOptions options;
+    options.specialize_model = true;
+    const auto precision = GENERATE(MTPGpuPrecision::FP64, MTPGpuPrecision::Mixed);
+    options.precision = precision;
+    const bool mixed = precision == MTPGpuPrecision::Mixed;
+    CAPTURE(precision_name(precision));
+    const auto compare = [mixed](const auto &expected, const auto &actual)
+    {
+        compare_standalone(expected, actual, 0., mixed ? 1e-5 : 1e-12, mixed ? 1e-7 : 1e-11);
+    };
+    MTPGpuDirect reference, aot, fp64;
+    std::string error;
+    REQUIRE(reference.initialize(model.view, options, &error));
+    REQUIRE(aot.initialize(model.view, options, &error));
+    if (!aot.potential_stats().aot_graph_matched)
+    {
+        if (std::getenv(mixed ? "IMRMLP_REQUIRE_GPU_AOT_MIXED" : "IMRMLP_REQUIRE_GPU_AOT"))
+            FAIL("Build with the generated AOT test fixture to exercise the compiled graph");
+        SKIP("No matching compiled AOT test fixture");
+    }
+    MTPGpuInitializationOptions fp64_options;
+    REQUIRE(fp64.initialize(model.view, fp64_options, &error));
+    StandaloneAtoms fp64_atoms;
+    auto fp64_request = fp64_atoms.request();
+    fp64_request.inference_only = true;
+    const int chunk = GENERATE(0, 1, 3);
+    const auto kernel = GENERATE(MTPGpuForceKernel::BasicTile, MTPGpuForceKernel::CenterNeighbors);
+    StandaloneAtoms expected, actual;
+    auto r = expected.request(), c = actual.request();
+    r.inference_only = c.inference_only = true;
+    r.force_kernel = c.force_kernel = kernel;
+    c.discard_terminal_moments = true;
+    c.centers_per_chunk = chunk;
+    const int layout = GENERATE(0, 1, 2);
+    if (layout)
+    {
+        c.neighbor_lanes = layout == 1 ? 32 : 3;
+        c.basic_lanes = layout == 1 ? 4 : 7;
+        c.basic_tile = layout == 1 ? 2 : 1;
+    }
+    for (int step = 0; step < 3; ++step)
+    {
+        // Reused AOT buffers must overwrite old graph values, including when
+        // every basic moment becomes zero and neighbors subsequently return.
+        expected.counts.fill(step == 1 ? 0 : 4);
+        actual.counts.fill(step == 1 ? 0 : 4);
+        expected.x[1][0] += .01;
+        actual.x[1][0] += .01;
+        coefficients[3] *= -.5;
+        model.radial[0] *= 1.01;
+        REQUIRE(reference.update_coefficients(model.radial.data(), model.species.data(),
+                                              coefficients.data(), &error));
+        REQUIRE(aot.update_coefficients(model.radial.data(), model.species.data(),
+                                        coefficients.data(), &error));
+        REQUIRE(reference.compute_lammps(r, &error));
+        REQUIRE(aot.compute_lammps(c, &error));
+        compare(expected, actual);
+        if (mixed)
+        {
+            fp64_atoms.counts = expected.counts;
+            fp64_atoms.x = expected.x;
+            REQUIRE(fp64.update_coefficients(model.radial.data(), model.species.data(),
+                                             coefficients.data(), &error));
+            REQUIRE(fp64.compute_lammps(fp64_request, &error));
+            compare_standalone(fp64_atoms, actual, 0., 1e-4, 1e-7);
+        }
+        REQUIRE_FALSE(aot.device_outputs().moments.present());
+        if (aot.runtime_stats().aot_overlay_launches)
+        {
+            // Double adjoints now live inside the allocation labelled moments.
+            REQUIRE(aot.memory_stats().moment_workspace_bytes +
+                        aot.memory_stats().adjoint_workspace_bytes <=
+                    2 * (reference.memory_stats().moment_workspace_bytes +
+                         reference.memory_stats().adjoint_workspace_bytes));
+        }
+        else
+            REQUIRE(aot.memory_stats().moment_workspace_bytes <=
+                    2 * reference.memory_stats().moment_workspace_bytes);
+        // Without overlay, small mixed fixtures can need more separate
+        // double-adjoint storage than the generic path.
+        REQUIRE(aot.memory_stats().adjoint_workspace_bytes <=
+                (mixed ? 2 : 1) * reference.memory_stats().adjoint_workspace_bytes);
+    }
+    REQUIRE(reference.runtime_stats().aot_graph_launches == 0);
+    REQUIRE(aot.runtime_stats().aot_graph_launches > 0);
+    if (std::getenv("IMRMLP_REQUIRE_GPU_RADIAL_DIRECT"))
+        REQUIRE(aot.runtime_stats().radial_direct_launches > 0);
+    if (std::getenv("IMRMLP_REQUIRE_GPU_RADIAL_CACHE"))
+        REQUIRE(aot.runtime_stats().radial_cache_launches > 0);
+    if (std::getenv("IMRMLP_REQUIRE_GPU_ANGULAR"))
+    {
+        REQUIRE(aot.potential_stats().aot_angular_matched);
+        REQUIRE(aot.runtime_stats().angular_force_launches > 0);
+    }
+    if (std::getenv("IMRMLP_REQUIRE_GPU_AOT_WARP"))
+        REQUIRE((aot.runtime_stats().aot_warp_force_launches > 0) == (layout == 0 && !mixed));
+    if (std::getenv("IMRMLP_REQUIRE_GPU_AOT_BASIC"))
+    {
+        REQUIRE(aot.potential_stats().aot_basic_matched);
+        REQUIRE(aot.runtime_stats().aot_basic_launches > 0);
+    }
+    if (std::getenv("IMRMLP_REQUIRE_GPU_AOT_TRANSPOSE"))
+        REQUIRE(aot.runtime_stats().aot_transpose_launches ==
+                aot.runtime_stats().aot_basic_launches);
+    if (std::getenv("IMRMLP_REQUIRE_GPU_AOT_OVERLAY"))
+        REQUIRE((aot.runtime_stats().aot_overlay_launches > 0) == mixed);
+    // Also exercise the force kernel without either virial output.
+    auto force_reference = r, force_candidate = c;
+    force_reference.global_virial = force_candidate.global_virial = nullptr;
+    force_reference.site_virial = force_candidate.site_virial = nullptr;
+    force_reference.compute_global_energy = force_candidate.compute_global_energy = false;
+    force_reference.compute_site_energy = force_candidate.compute_site_energy = false;
+    REQUIRE(reference.compute_lammps(force_reference, &error));
+    REQUIRE(aot.compute_lammps(force_candidate, &error));
+    compare(expected, actual);
+    // Force-only pruning and virial-only dispatch use the same transposed graph.
+    c.compute_global_energy = c.compute_site_energy = false;
+    REQUIRE(aot.compute_lammps(c, &error));
+    compare(expected, actual);
+    c.compute_forces = false;
+    c.force = nullptr;
+    REQUIRE(aot.compute_lammps(c, &error));
+    for (int k = 0; k < 6; ++k)
+        REQUIRE(actual.global[k] == Catch::Approx(expected.global[k])
+                                        .epsilon(mixed ? 1e-5 : 1e-12)
+                                        .margin(mixed ? 1e-7 : 1e-11));
+    // Energy-only calls leave AOT and must rebuild complete moments after an
+    // overlaid reverse pass; terminal storage no longer contains float values.
+    auto energy_reference = expected.request(), energy_candidate = actual.request();
+    energy_reference.inference_only = energy_candidate.inference_only = true;
+    energy_candidate.discard_terminal_moments = true;
+    energy_reference.compute_forces = energy_candidate.compute_forces = false;
+    energy_reference.global_virial = energy_candidate.global_virial = nullptr;
+    energy_reference.site_virial = energy_candidate.site_virial = nullptr;
+    const auto before_energy = aot.runtime_stats().aot_graph_launches;
+    REQUIRE(reference.compute_lammps(energy_reference, &error));
+    REQUIRE(aot.compute_lammps(energy_candidate, &error));
+    REQUIRE(aot.runtime_stats().aot_graph_launches == before_energy);
+    REQUIRE(
+        actual.total ==
+        Catch::Approx(expected.total).epsilon(mixed ? 1e-5 : 1e-12).margin(mixed ? 1e-7 : 1e-11));
+    // Return to the generic path when a caller needs complete moments.
+    c = actual.request();
+    c.inference_only = true;
+    const auto launches = aot.runtime_stats().aot_graph_launches;
+    REQUIRE(aot.compute_lammps(c, &error));
+    REQUIRE(aot.runtime_stats().aot_graph_launches == launches);
+    REQUIRE(aot.device_outputs().moments.present() == !mixed);
+    compare(expected, actual);
+    c.discard_terminal_moments = true;
+    REQUIRE(aot.compute_lammps(c, &error));
+    const auto memory = aot.memory_stats();
+    const auto fixed = memory.tracked_device_bytes - memory.moment_workspace_bytes -
+                       memory.adjoint_workspace_bytes - memory.neural_cache_bytes;
+    // Seven active moments, six retained slots: max(7, 2*6) graph
+    // slots plus three basic pair slots and one energy partial.
+    const bool overlay = aot.runtime_stats().aot_overlay_launches > 0;
+    const auto per_center = !mixed    ? 16 * sizeof(double)
+                            : overlay ? 18 * sizeof(float) + 4 * sizeof(double)
+                                      : 7 * sizeof(float) + 10 * sizeof(double);
+    c.memory_budget_bytes = fixed + 2 * per_center;
+    const auto radial_launches = aot.runtime_stats().radial_cache_launches;
+    REQUIRE(aot.compute_lammps(c, &error));
+    REQUIRE(aot.runtime_stats().radial_cache_launches == radial_launches);
+    REQUIRE(aot.runtime_stats().last_centers_per_chunk == 2);
+    REQUIRE(aot.memory_stats().tracked_device_bytes <= c.memory_budget_bytes);
+    compare(expected, actual);
+    // A graph match alone cannot authorize compiled angular metadata. A caller
+    // can change basic indices or use a nu different from the angular degree.
+    for (const bool change_nu : {false, true})
+    {
+        if (change_nu)
+            ++nu[0];
+        else
+            ++basic[1];
+        REQUIRE(aot.initialize(model.view, options, &error));
+        REQUIRE(aot.potential_stats().aot_graph_matched);
+        REQUIRE_FALSE(aot.potential_stats().aot_angular_matched);
+        REQUIRE_FALSE(aot.potential_stats().aot_basic_matched);
+        REQUIRE(reference.initialize(model.view, options, &error));
+        c.memory_budget_bytes = 0;
+        const auto angular_launches = aot.runtime_stats().angular_force_launches;
+        const auto basic_launches = aot.runtime_stats().aot_basic_launches;
+        const auto transpose_launches = aot.runtime_stats().aot_transpose_launches;
+        REQUIRE(reference.compute_lammps(r, &error));
+        REQUIRE(aot.compute_lammps(c, &error));
+        REQUIRE(aot.runtime_stats().angular_force_launches == angular_launches);
+        REQUIRE(aot.runtime_stats().aot_basic_launches == basic_launches);
+        REQUIRE(aot.runtime_stats().aot_transpose_launches == transpose_launches);
+        compare(expected, actual);
+        if (change_nu)
+            --nu[0];
+        else
+            --basic[1];
+    }
+    // Same dimensions do not authorize a generated graph with different rules.
+    ++times[2];
+    REQUIRE(aot.initialize(model.view, options, &error));
+    REQUIRE_FALSE(aot.potential_stats().aot_graph_matched);
+    REQUIRE(reference.initialize(model.view, options, &error));
+    c.memory_budget_bytes = 0;
+    REQUIRE(reference.compute_lammps(r, &error));
+    REQUIRE(aot.compute_lammps(c, &error));
+    compare(expected, actual);
+}
+
 TEST_CASE("Standalone GPU partitioned inference covers graph tiers and dependencies",
           "[standalone-gpu][mtp][gpu][propagation]")
 {
@@ -328,7 +831,10 @@ TEST_CASE("Standalone GPU partitioned inference covers graph tiers and dependenc
     MTPGpuDirect reference, partitioned;
     std::string error;
     REQUIRE(reference.initialize(model.view, &error));
-    REQUIRE(partitioned.initialize(model.view, &error));
+    MTPGpuInitializationOptions options;
+    options.specialize_model = true;
+    REQUIRE(partitioned.initialize(model.view, options, &error));
+    REQUIRE(partitioned.potential_stats().folded_reverse_entries == 0);
     REQUIRE(reference.potential_stats().forward_block_groups == 2);
     REQUIRE(reference.potential_stats().reverse_block_groups >= 2);
     REQUIRE(reference.potential_stats().active_moment_slots < model.view.alpha_moments_count);
@@ -351,6 +857,7 @@ TEST_CASE("Standalone GPU partitioned inference covers graph tiers and dependenc
     c.neighbor_lanes = r.neighbor_lanes;
     c.basic_lanes = r.basic_lanes;
     c.inference_only = true;
+    c.discard_terminal_moments = true;
     c.centers_per_chunk = 3;
     REQUIRE(partitioned.compute_lammps(c, &error));
     compare_standalone(expected, actual);
@@ -383,6 +890,7 @@ TEST_CASE("Standalone GPU partitioned inference covers graph tiers and dependenc
     c.compute_global_energy = false;
     c.total_energy = nullptr;
     REQUIRE(partitioned.compute_lammps(c, &error));
+    REQUIRE(partitioned.runtime_stats().terminal_pruned_launches == 0);
     for (int i = 0; i < actual.n; ++i)
         for (int k = 0; k < 3; ++k)
             REQUIRE(actual.force[i][k] ==
@@ -952,3 +1460,24 @@ TEST_CASE("Standalone reader transports every radial representation to device in
 }
 
 #endif
+
+TEST_CASE("Standalone GPU initialization permits inference precision modes directly",
+          "[standalone-gpu][mtp][gpu][precision]")
+{
+    require_standalone_device();
+    StandaloneModel model(MTPGpuModel::MTPMQuadratic);
+    const auto precision = GENERATE(MTPGpuPrecision::FP64, MTPGpuPrecision::Mixed,
+                                    MTPGpuPrecision::MixedCompute, MTPGpuPrecision::FP32);
+    MTPGpuInitializationOptions options;
+    options.precision = precision;
+    MTPGpuDirect evaluator;
+    std::string error;
+    INFO(error);
+    REQUIRE(evaluator.initialize(model.view, options, &error));
+    REQUIRE(evaluator.precision() == precision);
+
+    options.precision = MTPGpuPrecision::MixedAggressive;
+    MTPGpuDirect unsupported;
+    REQUIRE_FALSE(unsupported.initialize(model.view, options, &error));
+    REQUIRE(error.find("classic linear") != std::string::npos);
+}

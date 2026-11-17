@@ -101,6 +101,10 @@ struct mlip
     double *descriptor_species_coeffs = nullptr;
     double *descriptor_moment_coeffs = nullptr;
     double *model_coeffs = nullptr;
+    // Legacy NNMTP inputs are an affine gather, not a dense K-by-K
+    // projection. Input zero is a species bias; input a+1 reads scalar a.
+    bool scalar_gather = false;
+    std::vector<double> input_mean, input_inverse_std, input_species;
     alpha_basic_t *alpha_index_basic = nullptr;
     alpha_times_t *alpha_index_times = nullptr;
     int *nu_arr_list = nullptr;
@@ -209,6 +213,7 @@ void destroy_mlip_buffer(mlip_buffers *);
 mlip *setup(const char *mlip_fnm, const int *sp, double *cutoff,
             std::size_t mapping_count = mlip_g_s);
 std::string read_model_text(const char *filename);
+std::string read_model_bytes(const char *filename);
 mlip *setup_from_text(const std::string &text, const int *sp, double *cutoff,
                       std::size_t mapping_count = mlip_g_s);
 void destroy_mlip(mlip *);

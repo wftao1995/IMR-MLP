@@ -374,7 +374,7 @@ TEST_CASE("MTP M reloads clean radial staging and reject both metadata conflicts
     const std::vector<std::pair<std::string, std::string>> bad{
         {replace_once(replace_once(good, "\"q\":2", "\"q\":3"), "# mtp_descriptor_count = 2",
                       "# mtp_descriptor_count = 3"),
-         "MTP metadata: analytic head requires q=2"},
+         "MTP metadata: q conflicts with the configured MTP_M model"},
         {replace_once(good, "# mtp_descriptor_count = 2", "# mtp_descriptor_count = 3"),
          "MTP metadata: conflicting JSON/footer metadata for mtp_descriptor_count"},
         {replace_once(good, "species_coeffs = {", "species_coeffs = {broken,"), ""}};

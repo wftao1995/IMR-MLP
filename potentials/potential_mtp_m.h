@@ -1590,6 +1590,8 @@ template <class T> class PotMTP_M : public PotMTP
 
     void model_settings_from_tag(GPSettings &settings, const std::string &filename)
     {
+        if (GPM::is_file(filename))
+            return;
         auto stream = open_ifile(filename);
         if (!stream)
             GPERROR("Cannot read potential metadata");
@@ -1598,6 +1600,8 @@ template <class T> class PotMTP_M : public PotMTP
         std::string line;
         while (std::getline(*stream, line))
         {
+            if (MTPMetadata::trim(line).rfind("#MVS_v1.1", 0) == 0)
+                break;
             if (line.rfind("# mtp_", 0) != 0)
                 continue;
             const auto equals = line.find('=');
@@ -1825,17 +1829,18 @@ template <class T> class PotMTP_M : public PotMTP
         {
             if (settings.count("lr_les") && requested_lr != lr_les)
                 GPERROR("MTP-M lr_les setting conflicts with the model file");
-            if (lr_les && !uses_sog())
+            if (lr_les)
             {
                 const auto check = [&](const char *key, double expected, double actual)
                 {
                     if (settings.count(key) &&
                         std::abs(expected - actual) >
                             1e-12 * std::max({1., std::abs(expected), std::abs(actual)}))
-                        GPERROR(std::string("MTP-M setting conflicts with Coulomb definition: ") +
-                                key);
+                        GPERROR(std::string("MTP-M setting conflicts with ") +
+                                (uses_sog() ? "SOG" : "Coulomb") + " definition: " + key);
                 };
-                check("lr_sigma", requested.lr_sigma, model_les.lr_sigma);
+                if (!uses_sog())
+                    check("lr_sigma", requested.lr_sigma, model_les.lr_sigma);
                 check("les_dl", requested.dl, model_les.dl);
                 check("remove_self_interaction", requested.remove_self_interaction,
                       model_les.remove_self_interaction);
@@ -2012,7 +2017,7 @@ template <class T> class PotMTP_M : public PotMTP
         nl_inited = false;
         normalize_les_request();
         PotMTP::Load(ifs);
-        auto header_fields = MTPMetadata::legacy_model_fields(potential_tag);
+        auto header_fields = MTPMetadata::legacy_model_fields(metadata);
         for (const auto &field : footer_fields)
             MTPMetadata::merge_legacy(header_fields, field.first, field.second);
         n_props = model.get_nprops();
@@ -2020,13 +2025,13 @@ template <class T> class PotMTP_M : public PotMTP
         species_coeff_size = n_props * species_count + species_count;
         moment_coeff_size = alpha_scalar_moments * n_props;
         model_coeff_size = model.get_ncoeffs();
-        if (potential_tag.text("type") == "MTP_M")
+        if (metadata.text("type") == "MTP_M")
         {
             const auto expected = model_metadata();
             for (const auto &key : {"model", "q", "model_coeffs_count"})
             {
-                auto it = potential_tag.fields.find(key);
-                if (it != potential_tag.fields.end())
+                auto it = metadata.fields.find(key);
+                if (it != metadata.fields.end())
                 {
                     auto wanted = expected.find(key);
                     MTPMetadata::require(wanted != expected.end() && it->second == wanted->second,
@@ -2034,20 +2039,20 @@ template <class T> class PotMTP_M : public PotMTP
                                              " conflicts with the configured MTP_M model");
                 }
             }
-            if (potential_tag.fields.count("nn"))
+            if (metadata.fields.count("nn"))
             {
                 MTPMetadata::require(expected.count("nn"),
                                      "nn conflicts with the configured MTP_M model");
                 for (const auto &key : {"activation", "hidden_layers"})
                     MTPMetadata::require(
-                        potential_tag.fields.at("nn").get(key) == expected.at("nn").get(key),
+                        metadata.fields.at("nn").get(key) == expected.at("nn").get(key),
                         std::string("nn.") + key + " conflicts with the configured MTP_M model");
             }
-            const bool tagged_lr = potential_tag.fields.count("long_range");
+            const bool tagged_lr = metadata.fields.count("long_range");
             MTPMetadata::require(tagged_lr == lr_les, "long_range conflicts with MTP_M body");
             if (tagged_lr)
                 for (const auto &key : {"kernel", "channels"})
-                    MTPMetadata::require(potential_tag.fields.at("long_range").get(key) ==
+                    MTPMetadata::require(metadata.fields.at("long_range").get(key) ==
                                              expected.at("long_range").get(key),
                                          std::string("long_range.") + key +
                                              " conflicts with MTP_M body");

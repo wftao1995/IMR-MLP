@@ -76,7 +76,7 @@ TEST_CASE("mtmbasis exports loadable linear MTP metadata", "[mtmbasis][metadata]
     REQUIRE(header.tag.text("model") == "linear");
     Potentials::PotMTP model(path);
     REQUIRE(model.alpha_scalar_moments == 1);
-    REQUIRE(model.potential_tag.text("model") == "linear");
+    REQUIRE(model.metadata.text("model") == "linear");
 }
 
 TEST_CASE("mtmbasis enumerates complete deterministic scalar contractions",

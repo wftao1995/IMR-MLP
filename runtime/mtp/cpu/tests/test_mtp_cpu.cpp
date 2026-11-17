@@ -1,4 +1,6 @@
 #include "../mtp_cpu.h"
+#include "../dense_head.h"
+#include "../../model/long_range.h"
 
 #include <algorithm>
 #include <array>
@@ -147,6 +149,30 @@ void test_head(mlip::site_model_type head, mlip::activation_type activation)
             gradients[edge][a] = cached.gradient(edge)[a];
             close(recomputed.gradient(edge)[a], gradients[edge][a], 1e-13, "strategy gradient");
         }
+    const std::vector<double> moments(cached.moments(),
+                                      cached.moments() + fixture.model.alpha_moments_count);
+    for (auto *work : {&cached, &recomputed})
+    {
+        for (bool energies : {false, true})
+        {
+            const auto general = executor.evaluate_site(
+                0, 4, geometry.neighbors.data(), geometry.types.data(), geometry.positions.data(),
+                geometry.mapping.data(), energies, true, *work, 1.);
+            close(general, energies ? energy : 0., 1e-14, "short/general energy");
+            for (int edge = 0; edge < 4; ++edge)
+                for (int a = 0; a < 3; ++a)
+                    close(work->gradient(edge)[a], gradients[edge][a], 1e-13,
+                          "short/general gradient");
+        }
+        const auto value =
+            executor.evaluate_site(0, 4, geometry.neighbors.data(), geometry.types.data(),
+                                   geometry.positions.data(), geometry.mapping.data(), true, true,
+                                   *work, 1., nullptr, nullptr, 0, nullptr, moments.data());
+        close(value, energy, 1e-14, "reused moment energy");
+        for (int edge = 0; edge < 4; ++edge)
+            for (int a = 0; a < 3; ++a)
+                close(work->gradient(edge)[a], gradients[edge][a], 1e-13, "reused moment gradient");
+    }
     close(geometry.eval(executor, cached, true, false), energy, 1e-14, "energy only");
     close(geometry.eval(executor, cached, false, true), 0.0, 0.0, "force-only energy output");
     for (int edge = 0; edge < 4; ++edge)
@@ -245,6 +271,104 @@ int main()
 {
     try
     {
+        namespace F = MLIPCore::Family;
+        // Large enough to enter the parallel phase/response paths. Compare
+        // atom outputs and reductions for Coulomb LES and a nine-channel SOG.
+        for (auto kernel : {F::LongRange::Kernel::Coulomb, F::LongRange::Kernel::SOG})
+        {
+            const int n = 128, channels = kernel == F::LongRange::Kernel::SOG ? 9 : 1;
+            std::vector<std::array<double, 3>> xyz(n);
+            std::vector<const double *> positions(n);
+            std::vector<double> values(n * channels);
+            for (int i = 0; i < n; ++i)
+            {
+                xyz[i] = {.5 + 1.1 * (i % 8), .4 + 1.2 * ((i / 8) % 8), .3 + 1.3 * (i / 64)};
+                positions[i] = xyz[i].data();
+                for (int c = 0; c < channels; ++c)
+                    values[i * channels + c] = .05 * std::cos(.09 * i + .14 * c);
+            }
+            F::Frame frame;
+            frame.owned = frame.total = frame.centers_count = n;
+            frame.positions = positions.data();
+            frame.cell = {12, 0, 0, .3, 12.2, 0, -.2, .1, 12.4};
+            F::LongRange model;
+            model.kernel = kernel;
+            model.include_zero = kernel == F::LongRange::Kernel::SOG;
+            model.channels = channels;
+            model.dl = 1.;
+            model.remove_self = true;
+            model.weights.assign(channels, .07);
+            model.log_bandwidths.assign(channels, -.2);
+            F::Collectives calls;
+            for (int output = 0; output < 3; ++output)
+            {
+                F::Request req;
+                if (output == 1)
+                {
+                    req.energy = req.site_energy = req.virial = req.site_virial = false;
+                }
+                if (output == 2)
+                {
+                    req.energy = req.virial = req.forces = false;
+                }
+                F::LongRangeWorkspace serial;
+                F::Result expected;
+                expected.reset(n, channels, req);
+                auto evaluate = [&](F::Result &out, F::LongRangeWorkspace &work)
+                {
+                    F::evaluate_les(model, frame, values.data(), calls, req, out, work);
+                };
+                evaluate(expected, serial);
+                for (int threads : {4, 12})
+                {
+                    F::LongRangeWorkspace work;
+                    work.threads = threads;
+                    F::Result got;
+                    got.reset(n, channels, req);
+                    evaluate(got, work);
+                    close(got.energy, expected.energy, 2e-10, "parallel long-range energy");
+                    for (int d = 0; d < 6; ++d)
+                        close(got.virial[d], expected.virial[d], 2e-10,
+                              "parallel long-range virial");
+                    auto compare = [&](const auto &a, const auto &b)
+                    {
+                        if (a.size() != b.size())
+                            throw std::runtime_error("parallel output shape");
+                        for (std::size_t i = 0; i < a.size(); ++i)
+                            close(a[i], b[i], 2e-10, "parallel long-range atom/response");
+                    };
+                    compare(got.forces, expected.forces);
+                    compare(got.site_energy, expected.site_energy);
+                    compare(got.site_virial, expected.site_virial);
+                    compare(work.response, serial.response);
+                }
+            }
+        }
+        for (int inputs : {1, 7, 31, 32, 33, 255, 257, 1897})
+            for (int hidden : {1, 3, 5, 16, 32})
+            {
+                std::vector<double> weights(inputs * hidden), x(inputs), bias(hidden),
+                    response(hidden), a(hidden), b(hidden), da(inputs), db(inputs);
+                for (std::size_t i = 0; i < weights.size(); ++i)
+                    weights[i] = .013 * std::cos(.37 * (i + 1));
+                for (int i = 0; i < inputs; ++i)
+                    x[i] = .2 * std::sin(.17 * i);
+                for (int i = 0; i < hidden; ++i)
+                {
+                    bias[i] = .03 * i;
+                    response[i] = .1 * std::cos(i);
+                }
+                DenseHead::forward_scalar(weights.data(), x.data(), bias.data(), a.data(), inputs,
+                                          hidden);
+                DenseHead::forward(weights.data(), x.data(), bias.data(), b.data(), inputs, hidden);
+                DenseHead::reverse_scalar(weights.data(), response.data(), da.data(), inputs,
+                                          hidden);
+                DenseHead::reverse(weights.data(), response.data(), db.data(), inputs, hidden);
+                for (int i = 0; i < hidden; ++i)
+                    close(b[i], a[i], 2e-12, "FP64 dense forward tile/tail");
+                for (int i = 0; i < inputs; ++i)
+                    close(db[i], da[i], 2e-12, "FP64 dense reverse tile/tail");
+            }
         for (auto head : {mlip::MODEL_MTPM_LI, mlip::MODEL_MTPM_Q2, mlip::MODEL_MTPM_FS,
                           mlip::MODEL_MTPM_NN1, mlip::MODEL_MTPM_NN2})
             for (auto activation : {mlip::ACTIVATION_TANH, mlip::ACTIVATION_RELU,

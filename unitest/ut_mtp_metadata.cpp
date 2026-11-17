@@ -9,7 +9,7 @@
 #include <sstream>
 #include <unistd.h>
 
-TEST_CASE("MTP tag parses bounded metadata and rejects ambiguous input", "[mtp][metadata]")
+TEST_CASE("MTP tag parses legacy metadata and rejects ambiguous input", "[mtp][metadata]")
 {
     using namespace MTPMetadata;
     auto tag = parse_tag(
@@ -22,12 +22,11 @@ TEST_CASE("MTP tag parses bounded metadata and rejects ambiguous input", "[mtp][
             Value(tag.output({{"type", Value("MTP")}, {"model", Value("linear")}}, 2)).serialize(),
             2)
             .fields.count("custom") == 1);
-    for (const auto &bad : {"imrmlp_meta_v2:{}", "imrmlp_meta_v1:{\"elements\":[\"Xx\"]}",
+    for (const auto &bad : {"imrmlp_meta_v2:{}",
                             "imrmlp_meta_v1:{\"elements\":[\"Al\"]}",
                             "imrmlp_meta_v1:{\"model_type\":\"mtp\",\"model_type\":\"mtp_m\"}",
                             "imrmlp_meta_v1:{\"q\":{\"count\":2,\"names\":[\"q0\",\"q0\"]}}"})
         REQUIRE_THROWS(parse_tag(bad, 2));
-    REQUIRE_THROWS(parse_tag(std::string(max_bytes + 1, 'x')));
 }
 
 TEST_CASE("MTP element mappings retain legacy indices and resolve names in model order",
@@ -53,16 +52,16 @@ TEST_CASE("MTP save and species permutation preserve chemistry and user metadata
 {
     Potentials::PotMTP pot("unitest/test-data/pot4b.mtp");
     pot.set_element_symbols({"Al", "Ni"});
-    pot.potential_tag.legacy = "fixture note";
-    pot.potential_tag.fields["custom"] = MTPMetadata::Value("keep me");
+    pot.metadata.legacy = "fixture note";
+    pot.metadata.fields["custom"] = MTPMetadata::Value("keep me");
     std::ostringstream out;
     pot.Save(out);
     Potentials::PotMTP restored;
     std::istringstream in(out.str());
     restored.Load(in);
     REQUIRE(restored.element_symbols() == std::vector<std::string>{"Al", "Ni"});
-    REQUIRE(restored.potential_tag.legacy == "fixture note");
-    REQUIRE(restored.potential_tag.text("custom") == "keep me");
+    REQUIRE(restored.metadata.legacy == "fixture note");
+    REQUIRE(restored.metadata.text("custom") == "keep me");
     REQUIRE(restored.reg_coeff_size == pot.reg_coeff_size);
     for (int i = 0; i < pot.reg_coeff_size; ++i)
         REQUIRE(restored.regression_coeffs[i] == pot.regression_coeffs[i]);
@@ -189,4 +188,42 @@ TEST_CASE("LAMMPS element mapping is ordered and validates all types", "[mtp][me
     command.mapping_count = 2;
     REQUIRE_NOTHROW(command.validate(2));
     REQUIRE_THROWS(command.validate(3));
+}
+
+TEST_CASE("MTP metadata accepts legacy tags and aligned extensible values", "[mtp][metadata]")
+{
+    using namespace MTPMetadata;
+    const auto legacy = Tag::parse(
+        R"(note | imrmlp_meta_v1:{"model_type":"mtp","elements":["Xx"],"layout":"mtp_v1"})", 1);
+    REQUIRE(legacy.structured());
+    REQUIRE(legacy.legacy == "note");
+    REQUIRE(legacy.elements() == std::vector<std::string>{"Xx"});
+    std::istringstream header_input(
+        "MTP\nversion = 1.1.0\nspecies_count = 1\n"
+        "potential_tag = note | imrmlp_meta_v1:{\"model_type\":\"mtp\","
+        "\"elements\":[\"Xx\"],\"layout\":\"mtp_v1\"}\n"
+        "radial_basis_type = RBChebyshev\n");
+    const auto header = read_header(header_input);
+    REQUIRE(map_types(header, {"Xx"}) == std::vector<int>{0});
+    const auto restored = Tag::parse(Value(legacy.output(
+        {{"type", Value("MTP")}, {"model", Value("linear")}}, 1)).serialize(), 1);
+    REQUIRE(restored.legacy == "note");
+    REQUIRE(restored.elements() == legacy.elements());
+
+    Object fields{{"schema", Value("gpml.mtp.metadata")}, {"version", Value(1.0)},
+                  {"type", Value("CUSTOM")}, {"model", Value("future")},
+                  {"elements", Value(Array{Value("Xx")})},
+                  {"extension", Value(std::string(70000, 'x'))}};
+    const auto raw = Value(fields).serialize();
+    REQUIRE(raw.size() > 65536);
+    const auto extended = Tag::parse(raw, 1);
+    REQUIRE(extended.text("type") == "CUSTOM");
+    REQUIRE(extended.text("model") == "future");
+    REQUIRE(extended.elements() == std::vector<std::string>{"Xx"});
+    REQUIRE(extended.text("extension").size() == 70000);
+    REQUIRE(Tag::parse(Value(extended.output(
+                {{"type", Value("CUSTOM")}, {"model", Value("future")}}, 1)).serialize(), 1)
+                .text("extension").size() == 70000);
+    REQUIRE_THROWS(Tag::parse(R"(imrmlp_meta_v2:{})", 1));
+    REQUIRE_THROWS(Tag::parse(R"(imrmlp_meta_v1:{"elements":["Xx","Xx"]})", 2));
 }

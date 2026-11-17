@@ -106,7 +106,7 @@ class PotMTP : public AnyPotential
                                  "element map must use consecutive species IDs from zero");
             names.push_back(name);
         }
-        potential_tag.set_elements(names, species_count);
+        metadata.set_elements(names, species_count);
     }
 
     bool coeffs_handled_external = false;
@@ -117,7 +117,7 @@ class PotMTP : public AnyPotential
     bool full_symmetry_reuse = false;
     std::size_t last_symmetry_site_evaluations = 0;
 
-    MTPMetadata::Tag potential_tag;
+    MTPMetadata::Tag metadata;
 
     virtual std::string metadata_model_type() const
     {
@@ -131,12 +131,12 @@ class PotMTP : public AnyPotential
 
     std::vector<std::string> element_symbols() const
     {
-        return potential_tag.elements();
+        return metadata.elements();
     }
 
     void set_element_symbols(const std::vector<std::string> &names)
     {
-        potential_tag.set_elements(names, species_count);
+        metadata.set_elements(names, species_count);
     }
 
     int reg_coeff_size = 0;     // Total coeff size

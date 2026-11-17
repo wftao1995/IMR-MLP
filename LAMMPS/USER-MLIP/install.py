@@ -49,11 +49,22 @@ def main():
         parser.error('--with-omp requires LAMMPS OPENMP sources')
     package = Path(__file__).resolve().parent
     sources = [package / 'pair_MLIP.cpp', package / 'pair_MLIP.h']
-    for folder in ('opt', 'opt-les', 'transport', 'hyb-ti'):
+    for folder in ('opt', 'opt-les', 'transport', 'hyb-ti', 'family'):
         sources += sorted(
             p
             for p in (package / folder).iterdir()
-            if p.suffix in ('.cpp', '.h') and (args.with_omp or '_omp.' not in p.name)
+            if p.suffix in ('.cpp', '.h', '.inc')
+            and (
+                folder != 'hyb-ti'
+                or p.name in ('pair_harmonic_reference.cpp', 'pair_harmonic_reference.h')
+            )
+            and p.name
+            not in (
+                'mlip_transport_model.cpp',
+                'mlip_transport_cpu.cpp',
+                'mlip_transport_radial.cpp',
+            )
+            and (args.with_omp or '_omp.' not in p.name)
         )
     sources += [
         package / name
@@ -75,6 +86,14 @@ def main():
             'radial_basis_setup.cpp',
             'cpu/mtp_cpu.cpp',
             'cpu/mtp_cpu.h',
+            'cpu/dense_head.h',
+            'model/family_model.h',
+            'model/family_model.cpp',
+            'model/family_cpu.h',
+            'model/family_cpu.cpp',
+            'model/long_range.h',
+            'model/long_range.cpp',
+            'model/family_reciprocal_phases.h',
             'gpu-direct/radial_gpu_math.h',
             'gpu-direct/mtp_gpu_direct.h',
             'gpu-direct/gpu_backend.h',

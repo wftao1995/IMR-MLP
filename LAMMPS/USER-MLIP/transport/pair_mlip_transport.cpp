@@ -5,6 +5,13 @@
 #include "pair_mlip_transport.h"
 
 #include "mlip_transport_tally.h"
+#if __has_include("mlip_transport_runtime/mlip_model_mpi.h")
+#include "mlip_transport_runtime/mlip_model_mpi.h"
+#elif __has_include("mlip_model_mpi.h")
+#include "mlip_model_mpi.h"
+#else
+#include "../mlip_model_mpi.h"
+#endif
 
 #include "atom.h"
 #include "comm.h"
@@ -23,6 +30,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -62,6 +70,7 @@ void PairMLIPTransport::Scratch::grow_neighbors(int requested, int basic_count, 
 
 void PairMLIPTransport::Scratch::reset_transport(int nall, bool flux, int channels)
 {
+    mtp_virial.fill(0.0);
     if (flux)
         heat_virial.assign(static_cast<size_t>(nall) * 9, 0.0);
     else
@@ -73,6 +82,7 @@ void PairMLIPTransport::Scratch::reset_transport(int nall, bool flux, int channe
 
 void PairMLIPTransport::Scratch::destroy(Memory *memory)
 {
+    mtp_workspace.reset();
     memory->destroy(moment_vals);
     memory->destroy(site_energy_derivatives);
     memory->destroy(dist_powers);
@@ -123,19 +133,81 @@ void PairMLIPTransport::settings(int narg, char **arg)
     if (narg - 1 > MAX_SPECIES)
         error->all(FLERR, "Pair style mlip/transport supports at most {} atom types", MAX_SPECIES);
 
+    std::strcpy(potential_filename_, arg[0]);
+
+    if (potential_loaded_)
+        error->all(FLERR, "Pair style mlip/transport potential cannot be reset");
     try
     {
-        metadata_arguments_.load(narg, arg, narg, spmap, sizeof(spmap) / sizeof(spmap[0]), false);
+        const auto text = MLIPCore::read_model_text_mpi(world, arg[0]);
+        MLIPCore::collective_try(
+            world,
+            [&]
+            {
+                std::istringstream input(text);
+                const auto header = MTPMetadata::read_header(input);
+                metadata_arguments_.load(narg, arg, narg, spmap, MAX_SPECIES + 1, false,
+                                         supports_mtp_m(), &header);
+                if (header.tag.structured())
+                {
+                    const auto type = header.tag.text("type");
+                    if (type != "MTP" && type != "MTP_M")
+                        throw std::runtime_error("mlip/transport does not support model type '" +
+                                                 type + "'");
+                    const bool linear = MTPMetadata::normalize_legacy(
+                                            "mtp_model", header.tag.text("model")) == "linear";
+                    if ((type == "MTP") != linear)
+                        throw std::runtime_error(
+                            "mlip/transport found conflicting model type and head metadata");
+                }
+                bool extended = header.tag.structured() && (header.tag.text("type") == "MTP_M" ||
+                                                            header.tag.text("model") != "linear");
+                // Old files identify the head in a footer. Never silently evaluate an
+                // extended or long-range payload as a classic linear potential.
+                input.clear();
+                input.seekg(0);
+                std::string line;
+                while (std::getline(input, line))
+                {
+                    line = MTPMetadata::trim(line);
+                    if (line.rfind("#MVS_v1.1", 0) == 0)
+                        break;
+                    if (!line.empty() && line.front() == '#')
+                        line = MTPMetadata::trim(line.substr(1));
+                    const auto key = MTPMetadata::trim(line.substr(0, line.find('=')));
+                    if (key == "model_coeffs")
+                        extended = true;
+                    if (key == "mtp_model")
+                    {
+                        const auto equals = line.find('=');
+                        if (equals == std::string::npos ||
+                            MTPMetadata::normalize_legacy(
+                                key, MTPMetadata::trim(line.substr(equals + 1))) != "linear")
+                            extended = true;
+                    }
+                    if (key.rfind("les_", 0) == 0 || key.rfind("sog_", 0) == 0 ||
+                        key.rfind("lr_les", 0) == 0 || key.rfind("long_range", 0) == 0)
+                        throw std::runtime_error(
+                            "mlip/transport does not support long-range terms");
+                }
+                if (extended)
+                {
+                    if (!supports_mtp_m())
+                        throw std::runtime_error("mlip/transport/spline does not support MTP-M");
+                    mtp_model_.reset(MLIPCore::setup_from_text(text, spmap, &cutoff, narg));
+                    mtp_executor_ = std::make_unique<MLIPCore::Cpu::Executor>(*mtp_model_);
+                    species_count = mtp_model_->species_count;
+                    no_virial_fdotr_compute = 1;
+                    potential_loaded_ = true;
+                }
+            });
     }
     catch (const std::exception &e)
     {
         error->all(FLERR, e.what());
     }
-    std::strcpy(potential_filename_, arg[0]);
-
-    if (potential_loaded_)
-        error->all(FLERR, "Pair style mlip/transport potential cannot be reset");
-    load_potential();
+    if (!mtp_model_)
+        load_potential();
     metadata_arguments_.loaded = true;
 }
 
@@ -348,6 +420,8 @@ void PairMLIPTransport::load_potential()
         if (alpha_index_basic[i].mu > radial_func_max)
             radial_func_max = alpha_index_basic[i].mu;
     }
+
+    // cout << radial_func_count << endl;
 
     if (radial_func_max != radial_func_count - 1)
         error->all(FLERR, "Wrong number of radial functions specified");
@@ -658,6 +732,11 @@ void PairMLIPTransport::tally_transport(Scratch &scratch, int i, int j, const do
 void PairMLIPTransport::compute_range(int begin, int end, Scratch &scratch, double **force_array,
                                       double *site_eatom, double **site_vatom, double &energy)
 {
+    if (mtp_model_)
+    {
+        compute_mtp_m_range(begin, end, scratch, force_array, site_eatom, site_vatom, energy);
+        return;
+    }
     double **x = atom->x;
     int *type = atom->type;
     const int basic_count = alpha_index_basic_count;
@@ -806,8 +885,68 @@ void PairMLIPTransport::compute_range(int begin, int end, Scratch &scratch, doub
     }
 }
 
+void PairMLIPTransport::prepare_scratch(Scratch &scratch, int neighbors)
+{
+    if (mtp_model_)
+    {
+        if (!scratch.mtp_workspace)
+            scratch.mtp_workspace = std::make_unique<MLIPCore::Cpu::Workspace>(*mtp_model_);
+        scratch.mtp_workspace->reserve(*mtp_model_, neighbors, MLIPCore::Cpu::DerivativeMode::Auto);
+    }
+    else
+    {
+        scratch.grow_neighbors(neighbors, alpha_index_basic_count, memory);
+    }
+}
+
+void PairMLIPTransport::compute_mtp_m_range(int begin, int end, Scratch &scratch,
+                                            double **force_array, double *site_eatom,
+                                            double **site_vatom, double &energy)
+{
+    auto &workspace = *scratch.mtp_workspace;
+    const bool need_energy = eflag_global || eflag_atom || flux_enabled_;
+    for (int ii = begin; ii < end; ++ii)
+    {
+        const int i = list->ilist[ii];
+        const double site_energy =
+            mtp_executor_->evaluate_site(i, list->numneigh[i], list->firstneigh[i], atom->type,
+                                         atom->x, spmap, need_energy, true, workspace);
+        if (eflag_global)
+            energy += site_energy;
+        if (site_eatom)
+            site_eatom[i] += site_energy;
+        if (flux_enabled_)
+            site_energy_[i] = site_energy;
+        for (int edge = 0; edge < workspace.edge_count(); ++edge)
+        {
+            const int j = workspace.neighbor(edge);
+            const double *r = workspace.displacement(edge);
+            const double *d = workspace.gradient(edge);
+            for (int k = 0; k < 3; ++k)
+            {
+                force_array[i][k] += d[k];
+                force_array[j][k] -= d[k];
+            }
+            tally_standard_vatom(site_vatom, i, j, r, d);
+            if (vflag_global)
+            {
+                double w[6];
+                MLIPTransport::standard_virial(r, d, w);
+                for (int k = 0; k < 6; ++k)
+                    scratch.mtp_virial[k] += w[k];
+            }
+            if (flux_enabled_ || !interfaces_.empty())
+                tally_transport(scratch, i, j, r, d);
+        }
+    }
+}
+
 void PairMLIPTransport::reduce_transport_scratch(const std::vector<Scratch *> &sources)
 {
+    if (mtp_model_ && vflag_global)
+        for (const Scratch *source : sources)
+            for (int k = 0; k < 6; ++k)
+                virial[k] += source->mtp_virial[k];
     if (flux_enabled_)
     {
         std::fill(heat_virial_.begin(), heat_virial_.end(), 0.0);
@@ -836,8 +975,19 @@ void PairMLIPTransport::compute(int eflag, int vflag)
     const int nall = atom->nlocal + atom->nghost;
     reset_transport_storage(nall);
     double energy = 0.0;
-    compute_range(0, list->inum, scratch_, atom->f, eflag_atom ? eatom : nullptr,
-                  vflag_atom ? vatom : nullptr, energy);
+    try
+    {
+        int maximum = 0;
+        for (int ii = 0; ii < list->inum; ++ii)
+            maximum = std::max(maximum, list->numneigh[list->ilist[ii]]);
+        prepare_scratch(scratch_, maximum);
+        compute_range(0, list->inum, scratch_, atom->f, eflag_atom ? eatom : nullptr,
+                      vflag_atom ? vatom : nullptr, energy);
+    }
+    catch (const std::exception &e)
+    {
+        error->one(FLERR, e.what());
+    }
     reduce_transport_scratch({&scratch_});
 
     if (eflag_global)
@@ -907,5 +1057,9 @@ double PairMLIPTransport::memory_usage()
         static_cast<double>(site_energy_.capacity() + heat_virial_.capacity()) * sizeof(double);
     for (const auto &channel : interfaces_)
         bytes += static_cast<double>(channel.force.capacity()) * sizeof(double);
+    if (scratch_.mtp_workspace)
+        bytes += scratch_.mtp_workspace->allocated_bytes();
+    if (mtp_executor_)
+        bytes += mtp_executor_->allocated_bytes();
     return bytes;
 }

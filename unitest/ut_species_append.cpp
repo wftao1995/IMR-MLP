@@ -109,7 +109,7 @@ TEST_CASE("ordinary MTP append clones explicit species and preserves old layout 
     const auto result = api.append_species({1, 0}, {"Ge", "Al"});
     REQUIRE(api.species_count == 4);
     REQUIRE(result.old_to_new_parameters.size() == old.size());
-    REQUIRE(potential.potential_tag.elements() == std::vector<std::string>{"Si", "C", "Ge", "Al"});
+    REQUIRE(potential.metadata.elements() == std::vector<std::string>{"Si", "C", "Ge", "Al"});
     std::vector<double> current(potential.get_NL_coeffs_count());
     potential.nl_get_coeffs(current.data());
     for (size_t i = 0; i < old.size(); ++i)
@@ -134,7 +134,7 @@ TEST_CASE("ordinary MTP append clones explicit species and preserves old layout 
     PotMTP loaded;
     loaded.Load(saved);
     REQUIRE(loaded.species_count == 4);
-    REQUIRE(loaded.potential_tag.elements() == potential.potential_tag.elements());
+    REQUIRE(loaded.metadata.elements() == potential.metadata.elements());
     auto roundtrip = clone;
     loaded.getEFS(roundtrip);
     same_efs(roundtrip, clone);

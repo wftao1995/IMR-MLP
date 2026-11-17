@@ -6,6 +6,7 @@
 
 #include "atom.h"
 #include "comm.h"
+#include "error.h"
 #include "neigh_list.h"
 #include "suffix.h"
 #include "update.h"
@@ -20,6 +21,7 @@
 #endif
 
 #include <algorithm>
+#include <string>
 #include <vector>
 
 using namespace LAMMPS_NS;
@@ -36,6 +38,20 @@ PairMLIPTransportOMP::~PairMLIPTransportOMP()
         destroy_thread_scratch();
 }
 
+double PairMLIPTransportOMP::memory_usage()
+{
+    double bytes = PairMLIPTransport::memory_usage();
+    for (const auto &scratch : thread_scratch_)
+    {
+        if (scratch.mtp_workspace)
+            bytes += scratch.mtp_workspace->allocated_bytes();
+        bytes += scratch.heat_virial.capacity() * sizeof(double);
+        for (const auto &channel : scratch.interface_force)
+            bytes += channel.capacity() * sizeof(double);
+    }
+    return bytes;
+}
+
 void PairMLIPTransportOMP::destroy_thread_scratch()
 {
     for (auto &scratch : thread_scratch_)
@@ -49,9 +65,10 @@ void PairMLIPTransportOMP::allocate_thread_scratch()
         return;
     destroy_thread_scratch();
     thread_scratch_.resize(comm->nthreads);
-    for (auto &scratch : thread_scratch_)
-        scratch.allocate(max_mu, alpha_moments_count, rb_size, max_alpha_index_basic,
-                         alpha_index_basic_count, memory);
+    if (!mtp_model_)
+        for (auto &scratch : thread_scratch_)
+            scratch.allocate(max_mu, alpha_moments_count, rb_size, max_alpha_index_basic,
+                             alpha_index_basic_count, memory);
 }
 
 void PairMLIPTransportOMP::init_style()
@@ -73,15 +90,24 @@ void PairMLIPTransportOMP::compute(int eflag, int vflag)
     int max_neighbors = 0;
     for (int ii = 0; ii < inum; ++ii)
         max_neighbors = std::max(max_neighbors, list->numneigh[list->ilist[ii]]);
-    for (auto &scratch : thread_scratch_)
+    try
     {
-        scratch.grow_neighbors(max_neighbors, alpha_index_basic_count, memory);
-        scratch.reset_transport(nall, flux_enabled_, static_cast<int>(interfaces_.size()));
+        for (auto &scratch : thread_scratch_)
+        {
+            prepare_scratch(scratch, max_neighbors);
+            scratch.reset_transport(nall, flux_enabled_, static_cast<int>(interfaces_.size()));
+        }
+    }
+    catch (const std::exception &e)
+    {
+        error->one(FLERR, e.what());
     }
     std::vector<double> thread_energy(nthreads, 0.0);
+    std::string failure;
 
 #if defined(_OPENMP)
-#pragma omp parallel LMP_DEFAULT_NONE LMP_SHARED(eflag, vflag, inum, nall, nthreads, thread_energy)
+#pragma omp parallel LMP_DEFAULT_NONE LMP_SHARED(eflag, vflag, inum, nall, nthreads,               \
+                                                     thread_energy, failure)
 #endif
     {
         int ifrom, ito, tid;
@@ -92,12 +118,27 @@ void PairMLIPTransportOMP::compute(int eflag, int vflag)
 
         double *thread_eatom = eflag_atom ? eatom + static_cast<size_t>(tid) * nall : nullptr;
         double **thread_vatom = vflag_atom ? vatom + static_cast<size_t>(tid) * nall : nullptr;
-        compute_range(ifrom, ito, thread_scratch_[tid], thr->get_f(), thread_eatom, thread_vatom,
-                      thread_energy[tid]);
+        try
+        {
+            compute_range(ifrom, ito, thread_scratch_[tid], thr->get_f(), thread_eatom,
+                          thread_vatom, thread_energy[tid]);
+        }
+        catch (const std::exception &e)
+        {
+#if defined(_OPENMP)
+#pragma omp critical(mlip_transport_failure)
+#endif
+            {
+                if (failure.empty())
+                    failure = e.what();
+            }
+        }
 
         thr->timer(Timer::PAIR);
         reduce_thr(this, eflag, vflag, thr);
     }
+    if (!failure.empty())
+        error->one(FLERR, failure.c_str());
 
     if (eflag_global)
         for (double value : thread_energy)

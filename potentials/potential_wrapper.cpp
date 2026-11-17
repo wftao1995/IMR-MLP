@@ -189,7 +189,7 @@ void potential_wrapper::init(GPSettings &settings)
             }
         if (auto *mtp = dynamic_cast<PotMTP *>(&bundle->potential()))
         {
-            auto meta = mtp->potential_tag.output(mtp->model_metadata(), mtp->species_count);
+            auto meta = mtp->metadata.output(mtp->model_metadata(), mtp->species_count);
             if (actual == "mtp_m")
                 effective.Modify("extmodel", GPM::string(GPM::at(meta, "model")));
             effective.Modify("lr_les", meta.count("long_range") ? "true" : "false");
@@ -399,14 +399,9 @@ void potential_wrapper::init(GPSettings &settings)
         std::cerr << "FORMAT IS " << pottype << std::endl;
         GPERROR("Unknown format");
     }
-    // An IO map may describe only the species present in the input structure.
-    // Attach identities only when it is a complete declaration of the model.
-    if (!mappingid2type.empty() &&
-        (pot->species_count == 0 || static_cast<int>(mappingid2type.size()) == pot->species_count))
-    {
-        pot->set_element_map(mappingid2type);
+    pot->set_element_map(mappingid2type);
+    if (!mappingid2type.empty())
         pot->gpm_elements = mappingid2type;
-    }
     if (!have_typemap && probe_model_elements(settings).empty())
         std::cerr << "Warning: index file not found" << std::endl;
     // post process, enable openmp

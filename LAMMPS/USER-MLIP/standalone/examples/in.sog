@@ -1,0 +1,22 @@
+# Two-species SOG model with at least two latent channels.
+variable model index sog.gpm
+units metal
+atom_style atomic
+boundary p p p
+newton on
+region box block 0 12 0 12 0 12 units box
+create_box 2 box
+create_atoms 1 single 2 2 2 units box
+create_atoms 2 single 4.4 2.6 2.5 units box
+create_atoms 1 single 7.1 2.8 2.9 units box
+mass 1 26.9815385
+mass 2 58.6934
+pair_style mlip/opt
+# GPU: pair_style mlip/gpudirect device hip precision fp64 gpu_id auto
+pair_coeff * * ${model} 0 1
+compute latent all mlip/standalone/latent
+thermo_style custom step pe
+thermo_modify norm no format float %.17g
+run 0
+# For a single-channel LES model, use c_latent instead of c_latent[*].
+write_dump all custom sog.dump id type fx fy fz c_latent[*] modify sort id format float %.17g

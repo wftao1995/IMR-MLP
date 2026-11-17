@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""Host checks for the generated topology and derivative schedule."""
+
+import unittest
+
+from generate_mtp_gpu_aot import (
+    analyze_graph,
+    generate,
+    normalize_reverse_levels,
+    schedule,
+    test_fixture,
+)
+
+
+def deep_fixture():
+    # Six levels, with long reductions concentrated at depths 5 and 6.
+    rules = []
+    previous = 0
+    for level, terms in enumerate((3, 5, 2, 7, 257, 97), 1):
+        output = level + 1
+        rules += [(previous, 1, 1, output)] * terms
+        previous = output
+    return 2, 8, rules, [2, 5, 6, 7]
+
+
+class GpuAotTests(unittest.TestCase):
+    def test_deep_graph_arbitrary_levels_and_derivatives(self):
+        import re
+
+        graph = deep_fixture()
+        original, before = generate(*graph, "deep")
+        code, after = generate(
+            *graph,
+            "deep",
+            reverse_levels={
+                "1": {"threads": 256},
+                "5": {"threads": 64, "chunk": 32},
+                "6": {"tile_terms": 16, "chunk": 64},
+            },
+        )
+        self.assertEqual(after["levels"], 6)
+        self.assertEqual(after["tiles"]["forward"], before["tiles"]["forward"])
+        self.assertEqual(
+            after["workspace_doubles_per_center"], before["workspace_doubles_per_center"]
+        )
+        self.assertIn("reverse_level_5<<<dim3((n + 63) / 64", code)
+        self.assertIn("reverse_level_1<<<dim3((n + 255) / 256", code)
+        self.assertEqual(
+            re.findall(r"sum0 \+= ([^;]+);", original), re.findall(r"sum0 \+= ([^;]+);", code)
+        )
+        analysis = analyze_graph(*graph)
+        self.assertEqual(analysis["layers"][4]["reverse"]["terms"], 514)
+        self.assertEqual(analysis["layers"][4]["reverse"]["max_row_terms"], 257)
+        self.assertEqual(analysis["layers"][4]["reverse"]["long_rows_over_128"], 2)
+
+        basic, count, rules, mapping = graph
+        _, reverse, used, _ = schedule(*graph)
+
+        def values(x):
+            m = list(x) + [0.0] * (count - basic)
+            for left, right, c, dest in rules:
+                m[dest] += c * m[left] * m[right]
+            return m
+
+        x = [0.2, -0.3]
+        m = values(x)
+        seeds = [float(i in mapping) for i in range(count)]
+        adjoints = seeds.copy()
+        for rows in reversed(reverse):
+            for dest, entries in rows:
+                adjoints[dest] += sum(
+                    (adjoints[src] if src in used else seeds[src]) * c * m[other]
+                    for src, other, c, _ in entries
+                )
+        for i in range(basic):
+            plus, minus = x.copy(), x.copy()
+            plus[i] += 1e-6
+            minus[i] -= 1e-6
+            derivative = (
+                sum(values(plus)[s] for s in mapping) - sum(values(minus)[s] for s in mapping)
+            ) / 2e-6
+            self.assertAlmostEqual(adjoints[i], derivative, delta=abs(derivative) * 1e-8)
+
+    def test_generic_level_validation_and_legacy_equivalence(self):
+        old, _ = generate(*test_fixture(), "fixture", reverse_level2={"threads": 64})
+        new, _ = generate(*test_fixture(), "fixture", reverse_levels={"2": {"threads": 64}})
+        self.assertEqual(old, new)
+        default = {"tile_terms": 256, "threads": 128, "accumulators": 1, "chunk": 0}
+        for levels in (
+            {"0": {}},
+            {"-1": {}},
+            {"01": {}},
+            {"4": {}},
+            {True: {}},
+            {1.5: {}},
+            {"2": None},
+            {"2": {"typo": 1}},
+            {2: {}, "2": {}},
+            [],
+        ):
+            with self.subTest(levels=levels), self.assertRaises((TypeError, ValueError)):
+                normalize_reverse_levels(levels, default, 3)
+        with self.assertRaises(ValueError):
+            generate(
+                *test_fixture(),
+                "fixture",
+                reverse_levels={"2": {"threads": 64}},
+                reverse_level2={"threads": 256},
+            )
+        analysis = analyze_graph(1, 1, [], [0])
+        self.assertEqual(analysis["level_count"], 0)
+        with self.assertRaises(ValueError):
+            generate(1, 1, [], [0], "empty", reverse_levels={"1": {}})
+
+    def test_compaction_and_derivatives(self):
+        basic, count, rules, mapping = test_fixture()
+        forward, reverse, used, active = schedule(basic, count, rules, mapping)
+        self.assertEqual(active, 7)
+        self.assertEqual(len(forward), 3)
+        self.assertEqual(used, {0, 1, 3, 4, 5})
+        entries = [entry for level in reverse for _, row in level for entry in row]
+        self.assertEqual([entry[3] for entry in entries], list(range(2 * len(rules))))
+        remap = {0: 0, 1: 1, 2: 2, 3: 3, 4: 4, 7: 5, 9: 6}
+        coefficients = [0.2, 0.3, -0.1, 0.0001, 1.0e-10, 0.17, -0.03]
+
+        def energy(x):
+            values = list(x) + [0.0] * (count - basic)
+            for left, right, c, out in rules:
+                values[out] += c * values[left] * values[right]
+            return sum(c * values[m] for c, m in zip(coefficients, mapping))
+
+        values = [0.2, -0.3, 0.1] + [0.0] * (active - basic)
+        for level in forward:
+            for destination, row in level:
+                values[destination] += sum(
+                    c * values[left] * values[right] for left, right, c in row
+                )
+        seeds = [0.0] * active
+        for c, m in zip(coefficients, mapping):
+            seeds[remap[m]] += c
+        adjoints = seeds.copy()
+        for level in reversed(reverse):
+            for destination, row in level:
+                adjoints[destination] += sum(
+                    (adjoints[source] if source in used else seeds[source]) * c * values[other]
+                    for source, other, c, _ in row
+                )
+        for index in range(basic):
+            plus, minus = [0.2, -0.3, 0.1], [0.2, -0.3, 0.1]
+            plus[index] += 1.0e-6
+            minus[index] -= 1.0e-6
+            finite_difference = (energy(plus) - energy(minus)) / 2.0e-6
+            self.assertAlmostEqual(adjoints[index], finite_difference, places=7)
+
+    def test_rejects_incompatible_level_dependencies(self):
+        with self.assertRaises(ValueError):
+            schedule(1, 3, [(0, 0, 1, 1), (1, 0, 1, 1)], [1])
+        with self.assertRaises(ValueError):
+            schedule(1, 3, [(2, 0, 1, 1)], [1])
+        with self.assertRaises(ValueError):
+            schedule(1, 3, [(0, 0, 1, 1)], [2])
+
+    def test_tile_size_preserves_schedule(self):
+        graph = test_fixture()
+        small, a = generate(*graph, "fixture", 16)
+        large, b = generate(*graph, "fixture", 2048)
+        self.assertEqual(a["active_moments"], b["active_moments"])
+        self.assertGreater(sum(a["tiles"]["forward"]), sum(b["tiles"]["forward"]))
+        self.assertEqual(small.count("sum +="), large.count("sum +="))
+        self.assertIn("view.alpha_index_times[i]", small)
+        self.assertIn("view.alpha_moment_mapping[i]", small)
+        with self.assertRaises(ValueError):
+            generate(*graph, "fixture", 0)
+
+    def test_reverse_accumulators_preserve_terms_and_storage(self):
+        reference, original = generate(*test_fixture(), "fixture")
+        for accumulators in (2, 4, 8):
+            code, report = generate(*test_fixture(), "fixture", reverse_accumulators=accumulators)
+            self.assertEqual(
+                report["workspace_doubles_per_center"], original["workspace_doubles_per_center"]
+            )
+            self.assertEqual(report["tiles"], original["tiles"])
+            self.assertEqual(code.count(".weight * m["), reference.count(".weight * m["))
+            self.assertIn(f"sum{accumulators - 1} +=", code)
+        with self.assertRaises(ValueError):
+            generate(*test_fixture(), "fixture", reverse_accumulators=3)
+
+    def test_basic_radial_reuse_and_register_bound(self):
+        rows = [(0, 1, 1, 0), (1, 1, 1, 0), (0, 0, 0, 2)]
+        code, report = generate(
+            *test_fixture(), "fixture", angular_rows=rows, basic_radial="shared"
+        )
+        self.assertTrue(report["basic_register_supported"])
+        self.assertIn("pot.rb_size == radial_size && pot.max_mu == radial_channels", code)
+        self.assertIn("pot.direct_chebyshev = false", code)
+        # A single oversized angular group must fall back, rather than silently
+        # requesting hundreds of registers per thread and spilling to VRAM.
+        rows = [(i, 0, 0, 0) for i in range(65)]
+        code, report = generate(65, 65, [], [0], "fixture", angular_rows=rows)
+        self.assertFalse(report["basic_register_supported"])
+        self.assertIn("constexpr bool basic_supported = false", code)
+
+    def test_reverse_chunks_keep_workspace_and_term_order(self):
+        import re
+
+        original, before = generate(*test_fixture(), "fixture")
+        code, after = generate(*test_fixture(), "fixture", reverse_chunk=32)
+        self.assertGreater(after["reverse_helpers"], 0)
+        self.assertEqual(
+            after["workspace_doubles_per_center"], before["workspace_doubles_per_center"]
+        )
+        self.assertEqual(after["tiles"], before["tiles"])
+        # Carry the sum across calls, with every derivative term still present
+        # exactly once and in its original row order.
+        terms = r"sum0 \+= ([^;]+);"
+        self.assertEqual(re.findall(terms, code), re.findall(terms, original))
+        self.assertIn("double sum0 = initial;", code)
+        with self.assertRaises(ValueError):
+            generate(*test_fixture(), "fixture", reverse_chunk=16)
+
+    def test_mixed_workspace_preserves_double_adjoints(self):
+        code, report = generate(*test_fixture(), "fixture")
+        self.assertEqual(report["mixed_moment_floats_per_center"], 7)
+        self.assertEqual(report["mixed_adjoint_doubles_per_center"], 10)
+        self.assertEqual(report["mixed_workspace_bytes_per_center"], 108)
+        self.assertLessEqual(
+            report["mixed_workspace_bytes_per_center"], 8 * report["workspace_doubles_per_center"]
+        )
+        self.assertIn("MomentReal *m, double *a", code)
+        self.assertIn("else a = scratch + size_t(adjoint_workspace) * n;", code)
+
+    def test_overlay_alignment_and_live_operand_bounds(self):
+        for graph in (test_fixture(), (1, 2, [(0, 0, 1, 1)], [1])):
+            _, before = generate(*graph, "fixture")
+            code, after = generate(*graph, "fixture", mixed_overlay=True)
+            retained = after["adjoint_moments"]
+            offset = after["mixed_adjoint_offset_floats_per_center"]
+            for centers in (1, 3, 127, 128):
+                start = 4 * offset * centers
+                self.assertEqual(start % 8, 0)
+                self.assertGreaterEqual(start, 4 * retained * centers)
+                self.assertLessEqual(
+                    start + 8 * retained * centers,
+                    4 * after["mixed_moment_floats_per_center"] * centers,
+                )
+            self.assertEqual(after["mixed_adjoint_doubles_per_center"], after["adjoint_workspace"])
+            self.assertLessEqual(
+                after["mixed_workspace_bytes_per_center"],
+                before["mixed_workspace_bytes_per_center"],
+            )
+            self.assertIn("reinterpret_cast<double *>(m +", code)
+
+    def test_transpose_and_reverse_level_overrides(self):
+        import re
+
+        rows = [(0, 1, 1, 0), (1, 1, 1, 0), (0, 0, 0, 2)]
+        original, before = generate(*test_fixture(), "fixture", angular_rows=rows)
+        code, after = generate(
+            *test_fixture(),
+            "fixture",
+            angular_rows=rows,
+            basic_transpose=True,
+            reverse_level2={"tile_terms": 16, "threads": 64, "chunk": 32},
+            reverse_level3={"threads": 256},
+        )
+        self.assertIn("moments[size_t(1) * n + center]", code)
+        self.assertIn("if (!input_transposed) prepare", code)
+        self.assertEqual(before["tiles"]["forward"], after["tiles"]["forward"])
+        self.assertEqual(after["reverse_policies"][1]["threads"], 128)
+        self.assertEqual(after["reverse_policies"][2]["threads"], 64)
+        self.assertIn("reverse_level_3<<<dim3((n + 255) / 256", code)
+        self.assertEqual(
+            re.findall(r"sum0 \+= ([^;]+);", original), re.findall(r"sum0 \+= ([^;]+);", code)
+        )
+        for override in ({"threads": 32}, {"chunk": -1}, {"typo": 1}, {"threads": True}):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                generate(*test_fixture(), "fixture", reverse_level2=override)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -121,8 +121,44 @@ struct ReverseTerm
     int source, other, c;
 };
 
+struct SpecializedReverseTerm
+{
+    int source, other; // negative source denotes a constant terminal adjoint
+    double weight;
+};
+
+// Preserve every entry and its reduction position, including both sides of
+// squares and repeated scalar mappings. Only the coefficient product moves
+// to model load/update time; no contributions are merged or dropped.
+std::vector<SpecializedReverseTerm> fold_reverse_coefficients(const std::vector<ReverseTerm> &plan,
+                                                              const std::vector<int> &mapping,
+                                                              size_t moments,
+                                                              const double *coefficients)
+{
+    std::vector<double> seeds(moments, 0.0);
+    for (size_t s = 0; s < mapping.size(); ++s)
+        seeds[mapping[s]] += coefficients[s];
+    std::vector<SpecializedReverseTerm> entries;
+    entries.reserve(plan.size());
+    for (const auto &term : plan)
+    {
+        const double weight =
+            term.source < 0 ? seeds[-term.source - 1] * double(term.c) : double(term.c);
+        // Fall back rather than caching overflow/nonfinite coefficients.
+        if (!std::isfinite(weight))
+            return {};
+        entries.push_back({term.source, term.other, weight});
+    }
+    return entries;
+}
+
 struct DevicePotential
 {
+    // Borrowed per-chunk SoA radial values/derivatives; never retained across calls.
+    const double *pair_radial_cache = nullptr;
+    int pair_cache_neighbors = 0;
+    bool direct_chebyshev = false;
+    bool aot_angular = false;
     bool reuse_moments = false;
     int species_count = 0;
     int max_type = 0;
@@ -193,12 +229,19 @@ struct DevicePotential
     int *reverse_ids = nullptr;
     int *reverse_entry_offsets = nullptr;
     ReverseTerm *reverse_entries = nullptr;
+    SpecializedReverseTerm *specialized_reverse_entries = nullptr;
     int *reverse_block_level_offsets = nullptr;
     int *reverse_block_groups = nullptr;
     int *forward_short_level_offsets = nullptr;
     int *forward_short_groups = nullptr;
     int *forward_warp_level_offsets = nullptr;
     int *forward_warp_groups = nullptr;
+    int *force_forward_short_level_offsets = nullptr;
+    int *force_forward_short_groups = nullptr;
+    int *force_forward_warp_level_offsets = nullptr;
+    int *force_forward_warp_groups = nullptr;
+    int *force_forward_block_level_offsets = nullptr;
+    int *force_forward_block_groups = nullptr;
     int *reverse_short_level_offsets = nullptr;
     int *reverse_short_groups = nullptr;
     int *reverse_warp_level_offsets = nullptr;
@@ -238,6 +281,13 @@ struct HostSchedule
     std::vector<int> forward_short_groups;
     std::vector<int> forward_warp_level_offsets;
     std::vector<int> forward_warp_groups;
+    std::vector<int> force_forward_short_level_offsets;
+    std::vector<int> force_forward_short_groups;
+    std::vector<int> force_forward_warp_level_offsets;
+    std::vector<int> force_forward_warp_groups;
+    std::vector<int> force_forward_block_level_offsets;
+    std::vector<int> force_forward_block_groups;
+    int terminal_forward_groups = 0;
     std::vector<int> reverse_short_level_offsets;
     std::vector<int> reverse_short_groups;
     std::vector<int> reverse_warp_level_offsets;
@@ -391,12 +441,19 @@ void free_device_potential(DevicePotential *pot)
     gpuFree(pot->reverse_ids);
     gpuFree(pot->reverse_entry_offsets);
     gpuFree(pot->reverse_entries);
+    gpuFree(pot->specialized_reverse_entries);
     gpuFree(pot->reverse_block_level_offsets);
     gpuFree(pot->reverse_block_groups);
     gpuFree(pot->forward_short_level_offsets);
     gpuFree(pot->forward_short_groups);
     gpuFree(pot->forward_warp_level_offsets);
     gpuFree(pot->forward_warp_groups);
+    gpuFree(pot->force_forward_short_level_offsets);
+    gpuFree(pot->force_forward_short_groups);
+    gpuFree(pot->force_forward_warp_level_offsets);
+    gpuFree(pot->force_forward_warp_groups);
+    gpuFree(pot->force_forward_block_level_offsets);
+    gpuFree(pot->force_forward_block_groups);
     gpuFree(pot->reverse_short_level_offsets);
     gpuFree(pot->reverse_short_groups);
     gpuFree(pot->reverse_warp_level_offsets);
@@ -1096,6 +1153,48 @@ bool build_host_potential(const MTPGpuPotentialView &view, HostPotential *host, 
     partition_groups(schedule.reverse_level_offsets, schedule.reverse_entry_offsets,
                      schedule.reverse_short_level_offsets, schedule.reverse_short_groups,
                      schedule.reverse_warp_level_offsets, schedule.reverse_warp_groups);
+
+    if (view.model == MTPGpuModel::Linear && !view.scalar_gather)
+    {
+        // In a linear head, an output never read by a graph rule contributes
+        // its value only to energy. Its adjoint is still seeded and propagated
+        // through the complete reverse schedule for forces and virials.
+        std::vector<unsigned char> used_as_input(active_moment_count, 0);
+        for (std::size_t i = 0; i < schedule.times_l1.size(); ++i)
+        {
+            used_as_input[schedule.times_l1[i]] = 1;
+            used_as_input[schedule.times_l2[i]] = 1;
+        }
+        for (const int id : schedule.forward_ids)
+            if (!used_as_input[id])
+                ++schedule.terminal_forward_groups;
+
+        if (schedule.terminal_forward_groups)
+        {
+            const auto filter = [&](const std::vector<int> &levels, const std::vector<int> &groups,
+                                    std::vector<int> &kept_levels, std::vector<int> &kept_groups)
+            {
+                kept_levels.assign(max_level + 2, 0);
+                for (int level = 0; level <= max_level; ++level)
+                {
+                    kept_levels[level] = static_cast<int>(kept_groups.size());
+                    for (int i = levels[level]; i < levels[level + 1]; ++i)
+                    {
+                        const int group = groups[i];
+                        if (used_as_input[schedule.forward_ids[group]])
+                            kept_groups.push_back(group);
+                    }
+                }
+                kept_levels[max_level + 1] = static_cast<int>(kept_groups.size());
+            };
+            filter(schedule.forward_short_level_offsets, schedule.forward_short_groups,
+                   schedule.force_forward_short_level_offsets, schedule.force_forward_short_groups);
+            filter(schedule.forward_warp_level_offsets, schedule.forward_warp_groups,
+                   schedule.force_forward_warp_level_offsets, schedule.force_forward_warp_groups);
+            filter(schedule.forward_block_level_offsets, schedule.forward_block_groups,
+                   schedule.force_forward_block_level_offsets, schedule.force_forward_block_groups);
+        }
+    }
 #endif
 
     return true;
@@ -1222,6 +1321,56 @@ __device__ void rb_calc(const DevicePotential &pot, int pair, double r, double *
         current = next;
         dprevious = dcurrent;
         dcurrent = dnext;
+    }
+}
+
+// One lane owns an edge. Fixed local arrays let NVCC keep radial recurrence
+// values in registers, while neighboring lanes read/write neighboring edges.
+// Eligibility is restricted to a matched ordinary FP64 AOT call.
+template <int RadialSize, int Channels>
+__global__ void aot_radial_cache_kernel(DevicePotential pot, const int *centers, const int *offsets,
+                                        const int *neighbors, const double *vectors,
+                                        const int *types, const double *positions,
+                                        int max_neighbors, double *cache)
+{
+    const int center = blockIdx.x;
+    const int jj = blockIdx.y * blockDim.x + threadIdx.x;
+    if (jj >= offsets[center + 1] - offsets[center])
+        return;
+    const int edge = offsets[center] + jj, atom = centers[center], other = neighbors[edge];
+    const int itype = pot.spmap[types[atom]], jtype = pot.spmap[types[other]];
+    if (itype < 0 || jtype < 0)
+        return;
+    const int pair = itype * pot.species_count + jtype;
+    const double rx =
+        vectors ? vectors[3 * size_t(edge)] : positions[3 * other] - positions[3 * atom];
+    const double ry = vectors ? vectors[3 * size_t(edge) + 1]
+                              : positions[3 * other + 1] - positions[3 * atom + 1];
+    const double rz = vectors ? vectors[3 * size_t(edge) + 2]
+                              : positions[3 * other + 2] - positions[3 * atom + 2];
+    const double r2 = rx * rx + ry * ry + rz * rz;
+    const auto *basis = pot.pair_radial_basis_count ? pot.pair_radial_bases + pair : nullptr;
+    if (r2 <= 0. || r2 >= (basis ? basis->cutoffsq : pot.cutoffsq) ||
+        (basis && basis->min_dist > 0. && r2 < basis->min_distsq &&
+         (basis->rb_type == int(RadialBasis::ChebyshevPoly4) ||
+          basis->rb_type == int(RadialBasis::ChebyshevPoly5) ||
+          basis->rb_type == int(RadialBasis::ChebyshevConfigurable))))
+        return;
+    pot.rb_size = RadialSize;
+    double values[RadialSize], derivatives[RadialSize];
+    rb_calc(pot, pair, sqrt(r2), values, derivatives, true);
+    for (int mu = 0; mu < Channels; ++mu)
+    {
+        double value = 0., derivative = 0.;
+        const size_t coeff = (size_t(pair) * pot.radial_func_count + mu) * RadialSize;
+        for (int xi = 0; xi < RadialSize; ++xi)
+        {
+            value += pot.radial_coeffs[coeff + xi] * values[xi];
+            derivative += pot.radial_coeffs[coeff + xi] * derivatives[xi];
+        }
+        const size_t index = (size_t(center) * 2 * Channels + mu) * max_neighbors + jj;
+        cache[index] = value;
+        cache[index + size_t(Channels) * max_neighbors] = derivative;
     }
 }
 
@@ -1569,6 +1718,37 @@ __global__ void linear_hvp_copy_column_kernel(double *output, int rows, int colu
         output[row * columns + target] = output[row * columns + source];
 }
 
+__device__ bool direct_chebyshev_pair(const DevicePotential &pot, int pair)
+{
+    return pot.direct_chebyshev &&
+           (pot.pair_radial_basis_count ? pot.pair_radial_bases[pair].rb_type : pot.rb_type) ==
+               int(RadialBasis::Chebyshev);
+}
+
+template <int Size, bool Derivatives>
+__device__ void contract_chebyshev(const double *coeff, double x, double dx, double fc, double dfc,
+                                   double scaling, double &value, double &derivative)
+{
+    double next = 0., after = 0., dnext = 0., dafter = 0.;
+#pragma unroll
+    for (int xi = Size - 1; xi > 0; --xi)
+    {
+        const double current = coeff[xi] + 2. * x * next - after;
+        if constexpr (Derivatives)
+        {
+            const double dcurrent = 2. * next + 2. * x * dnext - dafter;
+            dafter = dnext;
+            dnext = dcurrent;
+        }
+        after = next;
+        next = current;
+    }
+    const double polynomial = coeff[0] + x * next - after;
+    value = scaling * polynomial * fc;
+    if constexpr (Derivatives)
+        derivative = scaling * ((next + x * dnext - dafter) * dx * fc + polynomial * dfc);
+}
+
 __device__ void fill_pair_cache(const DevicePotential &pot, int lane, int center_idx, int ati,
                                 int jj, const int *offsets, const int *neighbors,
                                 const double *neighbor_vectors, const int *type, const double *x,
@@ -1620,9 +1800,24 @@ __device__ void fill_pair_cache(const DevicePotential &pot, int lane, int center
 
     double *rbv = rb_vals + lane * pot.rb_size;
     double *rbd = need_derivatives ? rb_ders + lane * pot.rb_size : nullptr;
-    rb_calc(pot, pair, rij, rbv, rbd, need_derivatives);
+    if (direct_chebyshev_pair(pot, pair))
+    {
+        const double lo = pair_basis ? pair_basis->min_dist : pot.min_dist;
+        const double hi = pair_basis ? pair_basis->max_dist : pot.max_dist;
+        double fc, dfc;
+        RadialMath::envelope<double>(RadialCutoff::Quadratic, rij, lo, hi, 0, 0, 0, fc, dfc);
+        rbv[0] = (2. * rij - lo - hi) / (hi - lo);
+        rbv[1] = fc;
+        if (need_derivatives)
+        {
+            rbd[0] = 2. / (hi - lo);
+            rbd[1] = dfc;
+        }
+    }
+    else if (!pot.pair_radial_cache)
+        rb_calc(pot, pair, rij, rbv, rbd, need_derivatives);
 
-    if (need_radial_values)
+    if (need_radial_values && !pot.pair_radial_cache)
     {
         double *vm = val_mu + lane * pot.max_mu;
         double *dm = need_derivatives ? der_mu + lane * pot.max_mu : nullptr;
@@ -1680,8 +1875,45 @@ __device__ void contract_pair_radial(const DevicePotential &pot, int ati, int jj
     const int lane = threadIdx.x;
     if (valid_cache[lane] == 0.0)
         return;
+    if (pot.pair_radial_cache)
+    {
+        for (int mu = threadIdx.y; mu < pot.max_mu; mu += blockDim.y)
+        {
+            const size_t index =
+                (size_t(center_idx) * 2 * pot.max_mu + mu) * pot.pair_cache_neighbors + jj;
+            val_mu[lane * pot.max_mu + mu] = pot.pair_radial_cache[index];
+            if constexpr (Derivatives)
+                der_mu[lane * pot.max_mu + mu] =
+                    pot.pair_radial_cache[index + size_t(pot.max_mu) * pot.pair_cache_neighbors];
+        }
+        return;
+    }
     const int atj = neighbors[offsets[center_idx] + jj];
     const int pair = pot.spmap[type[ati]] * pot.species_count + pot.spmap[type[atj]];
+    if (direct_chebyshev_pair(pot, pair))
+    {
+        const double scaling =
+            pot.pair_radial_basis_count ? pot.pair_radial_bases[pair].scaling : pot.scaling;
+        for (int mu = threadIdx.y; mu < pot.max_mu; mu += blockDim.y)
+        {
+            const auto *coeff =
+                pot.radial_coeffs + (size_t(pair) * pot.radial_func_count + mu) * pot.rb_size;
+            const int base = lane * pot.rb_size;
+            double value = 0., derivative = 0.;
+            const double dx = Derivatives ? rb_ders[base] : 0.;
+            const double dfc = Derivatives ? rb_ders[base + 1] : 0.;
+            if (pot.rb_size == 8)
+                contract_chebyshev<8, Derivatives>(coeff, rb_vals[base], dx, rb_vals[base + 1], dfc,
+                                                   scaling, value, derivative);
+            else
+                contract_chebyshev<2, Derivatives>(coeff, rb_vals[base], dx, rb_vals[base + 1], dfc,
+                                                   scaling, value, derivative);
+            val_mu[lane * pot.max_mu + mu] = value;
+            if constexpr (Derivatives)
+                der_mu[lane * pot.max_mu + mu] = derivative;
+        }
+        return;
+    }
     for (int mu = threadIdx.y; mu < pot.max_mu; mu += blockDim.y)
     {
         const int coeff_offset = (pair * pot.radial_func_count + mu) * pot.rb_size;
@@ -2763,14 +2995,35 @@ __device__ void mtpm_seed_analytic_parallel(const DevicePotential &pot, int ityp
     }
 }
 
+template <bool Specialized, typename MomentReal, typename AdjointReal>
+__device__ double reverse_contribution(const DevicePotential &pot, int pos, const MomentReal *mom,
+                                       const AdjointReal *adj)
+{
+    if constexpr (Specialized)
+    {
+        const SpecializedReverseTerm term = pot.specialized_reverse_entries[pos];
+        const double weight = term.source < 0 ? term.weight : adj[term.source] * term.weight;
+        return weight * mom[term.other];
+    }
+    else
+    {
+        const ReverseTerm term = pot.reverse_entries[pos];
+        return adj[term.source] * static_cast<double>(term.c) * mom[term.other];
+    }
+}
+
 template <typename MomentReal, typename AdjointReal, bool Partitioned = false,
-          bool LinearOnly = false, bool FullNeuralCache = false, bool FamilyResponse = true>
+          bool LinearOnly = false, bool FullNeuralCache = false, bool FamilyResponse = true,
+          bool Specialized = false>
 __global__ void propagate_kernel(DevicePotential pot, const int *centers, const int *type,
                                  MomentReal *moment_vals, AdjointReal *dmom, double *site_energy,
                                  double *total_energy, double *neural_cache, int phase = 0)
 {
     static_assert(!FullNeuralCache || (!LinearOnly && std::is_same_v<MomentReal, double> &&
                                        std::is_same_v<AdjointReal, double>));
+    static_assert(!Specialized ||
+                  (Partitioned && LinearOnly && !FamilyResponse &&
+                   std::is_same_v<MomentReal, double> && std::is_same_v<AdjointReal, double>));
     extern __shared__ double block_sum[];
     __shared__ double analytic_head[3];
     const int center_idx = blockIdx.x;
@@ -3061,8 +3314,7 @@ __global__ void propagate_kernel(DevicePotential pot, const int *centers, const 
             double sum = 0.0;
             for (int pos = entry_begin; pos < entry_end; ++pos)
             {
-                const ReverseTerm term = pot.reverse_entries[pos];
-                sum += adj[term.source] * static_cast<double>(term.c) * mom[term.other];
+                sum += reverse_contribution<Specialized>(pot, pos, mom, adj);
             }
             adj[pot.reverse_ids[group]] += sum;
         }
@@ -3087,8 +3339,7 @@ __global__ void propagate_kernel(DevicePotential pot, const int *centers, const 
                 double sum = 0.0;
                 for (int pos = entry_begin + lane; pos < entry_end; pos += propagation_warp_size)
                 {
-                    const ReverseTerm term = pot.reverse_entries[pos];
-                    sum += adj[term.source] * static_cast<double>(term.c) * mom[term.other];
+                    sum += reverse_contribution<Specialized>(pot, pos, mom, adj);
                 }
                 sum = warp_sum(sum);
                 if (lane == 0)
@@ -3119,8 +3370,7 @@ __global__ void propagate_kernel(DevicePotential pot, const int *centers, const 
                 double sum = 0.0;
                 for (int pos = entry_begin + group_lane; pos < entry_end; pos += group_threads)
                 {
-                    const ReverseTerm term = pot.reverse_entries[pos];
-                    sum += adj[term.source] * static_cast<double>(term.c) * mom[term.other];
+                    sum += reverse_contribution<Specialized>(pot, pos, mom, adj);
                 }
                 sum = warp_sum(sum);
                 if (lane == 0)
@@ -3142,6 +3392,10 @@ __global__ void propagate_kernel(DevicePotential pot, const int *centers, const 
         __syncthreads();
     }
 }
+
+#ifdef MTP_GPU_GRAPH_AOT
+#include "mtp_gpu_aot.h"
+#endif
 
 // Forward-only composite propagation for inference that does not request
 // forces or virials.  It deliberately avoids allocating or constructing the
@@ -3596,37 +3850,43 @@ __global__ void direct_force_kernel(DevicePotential pot, const int *centers, con
             const double *rv = rvec_cache + tx * 3;
             const double rijinv = rijinv_cache[tx];
 
-            for (int local_b = ty; local_b < tile_count; local_b += blane)
-            {
-                const int bi = tile_begin + local_b;
-                const int mu = pot.basic_mu[bi];
-                const int b1 = pot.basic_b1[bi];
-                const int b2 = pot.basic_b2[bi];
-                const int b3 = pot.basic_b3[bi];
-                const int nu = pot.basic_nu[bi];
-                double val = vm[mu];
-                double der = dm[mu];
-                const double rpow = dp[nu];
-                val *= rpow;
-                der = der * rpow - nu * val * rijinv;
+#ifdef MTP_GPU_AOT_ANGULAR
+            if (pot.aot_angular)
+                GraphAot::angular_force(adj, tile_begin, tile_begin + tile_count, vm, dm, dp, cp,
+                                        rv, rijinv, fx, fy, fz);
+            else
+#endif
+                for (int local_b = ty; local_b < tile_count; local_b += blane)
+                {
+                    const int bi = tile_begin + local_b;
+                    const int mu = pot.basic_mu[bi];
+                    const int b1 = pot.basic_b1[bi];
+                    const int b2 = pot.basic_b2[bi];
+                    const int b3 = pot.basic_b3[bi];
+                    const int nu = pot.basic_nu[bi];
+                    double val = vm[mu];
+                    double der = dm[mu];
+                    const double rpow = dp[nu];
+                    val *= rpow;
+                    der = der * rpow - nu * val * rijinv;
 
-                const double pow0 = cp[3 * (b1 + 1) + 0];
-                const double pow1 = cp[3 * (b2 + 1) + 1];
-                const double pow2 = cp[3 * (b3 + 1) + 2];
-                const double common = pow0 * pow1 * pow2 * der * rijinv;
+                    const double pow0 = cp[3 * (b1 + 1) + 0];
+                    const double pow1 = cp[3 * (b2 + 1) + 1];
+                    const double pow2 = cp[3 * (b3 + 1) + 2];
+                    const double common = pow0 * pow1 * pow2 * der * rijinv;
 
-                double dmx = common * rv[0];
-                double dmy = common * rv[1];
-                double dmz = common * rv[2];
-                dmx += b1 * val * cp[3 * b1 + 0] * pow1 * pow2;
-                dmy += b2 * val * cp[3 * b2 + 1] * pow0 * pow2;
-                dmz += b3 * val * cp[3 * b3 + 2] * pow0 * pow1;
+                    double dmx = common * rv[0];
+                    double dmy = common * rv[1];
+                    double dmz = common * rv[2];
+                    dmx += b1 * val * cp[3 * b1 + 0] * pow1 * pow2;
+                    dmy += b2 * val * cp[3 * b2 + 1] * pow0 * pow2;
+                    dmz += b3 * val * cp[3 * b3 + 2] * pow0 * pow1;
 
-                const double coeff = adj[bi];
-                fx += coeff * dmx;
-                fy += coeff * dmy;
-                fz += coeff * dmz;
-            }
+                    const double coeff = adj[bi];
+                    fx += coeff * dmx;
+                    fy += coeff * dmy;
+                    fz += coeff * dmz;
+                }
         }
 
         store_force_partials<WarpReduction>(force_partial, fx, fy, fz);
@@ -3842,33 +4102,39 @@ __global__ void center_neighbors_force_kernel(DevicePotential pot, const int *ce
             const double *cp = coord_powers + tx * pot.coord_power_count * 3;
             const double *rv = rvec_cache + tx * 3;
             const double rijinv = rijinv_cache[tx];
-            for (int bi = ty; bi < pot.alpha_index_basic_count; bi += blane)
-            {
-                const int mu = pot.basic_mu[bi];
-                const int b1 = pot.basic_b1[bi];
-                const int b2 = pot.basic_b2[bi];
-                const int b3 = pot.basic_b3[bi];
-                const int nu = pot.basic_nu[bi];
-                double val = vm[mu];
-                double der = dm[mu];
-                const double rpow = dp[nu];
-                val *= rpow;
-                der = der * rpow - nu * val * rijinv;
-                const double pow0 = cp[3 * (b1 + 1) + 0];
-                const double pow1 = cp[3 * (b2 + 1) + 1];
-                const double pow2 = cp[3 * (b3 + 1) + 2];
-                const double common = pow0 * pow1 * pow2 * der * rijinv;
-                double dmx = common * rv[0];
-                double dmy = common * rv[1];
-                double dmz = common * rv[2];
-                dmx += b1 * val * cp[3 * b1 + 0] * pow1 * pow2;
-                dmy += b2 * val * cp[3 * b2 + 1] * pow0 * pow2;
-                dmz += b3 * val * cp[3 * b3 + 2] * pow0 * pow1;
-                const double coeff = adj[bi];
-                fx += coeff * dmx;
-                fy += coeff * dmy;
-                fz += coeff * dmz;
-            }
+#ifdef MTP_GPU_AOT_ANGULAR
+            if (pot.aot_angular)
+                GraphAot::angular_force(adj, 0, pot.alpha_index_basic_count, vm, dm, dp, cp, rv,
+                                        rijinv, fx, fy, fz);
+            else
+#endif
+                for (int bi = ty; bi < pot.alpha_index_basic_count; bi += blane)
+                {
+                    const int mu = pot.basic_mu[bi];
+                    const int b1 = pot.basic_b1[bi];
+                    const int b2 = pot.basic_b2[bi];
+                    const int b3 = pot.basic_b3[bi];
+                    const int nu = pot.basic_nu[bi];
+                    double val = vm[mu];
+                    double der = dm[mu];
+                    const double rpow = dp[nu];
+                    val *= rpow;
+                    der = der * rpow - nu * val * rijinv;
+                    const double pow0 = cp[3 * (b1 + 1) + 0];
+                    const double pow1 = cp[3 * (b2 + 1) + 1];
+                    const double pow2 = cp[3 * (b3 + 1) + 2];
+                    const double common = pow0 * pow1 * pow2 * der * rijinv;
+                    double dmx = common * rv[0];
+                    double dmy = common * rv[1];
+                    double dmz = common * rv[2];
+                    dmx += b1 * val * cp[3 * b1 + 0] * pow1 * pow2;
+                    dmy += b2 * val * cp[3 * b2 + 1] * pow0 * pow2;
+                    dmz += b3 * val * cp[3 * b3 + 2] * pow0 * pow1;
+                    const double coeff = adj[bi];
+                    fx += coeff * dmx;
+                    fy += coeff * dmy;
+                    fz += coeff * dmz;
+                }
         }
 
         store_force_partials<WarpReduction>(force_partial, fx, fy, fz);
@@ -6059,7 +6325,15 @@ struct MTPGpuDirect::State
 
     int declared_moment_slots = 0;
     int forward_block_groups = 0;
+    int terminal_forward_groups = 0;
     int reverse_block_groups = 0;
+    std::vector<ReverseTerm> specialized_reverse_plan;
+    std::vector<int> specialized_scalar_mapping;
+    int folded_reverse_entries = 0;
+    bool specialized_reverse_valid = false;
+    bool aot_graph_matched = false;
+    bool aot_angular_matched = false;
+    bool aot_basic_matched = false;
     bool initialized = false;
     int device_id = -1;
     gpuDeviceProp device_props{};
@@ -6230,7 +6504,15 @@ struct MTPGpuDirect::State
         capacity_sog_coeffs = 0;
         declared_moment_slots = 0;
         forward_block_groups = 0;
+        terminal_forward_groups = 0;
         reverse_block_groups = 0;
+        specialized_reverse_plan.clear();
+        specialized_scalar_mapping.clear();
+        folded_reverse_entries = 0;
+        specialized_reverse_valid = false;
+        aot_graph_matched = false;
+        aot_angular_matched = false;
+        aot_basic_matched = false;
         potential_bytes = 0;
         initialized = false;
         forward_valid = false;
@@ -6545,12 +6827,14 @@ bool MTPGpuDirect::initialize(const MTPGpuPotentialView &potential,
     state_->topology_token = state_->input_token = state_->labels_token = {};
     state_->topology_valid = false;
     if (options.precision != MTPGpuPrecision::FP64 && options.precision != MTPGpuPrecision::Mixed &&
-        options.precision != MTPGpuPrecision::MixedAggressive)
+        options.precision != MTPGpuPrecision::MixedAggressive &&
+        !fp32_compute(options.precision))
     {
         set_error(error, "unknown GPU MTP precision mode");
         return false;
     }
-    if (options.precision != MTPGpuPrecision::FP64 && potential.model != MTPGpuModel::Linear)
+    if (options.precision == MTPGpuPrecision::MixedAggressive &&
+        potential.model != MTPGpuModel::Linear)
     {
         set_error(error, "mixed precision currently supports classic linear PotMTP inference only");
         return false;
@@ -6622,6 +6906,42 @@ bool MTPGpuDirect::initialize(const MTPGpuPotentialView &potential,
              host.schedule.times_c[t]});
     }
 
+    std::vector<ReverseTerm> specialized_plan;
+    std::vector<SpecializedReverseTerm> specialized_entries;
+    int folded_entries = 0;
+#if MTP_GPU_PROPAGATION_VARIANT == 1 || MTP_GPU_PROPAGATION_VARIANT == 2
+    const bool specialize_precision =
+        options.precision == MTPGpuPrecision::FP64
+#ifdef MTP_GPU_AOT_MIXED
+        || (options.precision == MTPGpuPrecision::Mixed && GraphAot::matches(potential))
+#endif
+        ;
+    if (options.specialize_model && specialize_precision &&
+        potential.model == MTPGpuModel::Linear && !potential.scalar_gather)
+    {
+        std::vector<unsigned char> used(host.dims.alpha_moments_count, 0);
+        for (size_t t = 0; t < host.schedule.times_l1.size(); ++t)
+        {
+            used[host.schedule.times_l1[t]] = used[host.schedule.times_l2[t]] = 1;
+        }
+        specialized_plan = reverse_entries;
+        for (auto &term : specialized_plan)
+            if (!used[term.source])
+            {
+                term.source = -term.source - 1;
+                ++folded_entries;
+            }
+        if (folded_entries)
+            specialized_entries =
+                fold_reverse_coefficients(specialized_plan, host.alpha_moment_mapping,
+                                          host.dims.alpha_moments_count, potential.moment_coeffs);
+        if (specialized_entries.empty())
+        {
+            specialized_plan.clear();
+            folded_entries = 0;
+        }
+    }
+#endif
     const bool precision_changed = state_->precision != options.precision;
     state_->free_potential();
     if (precision_changed)
@@ -6651,6 +6971,12 @@ bool MTPGpuDirect::initialize(const MTPGpuPotentialView &potential,
         host.schedule.forward_short_level_offsets.size() +
         host.schedule.forward_short_groups.size() +
         host.schedule.forward_warp_level_offsets.size() + host.schedule.forward_warp_groups.size() +
+        host.schedule.force_forward_short_level_offsets.size() +
+        host.schedule.force_forward_short_groups.size() +
+        host.schedule.force_forward_warp_level_offsets.size() +
+        host.schedule.force_forward_warp_groups.size() +
+        host.schedule.force_forward_block_level_offsets.size() +
+        host.schedule.force_forward_block_groups.size() +
         host.schedule.reverse_short_level_offsets.size() +
         host.schedule.reverse_short_groups.size() +
         host.schedule.reverse_warp_level_offsets.size() + host.schedule.reverse_warp_groups.size();
@@ -6666,6 +6992,7 @@ bool MTPGpuDirect::initialize(const MTPGpuPotentialView &potential,
     const size_t new_potential_bytes =
         integer_entries * sizeof(int) + forward_terms.size() * sizeof(ForwardTerm) +
         reverse_entries.size() * sizeof(ReverseTerm) +
+        specialized_entries.size() * sizeof(SpecializedReverseTerm) +
         host.pair_radial_bases.size() * sizeof(DeviceRadialBasis) +
         host.radial_basis_parameters.size() * sizeof(double) + coefficient_entries * sizeof(double);
     if (options.memory_budget_bytes &&
@@ -6735,6 +7062,7 @@ bool MTPGpuDirect::initialize(const MTPGpuPotentialView &potential,
         !upload_model_vector(&pot.reverse_entry_offsets, host.schedule.reverse_entry_offsets,
                              error) ||
         !upload_model_vector(&pot.reverse_entries, reverse_entries, error) ||
+        !upload_model_vector(&pot.specialized_reverse_entries, specialized_entries, error) ||
         !upload_model_vector(&pot.reverse_block_level_offsets,
                              host.schedule.reverse_block_level_offsets, error) ||
         !upload_model_vector(&pot.reverse_block_groups, host.schedule.reverse_block_groups,
@@ -6746,6 +7074,18 @@ bool MTPGpuDirect::initialize(const MTPGpuPotentialView &potential,
         !upload_model_vector(&pot.forward_warp_level_offsets,
                              host.schedule.forward_warp_level_offsets, error) ||
         !upload_model_vector(&pot.forward_warp_groups, host.schedule.forward_warp_groups, error) ||
+        !upload_model_vector(&pot.force_forward_short_level_offsets,
+                             host.schedule.force_forward_short_level_offsets, error) ||
+        !upload_model_vector(&pot.force_forward_short_groups,
+                             host.schedule.force_forward_short_groups, error) ||
+        !upload_model_vector(&pot.force_forward_warp_level_offsets,
+                             host.schedule.force_forward_warp_level_offsets, error) ||
+        !upload_model_vector(&pot.force_forward_warp_groups,
+                             host.schedule.force_forward_warp_groups, error) ||
+        !upload_model_vector(&pot.force_forward_block_level_offsets,
+                             host.schedule.force_forward_block_level_offsets, error) ||
+        !upload_model_vector(&pot.force_forward_block_groups,
+                             host.schedule.force_forward_block_groups, error) ||
         !upload_model_vector(&pot.reverse_short_level_offsets,
                              host.schedule.reverse_short_level_offsets, error) ||
         !upload_model_vector(&pot.reverse_short_groups, host.schedule.reverse_short_groups,
@@ -6789,6 +7129,22 @@ bool MTPGpuDirect::initialize(const MTPGpuPotentialView &potential,
     state_->precision = options.precision;
     state_->declared_moment_slots = potential.alpha_moments_count;
     state_->forward_block_groups = static_cast<int>(host.schedule.forward_block_groups.size());
+    state_->terminal_forward_groups = host.schedule.terminal_forward_groups;
+    state_->specialized_reverse_plan = std::move(specialized_plan);
+    if (folded_entries)
+        state_->specialized_scalar_mapping = host.alpha_moment_mapping;
+    state_->folded_reverse_entries = folded_entries;
+    state_->specialized_reverse_valid = folded_entries > 0;
+#ifdef MTP_GPU_GRAPH_AOT
+    state_->aot_graph_matched = folded_entries > 0 && GraphAot::matches(potential);
+#ifdef MTP_GPU_AOT_ANGULAR
+    state_->aot_angular_matched = state_->aot_graph_matched && GraphAot::angular_matches(potential);
+#endif
+#ifdef MTP_GPU_AOT_BASIC
+    state_->aot_basic_matched = state_->aot_graph_matched && GraphAot::basic_supported &&
+                                GraphAot::angular_matches(potential);
+#endif
+#endif
     state_->reverse_block_groups = static_cast<int>(host.schedule.reverse_block_groups.size());
     state_->potential_bytes = new_potential_bytes;
     state_->polynomial_parameter_count = host.radial_basis_parameters.size();
@@ -6942,6 +7298,10 @@ bool MTPGpuDirect::initialize_from_mlip(const mlip &potential,
     view.moment_coeffs =
         potential.site_model == mlip::MODEL_LINEAR ? potential.moment_coeffs : nullptr;
     view.descriptor_count = potential.descriptor_count;
+    view.scalar_gather = potential.scalar_gather;
+    view.input_mean = potential.input_mean.data();
+    view.input_inverse_std = potential.input_inverse_std.data();
+    view.input_species = potential.input_species.data();
     view.descriptor_species_coeffs = potential.descriptor_species_coeffs;
     view.descriptor_moment_coeffs = potential.descriptor_moment_coeffs;
     view.model_coeffs = potential.model_coeffs;
@@ -6970,6 +7330,8 @@ bool MTPGpuDirect::update_coefficients(const double *radial_coeffs, const double
                                        const double *descriptor_moment_coeffs,
                                        const double *model_coeffs, std::string *error)
 {
+    // Failed uploads must not leave stale folded weights active.
+    state_->specialized_reverse_valid = false;
     if (state_->pot.scalar_gather)
     {
         set_error(error, "reload the legacy NN to update its coefficients");
@@ -7006,6 +7368,19 @@ bool MTPGpuDirect::update_coefficients(const double *radial_coeffs, const double
         MTP_GPU_CHECK(gpuMemcpy(state_->pot.moment_coeffs, moment_coeffs,
                                 state_->pot.alpha_scalar_moments * sizeof(double),
                                 gpuMemcpyHostToDevice));
+        if (!state_->specialized_reverse_plan.empty())
+        {
+            const auto entries = fold_reverse_coefficients(
+                state_->specialized_reverse_plan, state_->specialized_scalar_mapping,
+                state_->pot.alpha_moments_count, moment_coeffs);
+            if (!entries.empty())
+            {
+                MTP_GPU_CHECK(gpuMemcpy(state_->pot.specialized_reverse_entries, entries.data(),
+                                        entries.size() * sizeof(SpecializedReverseTerm),
+                                        gpuMemcpyHostToDevice));
+                state_->specialized_reverse_valid = true;
+            }
+        }
     }
     else
     {
@@ -7840,6 +8215,14 @@ MTPGpuPotentialStats MTPGpuDirect::potential_stats() const
     stats.declared_moment_slots = state_->declared_moment_slots;
     stats.active_moment_slots = static_cast<int>(state_->pot.alpha_moments_count);
     stats.forward_block_groups = state_->forward_block_groups;
+    stats.terminal_pruning_supported =
+        MTP_GPU_PROPAGATION_VARIANT == 1 || MTP_GPU_PROPAGATION_VARIANT == 2;
+    stats.terminal_forward_groups = state_->terminal_forward_groups;
+    stats.folded_reverse_entries =
+        state_->specialized_reverse_valid ? state_->folded_reverse_entries : 0;
+    stats.aot_graph_matched = state_->aot_graph_matched;
+    stats.aot_angular_matched = state_->aot_angular_matched;
+    stats.aot_basic_matched = state_->aot_basic_matched;
     stats.reverse_block_groups = state_->reverse_block_groups;
     stats.neural_cache_doubles_per_center = mtpm_neural_cache_stride(state_->pot);
     stats.moment_element_bytes = uses_fp32_moments(state_->precision)
@@ -9295,6 +9678,58 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
     const bool reduce_global_virial = request.global_virial && !request.inference_only;
     const bool need_site_virial = request.site_virial != nullptr || reduce_global_virial;
     const bool need_derivatives = request.compute_forces || need_virial || hvp;
+#if MTP_GPU_PROPAGATION_VARIANT == 1 || MTP_GPU_PROPAGATION_VARIANT == 2
+    // Partitioned FP64 inference and matched mixed AOT can substitute these lists.
+    // Keep family sharing, descriptors, training, and ordered paths complete.
+    const bool prune_terminal_moments =
+        request.discard_terminal_moments && request.inference_only && need_derivatives && !hvp &&
+        !request.compute_global_energy && !request.compute_site_energy &&
+        !request.deterministic_reduction && request.propagate_threads >= propagation_warp_size &&
+        (state_->precision == MTPGpuPrecision::FP64
+#ifdef MTP_GPU_AOT_MIXED
+         || (state_->precision == MTPGpuPrecision::Mixed && state_->aot_graph_matched)
+#endif
+             ) &&
+        state_->terminal_forward_groups > 0 && !state_->sog &&
+        !request.device_input && !request.device_moments.present() && !request.device_response &&
+        !request.device_projection && !request.center_energy_weights &&
+        !request.device_center_energy_weights;
+#else
+    constexpr bool prune_terminal_moments = false;
+#endif
+    const bool specialize_reverse =
+        state_->specialized_reverse_valid && request.inference_only && need_derivatives && !hvp &&
+        !request.deterministic_reduction && request.propagate_threads >= propagation_warp_size &&
+        !state_->sog && !request.device_input &&
+        !request.device_moments.present() && !request.device_response &&
+        !request.device_projection && !request.center_energy_weights &&
+        !request.device_center_energy_weights;
+    // FP64 AOT overlays dead terminal values with reverse adjoints; mixed AOT
+    // can also reuse terminal storage for aligned double adjoints. Both export
+    // only basic pair data, so the
+    // caller gives up reusable views, including energy steps.
+    const bool use_aot_graph =
+        specialize_reverse && state_->aot_graph_matched && request.discard_terminal_moments;
+    size_t moment_stride = state_->pot.alpha_moments_count;
+    size_t adjoint_stride = moment_stride;
+#ifdef MTP_GPU_GRAPH_AOT
+    if (use_aot_graph)
+    {
+#ifdef MTP_GPU_AOT_MIXED
+        if (state_->precision == MTPGpuPrecision::Mixed)
+        {
+            moment_stride = GraphAot::mixed_moment_workspace;
+            adjoint_stride = GraphAot::mixed_adjoint_workspace;
+        }
+        else
+
+#endif
+        {
+            moment_stride = GraphAot::moment_workspace;
+            adjoint_stride = GraphAot::adjoint_workspace;
+        }
+    }
+#endif
     state_->prepared_loss_deterministic_reduction = false;
     if (request.inum < 0 || request.nlocal < 0 || request.ntotal < request.nlocal)
     {
@@ -9355,7 +9790,7 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
     }
     if (state_->pot.alpha_moments_count != 0 &&
         static_cast<size_t>(request.inum) >
-            std::numeric_limits<size_t>::max() / state_->pot.alpha_moments_count)
+            std::numeric_limits<size_t>::max() / std::max(moment_stride, adjoint_stride))
     {
         set_error(error, "MTPGpuComputeRequest moment workspace size overflows size_t");
         return false;
@@ -9365,7 +9800,7 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
     // inexpensive row metadata.  This prevents an outdated reuse flag from
     // making the displacement upload read past a shorter neighbor-vector
     // array.  The neighbor indices themselves are still left on the device.
-    int requested_neighbors = 0;
+    int requested_neighbors = 0, max_neighbors_per_center = 0;
     for (int ii = 0; ii < request.inum; ++ii)
     {
         const int ati = request.ilist[ii];
@@ -9382,6 +9817,7 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
             return false;
         }
         requested_neighbors += count;
+        max_neighbors_per_center = std::max(max_neighbors_per_center, count);
     }
     if (request.neighbor_vectors != nullptr &&
         requested_neighbors > std::numeric_limits<int>::max() / 3)
@@ -9389,6 +9825,25 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
         set_error(error, "MTPGpuComputeRequest neighbor vectors exceed 32-bit GPU indexing");
         return false;
     }
+
+    bool use_radial_cache = false;
+#ifdef MTP_GPU_AOT_RADIAL_CACHE
+    use_radial_cache = use_aot_graph && GraphAot::radial_shape_supported &&
+                       state_->pot.rb_size == GraphAot::radial_size &&
+                       state_->pot.max_mu == GraphAot::radial_channels &&
+                       max_neighbors_per_center > 0;
+#endif
+    const long long radial_stride =
+        use_radial_cache ? 2LL * max_neighbors_per_center * state_->pot.max_mu : 0;
+    // Oversized caches simply use the existing radial path. Budgeted calls
+    // similarly avoid caching, so acceleration never makes a formerly valid
+    // one-center budget fail or silently changes its chunk size.
+    const int radial_centers = request.centers_per_chunk > 0
+                                   ? std::min(request.inum, request.centers_per_chunk)
+                                   : request.inum;
+    if (request.memory_budget_bytes ||
+        radial_stride > std::numeric_limits<int>::max() / std::max(1, radial_centers))
+        use_radial_cache = false;
 
     struct BorrowedInputs
     {
@@ -10080,7 +10535,8 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
     }
     else
     {
-        const int neural_cache_stride = mtpm_neural_cache_stride(state_->pot);
+        const int neural_cache_stride = use_radial_cache ? static_cast<int>(radial_stride)
+                                                         : mtpm_neural_cache_stride(state_->pot);
         const bool need_neural_cache =
             !hvp && (need_derivatives || !request.deterministic_reduction);
         chunk_centers = request.centers_per_chunk > 0
@@ -10116,10 +10572,10 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
                                        state_->staging_capacity_neighbor_vectors));
             const size_t fixed = stats.tracked_device_bytes - reusable + future_staging;
             const size_t per_center =
-                state_->pot.alpha_moments_count *
-                    ((fp32_moments ? sizeof(float) : sizeof(double)) +
-                     (need_derivatives ? (fp32_adjoint ? sizeof(float) : sizeof(double)) : 0) +
-                     (hvp ? 2 * sizeof(double) : 0)) +
+                moment_stride * ((fp32_moments ? sizeof(float) : sizeof(double)) +
+                                 (hvp ? 2 * sizeof(double) : 0)) +
+                adjoint_stride *
+                    (need_derivatives ? (fp32_adjoint ? sizeof(float) : sizeof(double)) : 0) +
                 (need_neural_cache ? static_cast<size_t>(neural_cache_stride) * sizeof(double) : 0);
             if (fixed >= request.memory_budget_bytes || !per_center ||
                 (request.memory_budget_bytes - fixed) / per_center == 0)
@@ -10130,8 +10586,8 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
             chunk_centers = static_cast<int>(std::min<size_t>(
                 chunk_centers, (request.memory_budget_bytes - fixed) / per_center));
         }
-        const size_t moment_slots =
-            static_cast<size_t>(chunk_centers) * state_->pot.alpha_moments_count;
+        const size_t moment_slots = static_cast<size_t>(chunk_centers) * moment_stride;
+        const size_t adjoint_slots = static_cast<size_t>(chunk_centers) * adjoint_stride;
         const long long neural_cache_count_ll =
             need_neural_cache ? static_cast<long long>(chunk_centers) * neural_cache_stride : 0;
         if (neural_cache_count_ll > std::numeric_limits<int>::max())
@@ -10160,7 +10616,8 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
                     sizeof(double) +
                 extra(fp32_moments ? moment_slots : 0, state_->capacity_moment_vals_mixed) *
                     sizeof(float) +
-                extra(need_derivatives && !fp32_adjoint ? moment_slots : 0, state_->capacity_dmom) *
+                extra(need_derivatives && !fp32_adjoint ? adjoint_slots : 0,
+                      state_->capacity_dmom) *
                     sizeof(double) +
                 extra(need_derivatives && fp32_adjoint ? moment_slots : 0,
                       state_->capacity_dmom_mixed) *
@@ -10194,7 +10651,7 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
                 !trim(&state_->d_moment_vals_mixed, &state_->capacity_moment_vals_mixed,
                       fp32_moments ? moment_slots : 0) ||
                 !trim(&state_->d_dmom, &state_->capacity_dmom,
-                      need_derivatives && !fp32_adjoint ? moment_slots : 0) ||
+                      need_derivatives && !fp32_adjoint ? adjoint_slots : 0) ||
                 !trim(&state_->d_dmom_mixed, &state_->capacity_dmom_mixed,
                       need_derivatives && fp32_adjoint ? moment_slots : 0) ||
                 (hvp &&
@@ -10226,7 +10683,7 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
             }
         }
         else if (!reserve_call(&state_->d_dmom, &state_->capacity_dmom,
-                               need_derivatives ? moment_slots : 0, error))
+                               need_derivatives ? adjoint_slots : 0, error))
         {
             return false;
         }
@@ -10316,6 +10773,34 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
             const int *chunk_center_ids = state_->d_centers + first_center;
             const int *chunk_offsets = state_->d_offsets + first_center;
             ++state_->runtime_stats.chunks_executed;
+            DevicePotential pair_pot = state_->pot;
+            if (use_aot_graph)
+                pair_pot.alpha_moments_count = state_->pot.alpha_index_basic_count;
+#ifdef MTP_GPU_AOT_ANGULAR
+            pair_pot.aot_angular = use_aot_graph && state_->aot_angular_matched;
+#endif
+#ifdef MTP_GPU_AOT_RADIAL_DIRECT
+            pair_pot.direct_chebyshev = use_aot_graph &&
+                                        state_->pot.rb_size == GraphAot::radial_size &&
+                                        (GraphAot::radial_size == 2 || GraphAot::radial_size == 8);
+            if (pair_pot.direct_chebyshev)
+                ++state_->runtime_stats.radial_direct_launches;
+#endif
+#ifdef MTP_GPU_AOT_RADIAL_CACHE
+            if (use_radial_cache)
+            {
+                pair_pot.pair_radial_cache = state_->d_neural_cache;
+                pair_pot.pair_cache_neighbors = max_neighbors_per_center;
+                aot_radial_cache_kernel<GraphAot::radial_size, GraphAot::radial_channels>
+                    <<<dim3(active_centers, (max_neighbors_per_center + 127) / 128), 128>>>(
+                        state_->pot, chunk_center_ids, chunk_offsets, state_->d_neighbors,
+                        request.neighbor_vectors ? state_->d_neighbor_vectors : nullptr,
+                        state_->d_type, state_->d_x, max_neighbors_per_center,
+                        state_->d_neural_cache);
+                MTP_GPU_CHECK(gpuGetLastError());
+                ++state_->runtime_stats.radial_cache_launches;
+            }
+#endif
             if (state_->pot.reuse_moments)
             {
                 const double *source = request.device_moments.values +
@@ -10326,16 +10811,17 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
                                                 request.device_moments.stride * sizeof(double),
                                             gpuMemcpyDeviceToDevice));
             }
-            else if (fp32_moments)
+            else if (fp32_moments && !use_aot_graph)
             {
                 MTP_GPU_CHECK(
                     gpuMemset(state_->d_moment_vals_mixed, 0, moment_slots * sizeof(float)));
             }
-            else
+            else if (!use_aot_graph)
             {
                 MTP_GPU_CHECK(gpuMemset(state_->d_moment_vals, 0, moment_slots * sizeof(double)));
             }
-            if (need_derivatives)
+            // Every AOT row writes its initial value, including its scalar seed.
+            if (need_derivatives && !use_aot_graph)
             {
                 if (fp32_adjoint)
                 {
@@ -10491,23 +10977,64 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
                 ++state_->runtime_stats.analytic_product_launches;
                 continue;
             }
+            [[maybe_unused]] bool basic_transposed = false;
             if (!state_->pot.reuse_moments)
             {
                 NvtxRange basic_moments_range("basic_moments");
+                const auto launch_basic = [&](auto *moments, [[maybe_unused]] auto *graph_moments)
+                {
+                    using WorkReal = std::remove_pointer_t<decltype(moments)>;
+#ifdef MTP_GPU_AOT_BASIC
+#ifndef MTP_GPU_AOT_MIXED
+                    if constexpr (std::is_same_v<WorkReal, double>)
+#endif
+                    {
+                        // Geometry is shared, while neighbor partials stay in
+                        // registers. Mixed keeps float partials and reduces them
+                        // in double before the final float moment write.
+                        const size_t shared =
+                            basic_shared_bytes(pair_pot, 32, 0, MTPGpuPrecision::FP64) -
+                            32 * sizeof(double);
+                        if (use_aot_graph && state_->aot_basic_matched &&
+                            shared <= size_t(props.sharedMemPerBlock))
+                        {
+#ifdef MTP_GPU_AOT_LAYOUT_VERSION
+                            basic_transposed = GraphAot::basic_transpose;
+                            if (basic_transposed)
+                            {
+                                moments = graph_moments;
+                                ++state_->runtime_stats.aot_transpose_launches;
+                            }
+#endif
+                            GraphAot::basic_moments<<<active_centers, dim3(32, 4), shared>>>(
+                                pair_pot, chunk_center_ids, chunk_offsets, state_->d_neighbors,
+                                request.neighbor_vectors ? state_->d_neighbor_vectors : nullptr,
+                                state_->d_type, state_->d_x, moments
+#ifdef MTP_GPU_AOT_LAYOUT_VERSION
+                                ,
+                                active_centers
+#endif
+                            );
+                            ++state_->runtime_stats.aot_basic_launches;
+                            return;
+                        }
+                    }
+#endif
+                    basic_moments_kernel<WorkReal><<<grid_basic, block_pair, basic_shmem>>>(
+                        pair_pot, chunk_center_ids, chunk_offsets, state_->d_neighbors,
+                        request.neighbor_vectors ? state_->d_neighbor_vectors : nullptr,
+                        state_->d_type, state_->d_x, moments, basic_tile);
+                };
                 if (fp32_moments)
-                {
-                    basic_moments_kernel<float><<<grid_basic, block_pair, basic_shmem>>>(
-                        state_->pot, chunk_center_ids, chunk_offsets, state_->d_neighbors,
-                        request.neighbor_vectors != nullptr ? state_->d_neighbor_vectors : nullptr,
-                        state_->d_type, state_->d_x, state_->d_moment_vals_mixed, basic_tile);
-                }
+                    // The basic input temporarily occupies the beginning of the
+                    // double scratch allocation; prepare consumes it before the
+                    // reverse pass writes double basic adjoints into that range.
+                    launch_basic(use_aot_graph ? reinterpret_cast<float *>(state_->d_dmom)
+                                               : state_->d_moment_vals_mixed,
+                                 state_->d_moment_vals_mixed);
                 else
-                {
-                    basic_moments_kernel<double><<<grid_basic, block_pair, basic_shmem>>>(
-                        state_->pot, chunk_center_ids, chunk_offsets, state_->d_neighbors,
-                        request.neighbor_vectors != nullptr ? state_->d_neighbor_vectors : nullptr,
-                        state_->d_type, state_->d_x, state_->d_moment_vals, basic_tile);
-                }
+                    launch_basic(use_aot_graph ? state_->d_dmom : state_->d_moment_vals,
+                                 state_->d_moment_vals);
                 MTP_GPU_CHECK(gpuGetLastError());
             }
 
@@ -10655,7 +11182,27 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
                 {
                     NvtxRange model_forward_seed_range("model_forward_seed");
                     NvtxRange moment_reverse_range("moment_reverse");
-                    if (fp32_adjoint)
+#ifdef MTP_GPU_AOT_MIXED
+                    if (use_aot_graph && fp32_moments)
+                    {
+                        GraphAot::launch(state_->pot, chunk_center_ids, state_->d_type,
+                                         state_->d_moment_vals_mixed, state_->d_dmom,
+                                         active_centers, prune_terminal_moments, device_site_energy,
+                                         device_total_energy
+#ifdef MTP_GPU_AOT_LAYOUT_VERSION
+                                         ,
+                                         basic_transposed
+#endif
+                        );
+#ifdef MTP_GPU_AOT_LAYOUT_VERSION
+                        if (GraphAot::mixed_overlay)
+                            ++state_->runtime_stats.aot_overlay_launches;
+#endif
+                        ++state_->runtime_stats.aot_graph_launches;
+                    }
+                    else
+#endif
+                        if (fp32_adjoint)
                     {
                         propagate_kernel<float, float>
                             <<<active_centers, request.propagate_threads,
@@ -10682,13 +11229,58 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
                         {
                             const auto launch = [&](auto family_response)
                             {
+                                DevicePotential launch_pot = state_->pot;
+                                if (prune_terminal_moments)
+                                {
+                                    launch_pot.forward_short_level_offsets =
+                                        launch_pot.force_forward_short_level_offsets;
+                                    launch_pot.forward_short_groups =
+                                        launch_pot.force_forward_short_groups;
+                                    launch_pot.forward_warp_level_offsets =
+                                        launch_pot.force_forward_warp_level_offsets;
+                                    launch_pot.forward_warp_groups =
+                                        launch_pot.force_forward_warp_groups;
+                                    launch_pot.forward_block_level_offsets =
+                                        launch_pot.force_forward_block_level_offsets;
+                                    launch_pot.forward_block_groups =
+                                        launch_pot.force_forward_block_groups;
+                                    ++state_->runtime_stats.terminal_pruned_launches;
+                                }
+                                if (specialize_reverse)
+                                {
+#ifdef MTP_GPU_GRAPH_AOT
+                                    if (use_aot_graph)
+                                    {
+                                        GraphAot::launch(launch_pot, chunk_center_ids,
+                                                         state_->d_type, state_->d_moment_vals,
+                                                         state_->d_dmom, active_centers,
+                                                         prune_terminal_moments, device_site_energy,
+                                                         device_total_energy
+#ifdef MTP_GPU_AOT_LAYOUT_VERSION
+                                                         ,
+                                                         basic_transposed
+#endif
+                                        );
+                                        ++state_->runtime_stats.aot_graph_launches;
+                                        return;
+                                    }
+#endif
+                                    propagate_kernel<double, double, true, true, false, false, true>
+                                        <<<active_centers, request.propagate_threads,
+                                           request.propagate_threads * sizeof(double)>>>(
+                                            launch_pot, chunk_center_ids, state_->d_type,
+                                            state_->d_moment_vals, state_->d_dmom,
+                                            device_site_energy, device_total_energy, nullptr);
+                                    ++state_->runtime_stats.specialized_reverse_launches;
+                                    return;
+                                }
                                 propagate_kernel<double, double, decltype(partitioned)::value,
                                                  decltype(linear_only)::value,
                                                  decltype(full_cache)::value,
                                                  decltype(family_response)::value>
                                     <<<active_centers, request.propagate_threads,
                                        request.propagate_threads * sizeof(double)>>>(
-                                        state_->pot, chunk_center_ids, state_->d_type,
+                                        launch_pot, chunk_center_ids, state_->d_type,
                                         state_->d_moment_vals, state_->d_dmom, device_site_energy,
                                         device_total_energy,
                                         neural_cache_count > 0 ? state_->d_neural_cache : nullptr,
@@ -10750,12 +11342,20 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
 #if defined(IMRMLP_CUDA)
                 const bool use_warp_reduction =
                     request.inference_only && !fp32_moments && !fp32_adjoint &&
-                    state_->pot.model_type != static_cast<int>(MTPGpuModel::Linear) &&
+                    (state_->pot.model_type != static_cast<int>(MTPGpuModel::Linear)
+#ifdef MTP_GPU_AOT_WARP_REDUCTION
+                     || use_aot_graph
+#endif
+                     ) &&
                     request.neighbor_lanes == 8 && request.basic_lanes == 16;
 #else
                 // Keep HIP on its existing reduction until separately profiled.
                 constexpr bool use_warp_reduction = false;
 #endif
+                if (pair_pot.aot_angular)
+                    ++state_->runtime_stats.angular_force_launches;
+                if (use_aot_graph && use_warp_reduction)
+                    ++state_->runtime_stats.aot_warp_force_launches;
                 NvtxRange direct_force_range("direct_force");
                 const auto launch_center_force = [&](const auto *adjoint, auto site_virial_tag)
                 {
@@ -10767,7 +11367,7 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
                             decltype(reduction_tag)::value && std::is_same_v<WorkReal, double>;
                         center_neighbors_force_kernel<WorkReal, compute_site_virial, warp_reduction>
                             <<<dim3(active_centers), block_pair, force_shmem>>>(
-                                state_->pot, chunk_center_ids, chunk_offsets, state_->d_neighbors,
+                                pair_pot, chunk_center_ids, chunk_offsets, state_->d_neighbors,
                                 request.neighbor_vectors != nullptr ? state_->d_neighbor_vectors
                                                                     : nullptr,
                                 state_->d_type, state_->d_x, adjoint,
@@ -10789,7 +11389,7 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
                             decltype(reduction_tag)::value && std::is_same_v<WorkReal, double>;
                         direct_force_kernel<WorkReal, compute_site_virial, warp_reduction>
                             <<<grid_basic, block_pair, force_shmem>>>(
-                                state_->pot, chunk_center_ids, chunk_offsets, state_->d_neighbors,
+                                pair_pot, chunk_center_ids, chunk_offsets, state_->d_neighbors,
                                 request.neighbor_vectors != nullptr ? state_->d_neighbor_vectors
                                                                     : nullptr,
                                 state_->d_type, state_->d_x, adjoint,
@@ -10997,7 +11597,8 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
     state_->forward_valid = request.compute_forces && !request.inference_only;
     state_->forward_site_energy_valid = state_->forward_valid && needs_site_energy_buffer;
     state_->forward_site_virial_valid = state_->forward_valid && need_site_virial;
-    state_->inference_moments_valid = !hvp && request.inference_only &&
+    state_->inference_moments_valid = !hvp && !prune_terminal_moments && !use_aot_graph &&
+                                      request.inference_only &&
                                       (state_->precision == MTPGpuPrecision::FP64 || use_reduced) &&
                                       chunk_centers == request.inum && request.inum > 0;
     state_->forward_inum = request.inum;

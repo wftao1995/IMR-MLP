@@ -40,7 +40,7 @@ class PairMLIPSpline : public PairMLIPOPT
 {
   public:
     PairMLIPSpline(class LAMMPS *);
-    void LoadPot() override;
+    void LoadPot();
     virtual ~PairMLIPSpline();
     virtual void compute(int, int);
     void settings(int, char **);

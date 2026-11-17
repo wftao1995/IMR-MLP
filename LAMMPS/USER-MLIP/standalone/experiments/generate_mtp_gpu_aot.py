@@ -1,0 +1,763 @@
+#!/usr/bin/env python3
+"""Generate experimental layered CUDA/HIP graph code; weights remain runtime data.
+
+The generated header contains model topology. Keep it outside version control.
+Each bounded code tile handles independent destinations in one dependency level.
+Threads span centers in transposed workspaces, reused by lifetime. Long rows use
+FP64 sums with selectable independent accumulators; reverse rows initialize
+their own seeds on first write.
+"""
+
+import argparse
+import collections
+import hashlib
+import json
+from pathlib import Path
+
+from generate_mtp_basic import basic_indices, integer_field
+from reorder_mtp_graph import graph_arrays
+
+
+def test_fixture():
+    rules = [(0, 1, 1, 3)] * 33 + [(0, 0, 2, 4)]
+    rules += [(3, 4, -1, 7)] * 513 + [(7, 7, 1, 9)]
+    return 3, 10, rules, [0, 3, 3, 7, 9, 2, 2]
+
+
+def schedule(basic, moments, rules, mapping):
+    levels = [-1] * moments
+    levels[:basic] = [0] * basic
+    for left, right, _, out in rules:
+        if levels[left] < 0 or levels[right] < 0 or out < basic or out in (left, right):
+            raise ValueError("AOT requires topologically ordered, nonaliasing composite rules")
+        levels[out] = max(levels[out], 1 + max(levels[left], levels[right]))
+    if any(levels[index] < 0 for index in mapping):
+        raise ValueError("Undefined scalar moment")
+    remap = {old: new for new, old in enumerate(i for i, level in enumerate(levels) if level >= 0)}
+    used = {remap[i] for left, right, _, _ in rules for i in (left, right)}
+    forward, reverse = [], []
+    reverse_position = 0
+    for level in range(1, max(levels) + 1):
+        f, r = collections.defaultdict(list), collections.defaultdict(list)
+        for left, right, coefficient, out in rules:
+            if levels[out] != level:
+                continue
+            if levels[left] >= level or levels[right] >= level:
+                raise ValueError("Rule is incompatible with the GPU level schedule")
+            left, right, out = remap[left], remap[right], remap[out]
+            f[out].append((left, right, coefficient))
+            r[left].append((out, right, coefficient))
+            r[right].append((out, left, coefficient))
+        forward.append(sorted(f.items()))
+        rows = []
+        for destination, entries in sorted(r.items()):
+            packed = []
+            for source, other, coefficient in entries:
+                packed.append((source, other, coefficient, reverse_position))
+                reverse_position += 1
+            rows.append((destination, packed))
+        reverse.append(rows)
+    return forward, reverse, used, len(remap)
+
+
+def tiles(rows, limit):
+    result, current, size = [], [], 0
+    for row in rows:
+        if current and (size + len(row[1]) > limit or len(current) >= 32):
+            result.append(current)
+            current, size = [], 0
+        current.append(row)
+        size += len(row[1])
+    if current:
+        result.append(current)
+    return result
+
+
+def analyze_graph(basic, moments, rules, mapping):
+    """Describe every dependency level; static work is not measured kernel time."""
+    forward, reverse, used, active = schedule(basic, moments, rules, mapping)
+
+    def row_stats(rows):
+        lengths = sorted(len(entries) for _, entries in rows)
+        terms = sum(lengths)
+        return {
+            "rows": len(rows),
+            "terms": terms,
+            "max_row_terms": max(lengths, default=0),
+            "mean_row_terms": terms / len(rows) if rows else 0.0,
+            "long_rows_over_128": sum(length > 128 for length in lengths),
+        }
+
+    layers = []
+    for level, (f, r) in enumerate(zip(forward, reverse), 1):
+        backward = row_stats(r)
+        layers.append(
+            {
+                "level": level,
+                "forward": row_stats(f),
+                "reverse": backward,
+                "terminal_outputs": sum(destination not in used for destination, _ in f),
+                "reverse_operand_slots": len({other for _, row in r for _, other, _, _ in row}),
+                # Include the longest serial sum as well as aggregate work.
+                # This is a portable shortlist heuristic, not a device cost model.
+                "priority_score": backward["terms"] + backward["max_row_terms"],
+            }
+        )
+    return {
+        "basic_moments": basic,
+        "active_moments": active,
+        "rules": len(rules),
+        "level_count": len(layers),
+        "layers": layers,
+        "priority_metric": "reverse terms + longest reverse row (static, not measured time)",
+        "level_numbering": "forward dependency depth, starting at 1; reverse executes descending",
+    }
+
+
+def angular_code(rows):
+    """Contract radial channels sharing a monomial before its spatial derivative.
+
+    Only indices are compiled in. Adjoint weights, radial values and geometry
+    remain runtime data. The tile bounds preserve partial basic-tile launches.
+    A separate host guard also checks nu, which need not equal angular degree
+    for every caller of the standalone API.
+    """
+    groups = collections.defaultdict(list)
+    for i, (mu, x, y, z) in enumerate(rows):
+        groups[x, y, z].append((i, mu))
+    lines = [
+        "#if defined(MTP_GPU_AOT_ANGULAR) || defined(MTP_GPU_AOT_BASIC)",
+        "inline bool angular_matches(const MTPGpuPotentialView &view) {",
+        f"  if (view.alpha_index_basic_count != {len(rows)} || !view.alpha_index_basic) return false;",
+        "  static constexpr int indices[] = {"
+        + ",".join(str(v) for row in rows for v in row)
+        + "};",
+        f"  for (int i = 0; i < {4 * len(rows)}; ++i) if (indices[i] != view.alpha_index_basic[i]) return false;",
+        f"  for (int i = 0; i < {len(rows)}; ++i) {{",
+        "    const int degree = indices[4*i+1] + indices[4*i+2] + indices[4*i+3];",
+        "    if (view.nu_arr_list && view.nu_arr_list[i] != degree) return false;",
+        "  }",
+        "  return true;",
+        "}",
+        "template <typename WorkReal>",
+        "__device__ __forceinline__ void angular_force(const WorkReal *adj, int begin, int end, const double *vm, const double *dm, const double *dp, const double *cp, const double *rv, double inv, double &fx, double &fy, double &fz) {",
+        f"  for (int group = threadIdx.y; group < {len(groups)}; group += blockDim.y) {{",
+        "    switch (group) {",
+    ]
+    for group, ((x, y, z), entries) in enumerate(groups.items()):
+        lines += [f"    case {group}: {{", "      double val = 0.0, der = 0.0;"]
+        for i, mu in entries:
+            lines += [
+                f"      if (begin <= {i} && {i} < end) {{",
+                f"        const double a = adj[{i}];",
+                f"        val += a * vm[{mu}];",
+                f"        der += a * dm[{mu}];",
+                "      }",
+            ]
+        degree = x + y + z
+        lines += [
+            f"      val *= dp[{degree}];",
+            f"      der = der * dp[{degree}] - {degree}.0 * val * inv;",
+        ]
+
+        # Omit zero powers and derivative components at generation time.
+        def monomial(exponents):
+            return (
+                " * ".join(
+                    f"cp[{3 * (power + 1) + axis}]" for axis, power in enumerate(exponents) if power
+                )
+                or "1.0"
+            )
+
+        lines.append(f"      const double common = ({monomial((x, y, z))}) * der * inv;")
+        for axis, (name, power) in enumerate(zip(("fx", "fy", "fz"), (x, y, z))):
+            lines.append(f"      {name} += common * rv[{axis}];")
+            if power:
+                exponent = [x, y, z]
+                exponent[axis] -= 1
+                lines.append(f"      {name} += {power}.0 * val * ({monomial(exponent)});")
+        lines += ["      break;", "    }"]
+    lines += ["    }", "  }", "}", "#endif"]
+    return lines, len(groups)
+
+
+def basic_layout(rows):
+    groups = collections.defaultdict(list)
+    for i, (mu, x, y, z) in enumerate(rows):
+        groups[x, y, z].append((i, mu))
+    warps = [[] for _ in range(4)]
+    for group, item in enumerate(groups.items()):
+        warps[group % 4].append(item)
+    return warps
+
+
+def basic_code(rows, radial_mode, transpose=False):
+    """Keep per-neighbor basic sums in registers, sharing radial/geometry data.
+
+    Four warps process one center. Each warp owns complete angular groups so
+    one monomial serves all radial channels. No edge or moment cache is added.
+    The fixed 32x4 layout is independent of the force-kernel layout.
+    """
+    warps = basic_layout(rows)
+    register_count = max(1, max(sum(len(e) for _, e in warp) for warp in warps))
+    supported = 0 < len(rows) <= 256 and register_count <= 64
+    lines = [
+        "#ifdef MTP_GPU_AOT_BASIC",
+        f"constexpr bool basic_supported = {str(supported).lower()};",
+    ]
+    # Bound generated register state for unusually large models; the host falls back.
+    if not supported:
+        warps = [[] for _ in range(4)]
+        register_count = 1
+    lines += [
+        "template <typename WorkReal>",
+        "__global__ void basic_moments(DevicePotential pot, const int *centers, const int *offsets, const int *neighbors, const double *vectors, const int *type, const double *x, WorkReal *moments, int n) {",
+        *(["  pot.direct_chebyshev = false;"] if radial_mode == "shared" else []),
+        "  extern __shared__ double shared[];",
+        "  const int center = blockIdx.x, lane = threadIdx.x, atom = centers[center];",
+        "  double *rb = shared, *vm = rb + 32 * pot.rb_size;",
+        "  double *dp = vm + 32 * pot.max_mu;",
+        "  double *cp = dp + 32 * pot.max_alpha_index_basic;",
+        "  double *rv = cp + 32 * pot.coord_power_count * 3;",
+        "  double *inv = rv + 32 * 3, *valid = inv + 32;",
+        f"  WorkReal acc[{register_count}] = {{}};",
+        "  const int count = offsets[center + 1] - offsets[center];",
+        "  for (int begin = 0; begin < count; begin += 32) {",
+        "    const int jj = begin + lane;",
+        "    if (threadIdx.y == 0) {",
+        "      if (jj < count) fill_pair_cache(pot, lane, center, atom, jj, offsets, neighbors, vectors, type, x, rb, nullptr, vm, nullptr, dp, cp, rv, inv, valid, false, false);",
+        "      else valid[lane] = 0.0;",
+        "    }",
+        "    __syncthreads();",
+        *(
+            [
+                "    if (radial_shape_supported && pot.rb_size == radial_size && pot.max_mu == radial_channels && !pot.pair_radial_cache) {",
+                "      if (valid[lane] != 0.0) {",
+                "        const int atj = neighbors[offsets[center] + jj];",
+                "        const int pair = pot.spmap[type[atom]] * pot.species_count + pot.spmap[type[atj]];",
+                "        for (int mu = threadIdx.y; mu < radial_channels; mu += 4) {",
+                "          const double *coeff = pot.radial_coeffs + (size_t(pair) * pot.radial_func_count + mu) * radial_size;",
+                "          double value = 0.0;",
+                "          #pragma unroll",
+                "          for (int xi = 0; xi < radial_size; ++xi) value += coeff[xi] * rb[lane * radial_size + xi];",
+                "          vm[lane * radial_channels + mu] = value;",
+                "        }",
+                "      }",
+                "    } else",
+            ]
+            if radial_mode == "shared"
+            else []
+        ),
+        "      contract_pair_radial<false>(pot, atom, jj, center, offsets, neighbors, type, valid, rb, nullptr, vm, nullptr);",
+        "    __syncthreads();",
+        "    if (valid[lane] != 0.0) {",
+        "      const double *v = vm + lane * pot.max_mu;",
+        "      const double *d = dp + lane * pot.max_alpha_index_basic;",
+        "      const double *p = cp + lane * pot.coord_power_count * 3;",
+        "      switch (threadIdx.y) {",
+    ]
+    for warp, items in enumerate(warps):
+        lines.append(f"      case {warp}: {{")
+        slot = 0
+        for (x, y, z), entries in items:
+            factors = [f"d[{x + y + z}]"] + [
+                f"p[{3 * (power + 1) + axis}]" for axis, power in enumerate((x, y, z)) if power
+            ]
+            lines += ["        {", f"          const double angular = {' * '.join(factors)};"]
+            for _, mu in entries:
+                lines.append(f"          acc[{slot}] += static_cast<WorkReal>(v[{mu}] * angular);")
+                slot += 1
+            lines.append("        }")
+        lines += ["        break;", "      }"]
+    lines += [
+        "      }",
+        "    }",
+        "    __syncthreads();",
+        "  }",
+        "  #pragma unroll",
+        f"  for (int i = 0; i < {register_count}; ++i) {{",
+        "    double sum = static_cast<double>(acc[i]);",
+        "    for (int delta = 16; delta > 0; delta /= 2)",
+        "      sum += shuffle_down_32(sum, delta);",
+        "    acc[i] = static_cast<WorkReal>(sum);",
+        "  }",
+        "  if (lane == 0) {",
+        "    switch (threadIdx.y) {",
+    ]
+    for warp, items in enumerate(warps):
+        lines.append(f"    case {warp}:")
+        slot = 0
+        for _, entries in items:
+            for i, _ in entries:
+                lines.append(
+                    f"      moments[{f'size_t({i}) * n + center' if transpose else f'size_t(center) * pot.alpha_moments_count + {i}'}] = acc[{slot}];"
+                )
+                slot += 1
+        lines.append("      break;")
+    lines += ["    }", "  }", "}", "#endif"]
+    return lines
+
+
+def reverse_policy(override, default):
+    """Resolve one reverse level without changing forward arithmetic or layout."""
+    if override is None:
+        return dict(default)
+    if not isinstance(override, dict) or set(override) - set(default):
+        raise ValueError("Reverse level must contain tile_terms, threads, accumulators or chunk")
+    result = dict(default, **override)
+    if any(type(v) is not int for v in result.values()):
+        raise ValueError("Reverse level controls must be integers")
+    if not 16 <= result["tile_terms"] <= 2048 or result["threads"] not in (64, 128, 256):
+        raise ValueError("Invalid reverse level tile or threads")
+    if result["accumulators"] not in (1, 2, 4, 8) or result["chunk"] not in (0, 32, 64, 128):
+        raise ValueError("Invalid reverse level accumulation or chunk")
+    return result
+
+
+def normalize_reverse_levels(
+    overrides, default, level_count=None, *, reverse_level2=None, reverse_level3=None
+):
+    """Canonicalize arbitrary positive level IDs and the old level-2/3 aliases."""
+    if overrides is None:
+        overrides = {}
+    if not isinstance(overrides, dict):
+        raise TypeError("reverse_levels must be an object mapping level IDs to policies")
+    result = {}
+    for key, policy in overrides.items():
+        if type(key) is int and key > 0:
+            level = key
+        elif isinstance(key, str) and key.isascii() and key.isdecimal() and str(int(key)) == key:
+            level = int(key)
+        else:
+            raise ValueError(f"Invalid reverse level ID: {key!r}")
+        if level < 1 or (level_count is not None and level > level_count):
+            raise ValueError(f"Reverse level {level} is absent from the model")
+        if str(level) in result or not isinstance(policy, dict):
+            raise ValueError(f"Duplicate level or invalid policy for reverse level {level}")
+        result[str(level)] = reverse_policy(policy, default)
+    for name, level, policy in (
+        ("reverse_level2", 2, reverse_level2),
+        ("reverse_level3", 3, reverse_level3),
+    ):
+        if policy is not None:
+            normalized = normalize_reverse_levels({str(level): policy}, default, level_count)
+            if str(level) in result and result[str(level)] != normalized[str(level)]:
+                raise ValueError(f"Conflicting {name} and reverse_levels[{level}]")
+            result.update(normalized)
+    return {key: result[key] for key in sorted(result, key=int)}
+
+
+def generate(
+    basic,
+    moments,
+    rules,
+    mapping,
+    source_hash,
+    limit=256,
+    radial_shape=(0, 0),
+    angular_rows=None,
+    threads=128,
+    reverse_accumulators=1,
+    basic_radial="inherit",
+    reverse_chunk=0,
+    mixed_overlay=False,
+    basic_transpose=False,
+    reverse_level2=None,
+    reverse_level3=None,
+    reverse_levels=None,
+):
+    if not 16 <= limit <= 2048:
+        raise ValueError("Tile term limit must be between 16 and 2048")
+    if threads not in (64, 128, 256):
+        raise ValueError("Graph threads must be 64, 128 or 256")
+    if reverse_accumulators not in (1, 2, 4, 8):
+        raise ValueError("Reverse accumulators must be 1, 2, 4 or 8")
+    if basic_radial not in ("inherit", "shared"):
+        raise ValueError("Basic radial mode must be inherit or shared")
+    if reverse_chunk not in (0, 32, 64, 128):
+        raise ValueError("Reverse chunk must be 0, 32, 64 or 128")
+    if angular_rows is not None and len(angular_rows) != basic:
+        raise ValueError("Basic/angular counts differ")
+    forward, reverse, used, active = schedule(basic, moments, rules, mapping)
+    default_reverse = {
+        "tile_terms": limit,
+        "threads": threads,
+        "accumulators": reverse_accumulators,
+        "chunk": reverse_chunk,
+    }
+    overrides = normalize_reverse_levels(
+        reverse_levels,
+        default_reverse,
+        len(reverse),
+        reverse_level2=reverse_level2,
+        reverse_level3=reverse_level3,
+    )
+    reverse_policies = {
+        level: overrides.get(str(level), dict(default_reverse))
+        for level in range(1, len(reverse) + 1)
+    }
+    defined = sorted(set(range(basic)) | {out for _, _, _, out in rules})
+    remap = {old: new for new, old in enumerate(defined)}
+    # Keep basic slots first so the pair kernels can export all basic adjoints.
+    adjoint_map = {moment: slot for slot, moment in enumerate(sorted(used | set(range(basic))))}
+    seeds = collections.defaultdict(list)
+    for scalar, moment in enumerate(mapping):
+        seeds[remap[moment]].append(scalar)
+    first_reverse = {}
+    for level, rows in enumerate(reverse, 1):
+        for destination, _ in rows:
+            first_reverse[destination] = level
+    energy_tile_size = max(32, (len(mapping) + active - 1) // active)
+    energy_tiles = (len(mapping) + energy_tile_size - 1) // energy_tile_size
+    # Retain operands first. Terminal forward values are dead after energy;
+    # their storage is then reused by reverse adjoints. Only basic pair data and
+    # energy partials need a separate buffer, with disjoint ranges through finish.
+    adjoint_count = len(adjoint_map)
+    moment_order = sorted(adjoint_map) + sorted(set(range(active)) - set(adjoint_map))
+    moment_map = {old: new for new, old in enumerate(moment_order)}
+    moment_workspace = max(active, 2 * adjoint_count)
+    adjoint_workspace = basic + energy_tiles
+    # Each center reserves an even number of float operands, so double adjoints
+    # stay aligned for odd chunk sizes too. Terminal values die before seed/reverse.
+    mixed_adjoint_offset = (adjoint_count + 1) // 2 * 2
+    mixed_moment_workspace = (
+        max(active, mixed_adjoint_offset + 2 * adjoint_count) if mixed_overlay else active
+    )
+    mixed_adjoint_workspace = (
+        adjoint_workspace if mixed_overlay else adjoint_count + adjoint_workspace
+    )
+    radial_size, radial_channels = radial_shape
+    radial_supported = 0 < radial_size <= 64 and 0 < radial_channels <= 64
+    lines = [
+        "// Generated by generate_mtp_gpu_aot.py. Model topology; do not commit.",
+        f"// Input SHA-256: {source_hash}",
+        "#pragma once",
+        "#define MTP_GPU_AOT_LAYOUT_VERSION 2",
+        "namespace GraphAot {",
+        f"constexpr bool radial_shape_supported = {str(radial_supported).lower()};",
+        f"constexpr int radial_size = {radial_size if radial_supported else 1};",
+        f"constexpr int radial_channels = {radial_channels if radial_supported else 1};",
+        f"constexpr int basic_count = {basic}, moment_count = {active};",
+        f"constexpr int adjoint_count = {adjoint_count}, adjoint_workspace = {adjoint_workspace};",
+        f"constexpr int moment_workspace = {moment_workspace};",
+        f"constexpr int mixed_moment_workspace = {mixed_moment_workspace};",
+        f"constexpr int mixed_adjoint_workspace = {mixed_adjoint_workspace};",
+        f"constexpr bool mixed_overlay = {str(mixed_overlay).lower()};",
+        f"constexpr bool basic_transpose = {str(basic_transpose).lower()};",
+        "__device__ const int scalar_moments[] = {"
+        + ",".join(str(moment_map[remap[m]]) for m in mapping or [0])
+        + "};",
+        "inline bool matches(const MTPGpuPotentialView &view) {",
+        f"  if (view.alpha_index_basic_count != {basic} || view.alpha_moments_count != {moments} ||",
+        f"      view.alpha_index_times_count != {len(rules)} || view.alpha_scalar_moments != {len(mapping)}) return false;",
+        "  static constexpr int rules[] = {",
+        *["    " + ",".join(map(str, rule)) + "," for rule in rules],
+        *(["    0,"] if not rules else []),
+        "  };",
+        "  static constexpr int mapping[] = {" + ",".join(map(str, mapping or [0])) + "};",
+        f"  for (int i = 0; i < {4 * len(rules)}; ++i) if (rules[i] != view.alpha_index_times[i]) return false;",
+        f"  for (int i = 0; i < {len(mapping)}; ++i) if (mapping[i] != view.alpha_moment_mapping[i]) return false;",
+        "  return true;",
+        "}",
+    ]
+    angular_groups = 0
+    if angular_rows:
+        angular_lines, angular_groups = angular_code(angular_rows)
+        lines.extend(angular_lines)
+        lines.extend(basic_code(angular_rows, basic_radial, basic_transpose))
+    else:
+        lines += [
+            "#if defined(MTP_GPU_AOT_ANGULAR) || defined(MTP_GPU_AOT_BASIC)",
+            '#error "Regenerate AOT header with basic indices"',
+            "#endif",
+        ]
+
+    def reverse_sum(entries, policy, initial="0.0"):
+        accumulators = min(policy["accumulators"], len(entries))
+        result = [
+            f"    double sum{i} = {initial if i == 0 else '0.0'};" for i in range(accumulators)
+        ]
+        for index, (source, other, coefficient, pos) in enumerate(entries):
+            weight = (
+                f"w[{pos}].weight"
+                if source not in used
+                else f"(a[{adjoint_map[source]} * n] * {coefficient}.0)"
+            )
+            result.append(
+                f"    sum{index % accumulators} += {weight} * m[{moment_map[other]} * n];"
+            )
+        result.append(
+            "    const double sum = " + " + ".join(f"sum{i}" for i in range(accumulators)) + ";"
+        )
+        return result
+
+    counts = {}
+    reverse_helpers = 0
+    for direction, levels in (("forward", forward), ("reverse", reverse)):
+        counts[direction] = []
+        for level, rows in enumerate(levels, 1):
+            policy = reverse_policies[level] if direction == "reverse" else default_reverse
+            chunk = policy["chunk"] if direction == "reverse" else 0
+            blocks = tiles(rows, policy["tile_terms"])
+            counts[direction].append(len(blocks))
+            for tile, block in enumerate(blocks):
+                name = f"{direction}_{level}_{tile}"
+                helpers = {}
+                if chunk:
+                    for destination, entries in block:
+                        if len(entries) <= chunk:
+                            continue
+                        helpers[destination] = []
+                        # Bound operand live ranges without an extra workspace
+                        # or kernel launch. Passing the running sum preserves
+                        # the original summation order when accumulators == 1.
+                        for start in range(0, len(entries), chunk):
+                            helper = f"{name}_row_{destination}_{start}"
+                            helpers[destination].append(helper)
+                            lines.append(
+                                f"template <typename MomentReal> __device__ __noinline__ double {helper}(const MomentReal *m, const double *a, const SpecializedReverseTerm *w, size_t n, double initial) {{"
+                            )
+                            lines.extend(
+                                reverse_sum(entries[start : start + chunk], policy, "initial")
+                            )
+                            lines += ["    return sum;", "}"]
+                            reverse_helpers += 1
+                lines += [
+                    f"template <typename MomentReal> __device__ __noinline__ void {name}(MomentReal *m, double *a, const SpecializedReverseTerm *w, const double *c, size_t n, bool prune) {{"
+                ]
+                for destination, entries in block:
+                    terminal = direction == "forward" and destination not in used
+                    lines.append("  if (!prune) {" if terminal else "  {")
+                    if direction == "forward":
+                        lines.append("    double sum = 0.0;")
+                        for left, right, coefficient in entries:
+                            lines.append(
+                                f"    sum += {coefficient}.0 * m[{moment_map[left]} * n] * m[{moment_map[right]} * n];"
+                            )
+                        lines.append(f"    m[{moment_map[destination]} * n] = sum;")
+                    else:
+                        if destination in helpers:
+                            lines.append("    double sum = 0.0;")
+                            lines.extend(
+                                f"    sum = {helper}(m, a, w, n, sum);"
+                                for helper in helpers[destination]
+                            )
+                        else:
+                            lines.extend(reverse_sum(entries, policy))
+                        slot = adjoint_map[destination]
+                        if level == first_reverse[destination]:
+                            lines.append("    double seed = 0.0;")
+                            lines.extend(
+                                f"    seed += c[{scalar}];" for scalar in seeds[destination]
+                            )
+                            lines.append(f"    a[{slot} * n] = seed + sum;")
+                        else:
+                            lines.append(f"    a[{slot} * n] += sum;")
+                    lines.append("  }")
+                lines.append("}")
+            lines += [
+                f"template <typename MomentReal> __global__ void {direction}_level_{level}(MomentReal *m, double *a, const SpecializedReverseTerm *w, const double *c, int n, bool prune) {{",
+                "  const int center = blockIdx.x * blockDim.x + threadIdx.x;",
+                "  if (center >= n) return;",
+                "  switch (blockIdx.y) {",
+                *[
+                    f"    case {tile}: {direction}_{level}_{tile}(m + center, a + center, w, c, n, prune); break;"
+                    for tile in range(len(blocks))
+                ],
+                "  }",
+                "}",
+            ]
+    # Basic moments not used by any product have no reverse row. Their direct
+    # scalar coefficient still contributes a force, including duplicate mappings.
+    seed_tiles = tiles([(m, seeds[m]) for m in range(basic) if m not in used], limit)
+    for tile, rows in enumerate(seed_tiles):
+        lines.append(
+            f"__device__ __noinline__ void seed_{tile}(double *a, const double *c, size_t n) {{"
+        )
+        for moment, scalars in rows:
+            lines.append("  {")
+            lines.append("    double sum = 0.0;")
+            lines.extend(f"    sum += c[{scalar}];" for scalar in scalars)
+            lines.append(f"    a[{moment} * n] = sum;")
+            lines.append("  }")
+        lines.append("}")
+    lines += [
+        "__global__ void seed(double *a, const double *c, int n) {",
+        "  const int center = blockIdx.x * blockDim.x + threadIdx.x;",
+        "  if (center >= n) return;",
+        "  switch (blockIdx.y) {",
+        *[
+            f"    case {tile}: seed_{tile}(a + center, c, n); break;"
+            for tile in range(len(seed_tiles))
+        ],
+        "  }",
+        "}",
+    ]
+    lines += [
+        "template <typename MomentReal> __global__ void prepare(const MomentReal *input, MomentReal *m, int n) {",
+        "  const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;",
+        "  if (i >= size_t(n) * basic_count) return;",
+        "  const size_t moment = i / n, center = i % n;",
+        "  m[i] = input[center * basic_count + moment];",
+        "}",
+        "template <typename MomentReal> __global__ void energy_partial(DevicePotential pot, const MomentReal *m, double *partials, int n) {",
+        "  const int center = blockIdx.x * blockDim.x + threadIdx.x;",
+        "  if (center >= n) return;",
+        "  double energy = 0.0;",
+        f"  const int begin = blockIdx.y * {energy_tile_size};",
+        f"  for (int s = begin; s < begin + {energy_tile_size} && s < pot.alpha_scalar_moments; ++s)",
+        "    energy += pot.moment_coeffs[s] * m[size_t(scalar_moments[s]) * n + center];",
+        "  partials[size_t(blockIdx.y) * n + center] = energy;",
+        "}",
+        "__global__ void finish(DevicePotential pot, const int *centers, const int *type, const double *a, double *output, const double *partials, int n, double *sites, double *total) {",
+        "  const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;",
+        "  if (i >= size_t(n) * basic_count) return;",
+        "  const size_t moment = i / n, center = i % n;",
+        "  output[center * basic_count + moment] = a[moment * n + center];",
+        "  if (moment == 0 && (sites || total)) {",
+        "    double energy = 0.0;",
+        f"    for (int tile = 0; tile < {energy_tiles}; ++tile) energy += partials[size_t(tile) * n + center];",
+        "    const int atom = centers[center], species = pot.spmap[type[atom]];",
+        "    energy += species >= 0 ? pot.species_coeffs[species] : 0.0;",
+        "    if (sites) sites[atom] = energy;",
+        "    if (total) atomic_add_double(total, energy);",
+        "  }",
+        "}",
+        "template <typename MomentReal> inline void launch(DevicePotential pot, const int *centers, const int *type, MomentReal *m, double *scratch, int n, bool prune, double *sites, double *total, bool input_transposed = false) {",
+        "  static_assert(std::is_same_v<MomentReal, float> || std::is_same_v<MomentReal, double>);",
+        "  if (!input_transposed) prepare<<<(size_t(n) * basic_count + 255) / 256, 256>>>(reinterpret_cast<const MomentReal *>(scratch), m, n);",
+        "  double *a;",
+        "  if constexpr (std::is_same_v<MomentReal, double>) a = m + size_t(adjoint_count) * n;",
+        (
+            f"  else a = reinterpret_cast<double *>(m + size_t({mixed_adjoint_offset}) * n);"
+            if mixed_overlay
+            else "  else a = scratch + size_t(adjoint_workspace) * n;"
+        ),
+        "  double *partials = scratch + size_t(basic_count) * n;",
+    ]
+    for level, rows in enumerate(forward, 1):
+        if rows:
+            if not any(destination in used for destination, _ in rows):
+                lines.append("  if (!prune)")
+            lines.append(
+                f"  forward_level_{level}<<<dim3((n + {threads - 1}) / {threads}, {counts['forward'][level - 1]}), {threads}>>>(m, a, pot.specialized_reverse_entries, pot.moment_coeffs, n, prune);"
+            )
+    if energy_tiles:
+        lines += [
+            "  if (sites || total)",
+            f"    energy_partial<<<dim3((n + {threads - 1}) / {threads}, {energy_tiles}), {threads}>>>(pot, m, partials, n);",
+        ]
+    if seed_tiles:
+        lines.append(
+            f"  seed<<<dim3((n + {threads - 1}) / {threads}, {len(seed_tiles)}), {threads}>>>(a, pot.moment_coeffs, n);"
+        )
+    for level in range(len(reverse), 0, -1):
+        if reverse[level - 1]:
+            rt = reverse_policies[level]["threads"]
+            lines.append(
+                f"  reverse_level_{level}<<<dim3((n + {rt - 1}) / {rt}, {counts['reverse'][level - 1]}), {rt}>>>(m, a, pot.specialized_reverse_entries, pot.moment_coeffs, n, prune);"
+            )
+    lines += [
+        "  finish<<<(size_t(n) * basic_count + 255) / 256, 256>>>(pot, centers, type, a, scratch, partials, n, sites, total);",
+        "}",
+        "} // namespace GraphAot",
+        "",
+    ]
+    report = {
+        "source_sha256": source_hash,
+        "radial_shape": list(radial_shape),
+        "radial_shape_supported": radial_supported,
+        "basic": basic,
+        "active_moments": active,
+        "adjoint_moments": adjoint_count,
+        "adjoint_workspace": adjoint_workspace,
+        "moment_workspace": moment_workspace,
+        "workspace_doubles_per_center": moment_workspace + adjoint_workspace,
+        "mixed_moment_floats_per_center": mixed_moment_workspace,
+        "mixed_adjoint_doubles_per_center": mixed_adjoint_workspace,
+        "mixed_workspace_bytes_per_center": 4 * mixed_moment_workspace
+        + 8 * mixed_adjoint_workspace,
+        "mixed_overlay": mixed_overlay,
+        "mixed_adjoint_offset_floats_per_center": mixed_adjoint_offset,
+        "basic_transpose": basic_transpose,
+        "reverse_policies": reverse_policies,
+        "graph_analysis": analyze_graph(basic, moments, rules, mapping),
+        "rules": len(rules),
+        "levels": len(forward),
+        "tile_term_limit": limit,
+        "threads": threads,
+        "reverse_accumulators": reverse_accumulators,
+        "reverse_chunk": reverse_chunk,
+        "reverse_helpers": reverse_helpers,
+        "basic_register_supported": bool(angular_rows)
+        and basic <= 256
+        and max(sum(len(e) for _, e in warp) for warp in basic_layout(angular_rows)) <= 64,
+        "basic_radial": basic_radial,
+        "angular_groups": angular_groups,
+        "tiles": counts,
+        "seed_tiles": len(seed_tiles),
+        "energy_tiles": energy_tiles,
+    }
+    return "\n".join(lines), report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--model", type=Path)
+    source.add_argument("--test-fixture", action="store_true")
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--tile-terms", type=int, default=256)
+    parser.add_argument("--threads", type=int, choices=(64, 128, 256), default=128)
+    parser.add_argument("--reverse-accumulators", type=int, choices=(1, 2, 4, 8), default=1)
+    parser.add_argument("--basic-radial", choices=("inherit", "shared"), default="inherit")
+    parser.add_argument("--reverse-chunk", type=int, choices=(0, 32, 64, 128), default=0)
+    parser.add_argument("--mixed-overlay", action="store_true")
+    parser.add_argument("--basic-transpose", action="store_true")
+    parser.add_argument("--reverse-level2", type=json.loads)
+    parser.add_argument("--reverse-level3", type=json.loads)
+    parser.add_argument(
+        "--reverse-levels",
+        type=json.loads,
+        help='JSON level-to-policy map, e.g. {"5":{"threads":64}}',
+    )
+    args = parser.parse_args()
+    if args.test_fixture:
+        graph = test_fixture()
+        data = json.dumps(graph).encode()
+        radial_shape = (2, 2)
+        angular_rows = [(0, 1, 1, 0), (1, 1, 1, 0), (0, 0, 0, 2)]
+    else:
+        data = args.model.read_bytes()
+        model_text = data.decode("latin-1")
+        graph = graph_arrays(model_text)[:4]
+        angular_rows = basic_indices(model_text)
+        radial_shape = (
+            integer_field(model_text, "radial_basis_size"),
+            integer_field(model_text, "radial_funcs_count"),
+        )
+    code, report = generate(
+        *graph,
+        hashlib.sha256(data).hexdigest(),
+        args.tile_terms,
+        radial_shape,
+        angular_rows,
+        args.threads,
+        args.reverse_accumulators,
+        args.basic_radial,
+        args.reverse_chunk,
+        args.mixed_overlay,
+        args.basic_transpose,
+        args.reverse_level2,
+        args.reverse_level3,
+        args.reverse_levels,
+    )
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(code)
+    report["header_sha256"] = hashlib.sha256(code.encode()).hexdigest()
+    args.output.with_suffix(".json").write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps(report))
+
+
+if __name__ == "__main__":
+    main()

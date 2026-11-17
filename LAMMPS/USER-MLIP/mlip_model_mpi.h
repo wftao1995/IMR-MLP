@@ -1,6 +1,10 @@
 #pragma once
 
+#if __has_include("mlip.h")
 #include "mlip.h"
+#else
+#include "mlip-core/mlip.h"
+#endif
 #include <mpi.h>
 #include <algorithm>
 #include <cstring>
@@ -45,9 +49,10 @@ template <class Action> inline void collective_try(MPI_Comm world, Action &&acti
     throw std::runtime_error(message);
 }
 
-// Only rank zero accesses the filesystem. Broadcast the portable text prefix,
-// never object bytes containing pointers, and leave the MVS binary payload out.
-inline std::string read_model_text_mpi(MPI_Comm world, const char *filename)
+// Rank zero reads and broadcasts the model. Legacy files omit their MVS payload.
+// Family adapters can request the complete GPM container.
+inline std::string read_model_text_mpi(MPI_Comm world, const char *filename,
+                                      bool preserve_gpm = false)
 {
     int rank = 0;
     MPI_Comm_rank(world, &rank);
@@ -56,7 +61,7 @@ inline std::string read_model_text_mpi(MPI_Comm world, const char *filename)
     {
         try
         {
-            text = read_model_text(filename);
+            text = preserve_gpm ? read_model_bytes(filename) : read_model_text(filename);
         }
         catch (const std::exception &e)
         {

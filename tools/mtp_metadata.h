@@ -17,7 +17,6 @@
 
 namespace MTPMetadata
 {
-inline constexpr size_t max_bytes = 65536;
 inline bool element(const std::string &s);
 using Object = picojson::object;
 using Array = picojson::array;
@@ -139,14 +138,8 @@ struct Tag
         require(version != fields.end() && integer(version->second, "version", 1) == 1,
                 "unsupported or missing metadata version");
         require(fields.count("type") && fields.count("model"), "type and model are required");
-        require(text("type") == "MTP" || text("type") == "MTP_M" || text("type") == "MTP_LES",
-                "unknown model type");
-        const auto model = canonical_model(text("model"));
-        require(model == "linear" || model == "mtp_m_li" || model == "mtp_m_q2" ||
-                    model == "mtp_m_fs" || model == "mtp_m_n1" || model == "mtp_m_n2",
-                "unknown model");
-        require(text("type") == "MTP_M" || model == "linear",
-                "ordinary MTP cannot declare an external head");
+        text("type");
+        text("model");
         if (fields.count("elements"))
         {
             const auto names = elements();
@@ -155,7 +148,6 @@ struct Tag
             std::set<std::string> unique;
             for (const auto &name : names)
             {
-                require(element(name), "unknown element symbol");
                 require(!name.empty() && name.size() <= 3 && name[0] >= 'A' && name[0] <= 'Z' &&
                             std::all_of(name.begin() + 1, name.end(),
                                         [](char c)
@@ -173,17 +165,7 @@ struct Tag
                 integer(it->second, key, std::string(key) == "q" ? 1 : 0);
         }
         if (text("type") == "MTP_M")
-        {
             require(fields.count("q"), "MTP_M requires q");
-            const int q = integer(fields.at("q"), "q", 1);
-            require(model != "linear", "MTP_M requires an external model");
-            require(model != "mtp_m_li" || q == 1, "linear head requires q=1");
-            require((model != "mtp_m_q2" && model != "mtp_m_fs") || q == 2,
-                    "analytic head requires q=2");
-        }
-        else
-            require(!fields.count("q") && !fields.count("nn"),
-                    "ordinary MTP cannot declare an external head");
         auto nn = fields.find("nn");
         if (nn != fields.end())
         {
@@ -192,13 +174,7 @@ struct Tag
             string(v.get("activation"), "nn.activation");
             require(v.get("hidden_layers").is<Array>(), "nn.hidden_layers must be an array");
             const auto &layers = v.get("hidden_layers").get<Array>();
-            const size_t expected = model == "mtp_m_n1" ? 1 : model == "mtp_m_n2" ? 2 : 0;
-            require(layers.size() == expected && expected > 0,
-                    "nn.hidden_layers conflicts with model");
-            const auto activation = uppercase(string(v.get("activation"), "nn.activation"));
-            require(activation == "TANH" || activation == "RELU" || activation == "SIGMOID" ||
-                        activation == "LINEAR",
-                    "unknown activation");
+            require(!layers.empty(), "nn.hidden_layers must not be empty");
             for (const auto &layer : layers)
                 integer(layer, "nn.hidden_layers", 1);
         }
@@ -214,7 +190,6 @@ struct Tag
     static Tag parse(std::string source, int species_count)
     {
         Tag tag;
-        require(source.size() <= max_bytes, "tag exceeds 64 KiB");
         source = trim(source);
         if (!source.empty() && source.front() == '=')
             source = trim(source.substr(1));
@@ -365,7 +340,6 @@ struct Tag
         Tag check;
         check.fields = result;
         check.validate(species_count);
-        require(Value(result).serialize().size() <= max_bytes, "tag exceeds 64 KiB");
         return result;
     }
 };

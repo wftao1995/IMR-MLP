@@ -202,7 +202,7 @@ PotMTP_M<T>::append_species(const std::vector<int> &clone_sources,
     cutoffs = std::move(staged.cutoffs);
     cutoffsqs = std::move(staged.cutoffsqs);
     r_mins = std::move(staged.r_mins);
-    potential_tag = std::move(staged.potential_tag);
+    metadata = std::move(staged.metadata);
     moment_jacobian_coeffs = std::move(radial_jacobian);
     moment_jacobian_coeff_coord = std::move(radial_mixed);
     reg_L1_vector = std::move(l1);

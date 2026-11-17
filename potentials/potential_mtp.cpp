@@ -93,8 +93,8 @@ void PotMTP::clear_loaded_model() noexcept
     cutoffs.resize(0, 0);
     cutoffsqs.resize(0, 0);
     r_mins.resize(0, 0);
-    potential_tag.fields.clear();
-    potential_tag.legacy.clear();
+    metadata.fields.clear();
+    metadata.legacy.clear();
     lev_scalar_nodes.clear();
     lev_scalar_count.clear();
     lev_times_nodes.clear();
@@ -170,17 +170,14 @@ try
     //@ADD@
     ifs >> tmpstr;
 
-    potential_tag = {};
+    metadata = {};
     if (tmpstr == "potential_tag")
     {
         getline(ifs, tmpstr);
-        auto equals = tmpstr.find('=');
-        if (equals == std::string::npos)
-            GPERROR("Invalid potential_tag assignment");
-        potential_tag = MTPMetadata::parse_tag(tmpstr.substr(equals + 1), species_count);
+        metadata = MTPMetadata::Tag::parse(tmpstr, species_count);
         if (metadata_model_type() == "MTP")
-            MTPMetadata::require_model(potential_tag);
-        const auto declared = potential_tag.text("type");
+            MTPMetadata::require_model(metadata);
+        const auto declared = metadata.text("type");
         if (!declared.empty() && declared != "MTP" && declared != metadata_model_type())
             GPERROR("Potential tag model type conflicts with selected potential type");
         ifs >> tmpstr;
@@ -662,7 +659,7 @@ void PotMTP::write_header(std::ostream &ofs, bool include_radial_split)
     }
     ofs << "species_count = " << species_count << '\n';
     ofs << "potential_tag = "
-        << MTPMetadata::Value(potential_tag.output(model_metadata(), species_count)).serialize()
+        << MTPMetadata::Value(metadata.output(model_metadata(), species_count)).serialize()
         << '\n';
     if (radial_basis_split && include_radial_split)
     {
@@ -1304,8 +1301,8 @@ PotMTP::append_species(const std::vector<int> &clone_sources,
             GPERROR("Species clone source must be an existing species ID");
     if (!new_elements.empty() && new_elements.size() != clone_sources.size())
         GPERROR("Appended element declarations must match clone sources");
-    auto new_metadata = potential_tag;
-    auto names = potential_tag.elements();
+    auto new_metadata = metadata;
+    auto names = metadata.elements();
     if (!clone_sources.empty() && !names.empty())
     {
         if (new_elements.size() != clone_sources.size())
@@ -1429,7 +1426,7 @@ PotMTP::append_species(const std::vector<int> &clone_sources,
     cutoffs = std::move(new_cutoffs);
     cutoffsqs = std::move(new_cutoffsqs);
     r_mins = std::move(new_rmins);
-    potential_tag = std::move(new_metadata);
+    metadata = std::move(new_metadata);
     omp_buffers_list.clear();
     omp_inited = false;
     train_init();
@@ -1472,7 +1469,7 @@ void PotMTP::adjust_species(const std::vector<int> &newsp)
         MTPMetadata::Array values;
         for (const auto &name : reordered)
             values.emplace_back(name);
-        potential_tag.fields["elements"] = MTPMetadata::Value(values);
+        metadata.fields["elements"] = MTPMetadata::Value(values);
     }
     const int pair_stride = radial_func_count * rb_size;
     const int radial_coeff_size_new = sp_count_new * sp_count_new * pair_stride;
@@ -3681,7 +3678,7 @@ PotMTP::PotMTP(PotMTP &opt)
     cutoffsqs = opt.cutoffsqs;
     r_mins = opt.r_mins;
     species_count = opt.species_count;
-    potential_tag = opt.potential_tag;
+    metadata = opt.metadata;
     reg_coeff_size = opt.reg_coeff_size;
     lin_coeff_size = opt.lin_coeff_size;
     radial_coeff_size = opt.radial_coeff_size;

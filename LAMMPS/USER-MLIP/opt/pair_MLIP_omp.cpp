@@ -1,7 +1,3 @@
-// Copyright (c) 2026 IMR-MLP contributors
-// SPDX-License-Identifier: GPL-2.0-only
-// Adapted for the IMR-MLP public source layout, 2026-09-22.
-
 #include "pair_MLIP_omp.h"
 #include "mlip_opt_virial.h"
 #include <math.h>
@@ -26,40 +22,55 @@
 
 using namespace LAMMPS_NS;
 
+// void reverse_comm_callback(double *p_arr)
+// {
+//     p_pair_mlip->reverse_comm_callback(p_arr);
+// }
+
 void PairMLIPOMP::settings(int narg, char **arg)
 {
     try
     {
-        const bool options_only = narg > 0 && std::string(arg[0]) == "derivative_mode";
+        const bool options_only = narg > 0 && MLIPCore::Family::Options::keyword(arg[0]);
         if (metadata_arguments_.defer(narg, arg, options_only))
         {
             if (options_only)
-            {
-                if (narg != 2)
-                    throw std::invalid_argument("Expected derivative_mode auto|cached|recompute");
-                derivative_mode_ = MLIPCore::Cpu::derivative_mode(arg[1]);
-            }
+                family_options_.parse(narg, arg, 0, derivative_mode_);
             return;
         }
         if (strlen(arg[0]) > 999)
             throw std::invalid_argument("MLIP settings file name too long");
         int map_end = narg;
         for (int i = 1; i < narg; ++i)
-            if (std::string(arg[i]) == "derivative_mode")
+            if (MLIPCore::Family::Options::keyword(arg[i]))
             {
                 map_end = i;
-                if (i + 2 != narg)
-                    throw std::invalid_argument("Expected derivative_mode auto|cached|recompute");
-                derivative_mode_ = MLIPCore::Cpu::derivative_mode(arg[i + 1]);
                 break;
             }
+        family_options_.parse(narg, arg, map_end, derivative_mode_);
         std::string model_text;
         if (pending_restart_model_text_.empty())
-            model_text = MLIPCore::read_model_text_mpi(world, arg[0]);
+            model_text = MLIPCore::read_model_text_mpi(world, arg[0], true);
         else
             model_text.swap(pending_restart_model_text_);
-        std::istringstream header_input(model_text);
-        const auto header = MTPMetadata::read_header(header_input);
+        const bool family =
+            MLIPCore::Family::is_gpm(model_text) || family_options_.memory_budget_bytes;
+        MTPMetadata::Header header;
+        if (family)
+        {
+            MLIPCore::collective_try(world,
+                                     [&]
+                                     {
+                                         family_ = std::make_unique<MLIPCore::Family::Adapter>(
+                                             Pair::lmp, model_text);
+                                         header = family_->header();
+                                     });
+        }
+        else
+        {
+            std::istringstream header_input(model_text);
+            header = MTPMetadata::read_header(header_input);
+        }
         mtp_species_map_.assign(map_end, -1);
         metadata_arguments_.load(narg, arg, map_end, mtp_species_map_.data(),
                                  mtp_species_map_.size(), false, true, &header);
@@ -68,7 +79,7 @@ void PairMLIPOMP::settings(int narg, char **arg)
                       header.tag.fields.count("gpm_format"));
         std::istringstream body(model_text);
         std::string body_line;
-        while (std::getline(body, body_line))
+        while (!family && std::getline(body, body_line))
         {
             body_line = MTPMetadata::trim(body_line);
             if (!body_line.empty() && body_line.front() == '#')
@@ -79,7 +90,49 @@ void PairMLIPOMP::settings(int narg, char **arg)
                 mtp_m = true;
         }
         strcpy(MLIPpot_filename, arg[0]);
-        if (mtp_m)
+        if (family)
+        {
+            cutoff = family_->model().root->cutoff;
+            no_virial_fdotr_compute = 1;
+            restart_state_.filename = arg[0];
+            restart_state_.model_text = model_text;
+            restart_state_.arguments.clear();
+            for (int i = 0; i < narg; ++i)
+                restart_state_.arguments.emplace_back(arg[i]);
+            restartinfo = 1;
+            // Reuse the specialized short-range executor and its existing
+            // thread/workspace scheduling for all single-node GPM heads.
+            MLIPCore::collective_try(
+                world,
+                [&]
+                {
+                    auto leaf = family_options_.memory_budget_bytes
+                                    ? MLIPCore::Cpu::Model{}
+                                    : family_->release_short_range();
+                    if (leaf)
+                    {
+                        // Small graphs with larger thread teams retain the compact
+                        // executor; other linear heads use the measured fused loop.
+                        if ((leaf->site_model == MLIPCore::mlip::MODEL_LINEAR ||
+                             leaf->site_model == MLIPCore::mlip::MODEL_MTPM_LI) &&
+                            (leaf->alpha_moments_count > 128 || comm->nthreads <= 4) &&
+                            map_end <= MLIP_G_S &&
+                            derivative_mode_ == MLIPCore::Cpu::DerivativeMode::Auto)
+                        {
+                            std::fill_n(spmap, MLIP_G_S, -1);
+                            std::copy(mtp_species_map_.begin(), mtp_species_map_.end(), spmap);
+                            load_classic(*leaf);
+                        }
+                        else
+                        {
+                            mtp_model_ = std::move(leaf);
+                            mtp_executor_ = std::make_unique<MLIPCore::Cpu::Executor>(*mtp_model_);
+                        }
+                        family_.reset();
+                    }
+                });
+        }
+        else if (mtp_m)
         {
             MLIPCore::collective_try(
                 world,
@@ -105,8 +158,15 @@ void PairMLIPOMP::settings(int narg, char **arg)
                 throw std::invalid_argument("derivative_mode currently requires an MTP_M model");
             std::fill_n(spmap, MLIP_G_S, -1);
             std::copy(mtp_species_map_.begin(), mtp_species_map_.end(), spmap);
-            LoadPot();
+            LoadPot(model_text);
         }
+        // Classic text models use the same portable identity/options record.
+        restart_state_.filename = arg[0];
+        restart_state_.model_text = model_text;
+        restart_state_.arguments.clear();
+        for (int i = 0; i < narg; ++i)
+            restart_state_.arguments.emplace_back(arg[i]);
+        restartinfo = 1;
         metadata_arguments_.loaded = true;
     }
     catch (const std::exception &e)
@@ -181,7 +241,7 @@ void PairMLIPOMP::init_style()
     {
         error->one(FLERR, e.what());
     }
-    if (mtp_executor_)
+    if (mtp_executor_ || family_)
     {
         if (std::strcmp(update->unit_style, "metal") || domain->dimension != 3)
             error->all(FLERR, "MTP_M requires units metal and dimension 3");
@@ -227,8 +287,11 @@ void PairMLIPOMP::init_style()
     // In a half list, the I-J interaction is stored either with atom I or J
     // but not both.  See the neigh_half*cpp and neigh_full*cpp files
     // for details.
-
+    // int irequest = neighbor->request(this, instance_me);
+    // neighbor->requests[irequest]->enable_full();
     neighbor->add_request(this, NeighConst::REQ_FULL);
+    // neighbor->requests[irequest]->half = 0;
+    // neighbor->requests[irequest]->full = 1;
 }
 
 PairMLIPOMP::PairMLIPOMP(LAMMPS *lmp) : Pair(lmp), ThrOMP(lmp, THR_PAIR)
@@ -244,15 +307,14 @@ PairMLIPOMP::PairMLIPOMP(LAMMPS *lmp) : Pair(lmp), ThrOMP(lmp, THR_PAIR)
     allocated = 0;
     scaling = 1.0;
     scaling2 = 2.0;
+
+    // p_pair_mlip = this;
+    // comm_reverse = 3;
 }
 
-void PairMLIPOMP::LoadPot(void)
+void PairMLIPOMP::LoadPot(const std::string &model_text)
 {
-    std::ifstream ifs(MLIPpot_filename);
-    if (!ifs.is_open())
-    {
-        error->all(FLERR, "Cannot open potential file");
-    }
+    std::istringstream ifs(model_text);
 
     std::string tmpstr;
     char tmpline[1000];
@@ -320,8 +382,7 @@ void PairMLIPOMP::LoadPot(void)
         std::vector<MLIPCore::mlip::radial_basis_t *> bases;
         for (auto &basis : radial_bases)
             bases.push_back(&basis);
-        MLIPCore::Radial::finish_bases(MLIPCore::read_model_text(MLIPpot_filename), bases,
-                                       radial_basis_split, species_count);
+        MLIPCore::Radial::finish_bases(model_text, bases, radial_basis_split, species_count);
     }
     min_dist = radial_bases.front().min_dist;
     max_dist = cutoff;
@@ -411,6 +472,8 @@ void PairMLIPOMP::LoadPot(void)
             radial_func_max = alpha_index_basic[i].mu;
     }
 
+    // cout << radial_func_count << endl;
+
     if (radial_func_max != radial_func_count - 1)
         error->all(FLERR, "Wrong number of radial functions specified");
 
@@ -469,6 +532,114 @@ void PairMLIPOMP::LoadPot(void)
             error->all(FLERR, "Error reading .mtp file");
     }
 
+    ifs.ignore(1000, '\n');
+    // Reading linear coeffs
+    ifs >> tmpstr;
+    if (tmpstr != "species_coeffs")
+    {
+        error->all(FLERR, "species_coeffs not found");
+    }
+    else
+    {
+        ifs.ignore(4);
+
+        memory->create(specie_coeffs, species_count, "pair::specie_coeffs");
+        for (int i = 0; i < species_count; i++)
+            ifs >> specie_coeffs[i] >> foo;
+
+        ifs >> tmpstr;
+
+        if (tmpstr != "moment_coeffs")
+            error->all(FLERR, "Cannot read linear coeffs");
+
+        ifs.ignore(2);
+
+        memory->create(moment_coeffs, alpha_scalar_moments, "pair::moment_coeffs");
+
+        ifs.ignore(10, '{');
+
+        for (int i = 0; i < alpha_scalar_moments; i++)
+            ifs >> moment_coeffs[i] >> foo;
+    }
+
+    prepare_classic();
+}
+
+void PairMLIPOMP::load_classic(const MLIPCore::mlip &model)
+{
+    if (allocated)
+        deallocate();
+    mtp_workspaces_.clear();
+    mtp_executor_.reset();
+    mtp_model_.reset();
+    inited = false;
+    species_count = model.species_count;
+    radial_func_count = model.radial_func_count;
+    rb_size = model.rb_size;
+    cutoff = model.cutoff;
+    min_dist = model.min_dist;
+    max_dist = model.cutoff;
+    alpha_moments_count = model.alpha_moments_count;
+    alpha_index_basic_count = model.alpha_index_basic_count;
+    alpha_index_times_count = model.alpha_index_times_count;
+    radial_basis_split = true;
+    radial_bases.resize(model.pair_radial_basis_count);
+    for (int i = 0; i < model.pair_radial_basis_count; ++i)
+        static_cast<MLIPCore::mlip::radial_basis_t &>(radial_bases[i]) = model.pair_radial_bases[i];
+    const int radial_size = species_count * species_count * radial_func_count * rb_size;
+    memory->create(radial_coeffs, radial_size, "pair::radial_coeffs");
+    std::copy_n(model.radial_coeffs, radial_size, radial_coeffs);
+    memory->create(alpha_index_basic, alpha_index_basic_count, "pair::alpha_index_basic");
+    memory->create(nu_arr_list, alpha_index_basic_count, "pair::nu_arr_list");
+    for (int i = 0; i < alpha_index_basic_count; ++i)
+    {
+        const auto &b = model.alpha_index_basic[i];
+        alpha_index_basic[i] = {b.mu, b.b1, b.b2, b.b3};
+        nu_arr_list[i] = b.b1 + b.b2 + b.b3;
+    }
+    memory->create(alpha_index_times, alpha_index_times_count, "pair::alpha_index_times");
+    for (int i = 0; i < alpha_index_times_count; ++i)
+    {
+        const auto &b = model.alpha_index_times[i];
+        alpha_index_times[i] = {b.l1, b.l2, b.c, b.id};
+    }
+    // The classic kernel seeds each moment once; combine duplicate scalar
+    // mappings at initialization instead of losing their adjoint contributions.
+    std::vector<int> ids, index(alpha_moments_count, -1);
+    std::vector<double> coefficients;
+    for (int i = 0; i < model.alpha_scalar_moments; ++i)
+    {
+        int id = model.alpha_moment_mapping[i];
+        if (index[id] < 0)
+        {
+            index[id] = ids.size();
+            ids.push_back(id);
+            coefficients.push_back(0.);
+        }
+        coefficients[index[id]] += model.moment_coeffs[i];
+    }
+    alpha_scalar_moments = ids.size();
+    memory->create(alpha_moment_mapping, alpha_scalar_moments, "pair::alpha_moment_mapping");
+    memory->create(moment_coeffs, alpha_scalar_moments, "pair::moment_coeffs");
+    std::copy(ids.begin(), ids.end(), alpha_moment_mapping);
+    std::copy(coefficients.begin(), coefficients.end(), moment_coeffs);
+    memory->create(specie_coeffs, species_count, "pair::specie_coeffs");
+    std::copy_n(model.species_coeffs, species_count, specie_coeffs);
+    if (model.site_model == MLIPCore::mlip::MODEL_MTPM_LI)
+        for (int s = 0; s < species_count; ++s)
+            specie_coeffs[s] += model.descriptor_species_coeffs[s];
+    prepare_classic();
+}
+
+void PairMLIPOMP::prepare_classic()
+{
+    // The short-range fused kernel can use the existing thread-local f.r
+    // reduction for global virials, just like classic text models. The family
+    // loader initially disables this for models with explicit cell response.
+    no_virial_fdotr_compute = 0;
+    max_alpha_index_basic = 0;
+    max_mu = 0;
+    moment_zero_count = 0;
     std::vector<char> moment_initialized(alpha_moments_count, 0);
     std::vector<char> moment_needs_zero(alpha_moments_count, 0);
     for (int i = 0; i < alpha_index_basic_count; ++i)
@@ -530,37 +701,6 @@ void PairMLIPOMP::LoadPot(void)
     for (int i = 0, j = 0; i < alpha_moments_count; ++i)
         if (moment_needs_zero[i])
             moment_zero_ids[j++] = i;
-
-    ifs.ignore(1000, '\n');
-    // Reading linear coeffs
-    ifs >> tmpstr;
-    if (tmpstr != "species_coeffs")
-    {
-        error->all(FLERR, "species_coeffs not found");
-    }
-    else
-    {
-        ifs.ignore(4);
-
-        memory->create(specie_coeffs, species_count, "pair::specie_coeffs");
-        for (int i = 0; i < species_count; i++)
-            ifs >> specie_coeffs[i] >> foo;
-
-        ifs >> tmpstr;
-
-        if (tmpstr != "moment_coeffs")
-            error->all(FLERR, "Cannot read linear coeffs");
-
-        ifs.ignore(2);
-
-        memory->create(moment_coeffs, alpha_scalar_moments, "pair::moment_coeffs");
-
-        ifs.ignore(10, '{');
-
-        for (int i = 0; i < alpha_scalar_moments; i++)
-            ifs >> moment_coeffs[i] >> foo;
-    }
-    ifs.close();
 
     for (int i = 0; i < alpha_index_basic_count; i++)
     {
@@ -679,6 +819,11 @@ PairMLIPOMP::~PairMLIPOMP()
 void PairMLIPOMP::compute(int eflag, int vflag)
 {
     ev_init(eflag, vflag);
+    if (family_)
+    {
+        compute_family();
+        return;
+    }
     if (mtp_executor_)
     {
         compute_mtp_m(eflag, vflag);
@@ -782,6 +927,7 @@ void PairMLIPOMP::compute(int eflag, int vflag)
                     buffer.der_mu[mu] = der;
                 }
 
+#pragma omp simd
                 for (int i = 0; i < basic_count; ++i)
                 {
                     const alpha_basic_t &basic = alpha_index_basic[i];
@@ -913,15 +1059,13 @@ void PairMLIPOMP::compute_mtp_m(int eflag, int vflag)
     const bool need_energy = eflag_global || eflag_atom;
     const bool need_virial = vflag_global || vflag_atom;
     std::string failure;
+    int maximum = 0;
     try
     {
-        while (mtp_workspaces_.size() < static_cast<std::size_t>(nthreads))
-            mtp_workspaces_.push_back(std::make_unique<MLIPCore::Cpu::Workspace>(*mtp_model_));
-        int maximum = 0;
+        if (mtp_workspaces_.size() < static_cast<std::size_t>(nthreads))
+            mtp_workspaces_.resize(nthreads);
         for (int ii = 0; ii < inum; ++ii)
             maximum = std::max(maximum, list->numneigh[list->ilist[ii]]);
-        for (int tid = 0; tid < nthreads; ++tid)
-            mtp_workspaces_[tid]->reserve(*mtp_model_, maximum, derivative_mode_);
     }
     catch (const std::exception &e)
     {
@@ -938,9 +1082,15 @@ void PairMLIPOMP::compute_mtp_m(int eflag, int vflag)
         thr->timer(Timer::START);
         ev_setup_thr(eflag, vflag, nall, eatom, vatom, nullptr, thr);
         double **f = thr->get_f();
-        auto &workspace = *mtp_workspaces_[tid];
         try
         {
+            // Allocate and first-touch scratch on its owner. Separate allocator
+            // arenas avoid cache-line sharing between small head buffers.
+            auto &slot = mtp_workspaces_[tid];
+            if (!slot)
+                slot = std::make_unique<MLIPCore::Cpu::Workspace>(*mtp_model_);
+            auto &workspace = *slot;
+            workspace.reserve(*mtp_model_, maximum, derivative_mode_);
             for (int ii = first; ii < last; ++ii)
             {
                 const int i = list->ilist[ii];
@@ -988,4 +1138,45 @@ void PairMLIPOMP::compute_mtp_m(int eflag, int vflag)
 double PairMLIPOMP::init_one(int i, int j)
 {
     return cutoff;
+}
+
+void PairMLIPOMP::compute_family()
+{
+    try
+    {
+        MLIPCore::Family::Request request;
+        request.energy = eflag_global;
+        request.site_energy = eflag_atom;
+        request.virial = vflag_global;
+        request.site_virial = vflag_atom;
+        request.charges = family_->charge_requested();
+        request.latents = family_->latent_requested();
+        const auto &out = family_->compute(list, mtp_species_map_.data(), request,
+                                           comm->nthreads, derivative_mode_, family_options_);
+        if (eflag_global)
+            eng_vdwl += out.energy;
+        if (vflag_global)
+            for (int d = 0; d < 6; ++d)
+                virial[d] += out.virial[d];
+        for (int i = 0; i < atom->nlocal + atom->nghost; ++i)
+        {
+            for (int d = 0; d < 3; ++d)
+                atom->f[i][d] += out.forces[3 * i + d];
+            if (eflag_atom)
+                eatom[i] += out.site_energy[i];
+            if (vflag_atom)
+                for (int d = 0; d < 6; ++d)
+                    vatom[i][d] += out.site_virial[6 * i + d];
+        }
+    }
+    catch (const std::exception &e)
+    {
+        error->one(FLERR, e.what());
+    }
+}
+
+void *PairMLIPOMP::extract(const char *name, int &dimension)
+{
+    dimension = 0;
+    return std::strcmp(name, "mlip_standalone") == 0 ? family_.get() : nullptr;
 }

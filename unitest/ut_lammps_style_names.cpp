@@ -31,6 +31,7 @@ constexpr std::array pair_names = {
 #define COMPUTE_CLASS
 #define ComputeStyle(name, type) std::string_view{#name},
 constexpr std::array compute_names = {
+#include "LAMMPS/USER-MLIP/family/compute_mlip_standalone.h"
 #include "LAMMPS/USER-MLIP/native/compute_mlip_native.h"
 #include "LAMMPS/USER-MLIP/opt-les/compute_mlip_les_charge.h"
 #include "LAMMPS/USER-MLIP/transport/compute_mlip_heat_flux.h"
@@ -42,6 +43,7 @@ constexpr std::array compute_names = {
 #define FIX_CLASS
 #define FixStyle(name, type) std::string_view{#name},
 constexpr std::array fix_names = {
+#include "LAMMPS/USER-MLIP/fix_MLIP_precision.h"
 #include "LAMMPS/USER-MLIP/maxvol/fix_mlip_maxvol.h"
 };
 #undef FixStyle
@@ -64,10 +66,13 @@ TEST_CASE("LAMMPS registered style names retain their exact public spelling", "[
         "mlip/transport/omp"sv,
         "mlip/transport/spline"sv,
     };
-    constexpr std::array expected_computes = {"mlip/native/charge"sv, "mlip/native/latent"sv,
-                                              "mlip/les/charge"sv,    "mlip/sog/latent"sv,
-                                              "mlip/heat/flux"sv,     "mlip/heat/current"sv};
-    constexpr std::array expected_fixes = {"mlip/maxvol"sv};
+    constexpr std::array expected_computes = {
+        "mlip/standalone/charge"sv, "mlip/standalone/latent"sv,
+        "mlip/native/charge"sv,     "mlip/native/latent"sv,
+        "mlip/les/charge"sv,        "mlip/sog/latent"sv,
+        "mlip/heat/flux"sv,         "mlip/heat/current"sv,
+    };
+    constexpr std::array expected_fixes = {"mlip/precision/guard"sv, "mlip/maxvol"sv};
     CHECK(pair_names == expected_pairs);
     CHECK(compute_names == expected_computes);
     CHECK(fix_names == expected_fixes);

@@ -22,8 +22,8 @@ void validate_fixed_core(AnyPotential &residual, AnyPotential &core)
         GPERROR("Fixed core must be initialized with the same species count");
     if (typeid(core) == typeid(PotMTP))
     {
-        const auto left = static_cast<PotMTP &>(residual).potential_tag.elements();
-        const auto right = static_cast<PotMTP &>(core).potential_tag.elements();
+        const auto left = static_cast<PotMTP &>(residual).metadata.elements();
+        const auto right = static_cast<PotMTP &>(core).metadata.elements();
         if (!left.empty() && !right.empty() && left != right)
             GPERROR("Fixed core and residual element mappings differ");
     }

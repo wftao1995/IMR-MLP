@@ -1,13 +1,14 @@
-// Copyright (c) 2026 IMR-MLP contributors
-// SPDX-License-Identifier: GPL-2.0-only
-// Adapted for the IMR-MLP public source layout, 2026-09-22.
-
 #include "gpu-direct/gpu_mpi.h"
 #include "pair_MLIP_gpu_direct.h"
+#include "fix_MLIP_precision.h"
+#include "model/family_model.h"
 #include "mlip_model_mpi.h"
 #include "mlip_restart.h"
 
 #include <cstring>
+#include <cstdint>
+#include <cmath>
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 #include <sstream>
@@ -19,10 +20,14 @@
 #include "error.h"
 #include "force.h"
 #include "memory.h"
+#include "modify.h"
 #include "mpi.h"
 #include "neigh_list.h"
 #include "neigh_request.h"
 #include "neighbor.h"
+#include "npair.h"
+#include "nbin.h"
+#include "nstencil.h"
 #include "update.h"
 #include "utils.h"
 
@@ -35,13 +40,13 @@ bool is_option_key(const char *arg)
 {
     return std::strcmp(arg, "device") == 0 || std::strcmp(arg, "precision") == 0 ||
            std::strcmp(arg, "force_kernel") == 0 || std::strcmp(arg, "deterministic") == 0 ||
-           std::strcmp(arg, "basic_tile") == 0 || std::strcmp(arg, "neighbor_lanes") == 0 ||
-           std::strcmp(arg, "basic_lanes") == 0 || std::strcmp(arg, "propagate_threads") == 0 ||
-           std::strcmp(arg, "block_neigh") == 0 || std::strcmp(arg, "block_basic") == 0 ||
-           std::strcmp(arg, "block_times") == 0 || std::strcmp(arg, "gpu_id") == 0 ||
-           std::strcmp(arg, "centers_per_chunk") == 0 ||
-           std::strcmp(arg, "memory_budget_mib") == 0 || std::strcmp(arg, "chunk_size") == 0 ||
-           std::strcmp(arg, "chunck_size") == 0;
+           std::strcmp(arg, "model_specialization") == 0 || std::strcmp(arg, "basic_tile") == 0 ||
+           std::strcmp(arg, "neighbor_lanes") == 0 || std::strcmp(arg, "basic_lanes") == 0 ||
+           std::strcmp(arg, "propagate_threads") == 0 || std::strcmp(arg, "block_neigh") == 0 ||
+           std::strcmp(arg, "block_basic") == 0 || std::strcmp(arg, "block_times") == 0 ||
+           std::strcmp(arg, "gpu_id") == 0 || std::strcmp(arg, "centers_per_chunk") == 0 ||
+           std::strcmp(arg, "memory_budget_mib") == 0 ||
+           std::strcmp(arg, "chunk_size") == 0 || std::strcmp(arg, "chunck_size") == 0;
 }
 
 } // namespace
@@ -61,6 +66,7 @@ PairMLIPGpuDirect::~PairMLIPGpuDirect()
     {
         return;
     }
+    precision_guard(false);
     if (allocated)
     {
         deallocate();
@@ -70,6 +76,7 @@ PairMLIPGpuDirect::~PairMLIPGpuDirect()
 
 void PairMLIPGpuDirect::destroy_core()
 {
+    family_.reset();
     if (p_cpu_buffers != nullptr)
     {
         MLIPCore::destroy_mlip_buffer(p_cpu_buffers);
@@ -110,24 +117,44 @@ void PairMLIPGpuDirect::settings(int narg, char **arg)
     gpu_precision = MLIPCore::GpuDirect::MTPGpuPrecision::FP64;
     force_kernel = MLIPCore::GpuDirect::MTPGpuForceKernel::Auto;
     deterministic_reduction = false;
+    specialize_model = false;
     centers_per_chunk = 0;
     memory_budget_bytes = 0;
 
     std::string model_text;
+    MLIPCore::Family::Model family_model;
     int iarg = 1;
     while (iarg < narg && !is_option_key(arg[iarg]))
         ++iarg;
     try
     {
         if (pending_restart_model_text_.empty())
-            model_text = MLIPCore::read_model_text_mpi(world, arg[0]);
+            model_text = MLIPCore::read_model_text_mpi(world, arg[0], true);
         else
         {
             model_text = std::move(pending_restart_model_text_);
             pending_restart_model_text_.clear();
         }
-        std::istringstream header_input(model_text);
-        const auto header = MTPMetadata::read_header(header_input);
+        MTPMetadata::Header header;
+        if (MLIPCore::Family::is_gpm(model_text))
+        {
+            MLIPCore::collective_try(world,
+                                     [&]
+                                     {
+                                         family_model = MLIPCore::Family::load(model_text);
+                                     });
+            header.species_count = family_model.root->species_count;
+            bool named = family_model.elements.size() == std::size_t(header.species_count);
+            for (const auto &name : family_model.elements)
+                named = named && !name.empty();
+            if (named)
+                header.tag.set_elements(family_model.elements, header.species_count);
+        }
+        else
+        {
+            std::istringstream header_input(model_text);
+            header = MTPMetadata::read_header(header_input);
+        }
         spmap.assign(static_cast<std::size_t>(iarg), -1);
         metadata_arguments_.load(narg, arg, iarg, spmap.data(), spmap.size(), false, true, &header);
     }
@@ -166,8 +193,9 @@ void PairMLIPGpuDirect::settings(int narg, char **arg)
         {
             if (!MLIPCore::GpuDirect::parse_precision(arg[iarg], &gpu_precision))
             {
-                error->all(FLERR,
-                           "mlip/gpudirect precision must be fp64, mixed, or mixed-aggressive");
+                error->all(
+                    FLERR,
+                    "mlip/gpudirect precision must be fp64, mixed, mixed-aggressive, mixed-compute, or fp32");
             }
         }
         else if (std::strcmp(key, "force_kernel") == 0)
@@ -178,6 +206,15 @@ void PairMLIPGpuDirect::settings(int narg, char **arg)
                     FLERR,
                     "mlip/gpudirect force_kernel must be auto, basic-tile, or center-neighbors");
             }
+        }
+        else if (std::strcmp(key, "model_specialization") == 0)
+        {
+            if (std::strcmp(arg[iarg], "yes") == 0)
+                specialize_model = true;
+            else if (std::strcmp(arg[iarg], "no") == 0)
+                specialize_model = false;
+            else
+                error->all(FLERR, "mlip/gpudirect model_specialization must be yes or no");
         }
         else if (std::strcmp(key, "deterministic") == 0)
         {
@@ -277,6 +314,8 @@ void PairMLIPGpuDirect::settings(int narg, char **arg)
     {
         error->all(FLERR, "mlip/gpudirect deterministic yes requires a GPU device");
     }
+    if (!use_gpu && specialize_model)
+        error->all(FLERR, "mlip/gpudirect model_specialization requires a GPU device");
     if (!use_gpu && force_kernel != MLIPCore::GpuDirect::MTPGpuForceKernel::Auto)
     {
         error->all(FLERR, "mlip/gpudirect force_kernel tuning requires a GPU device");
@@ -290,21 +329,45 @@ void PairMLIPGpuDirect::settings(int narg, char **arg)
     std::strcpy(MLIPpot_filename, arg[0]);
     try
     {
-        MLIPCore::collective_try(world,
-                                 [&]
-                                 {
-                                     p_mlip = MLIPCore::setup_from_text(model_text, spmap.data(),
-                                                                        &cutoff, spmap.size());
-                                     if (!use_gpu)
-                                         p_cpu_buffers = MLIPCore::create_mlip_buffer(p_mlip);
-                                 });
+        MLIPCore::collective_try(
+            world,
+            [&]
+            {
+                if (family_model.root)
+                {
+                    cutoff = family_model.root->cutoff;
+                    if (!family_model.root->mtp || family_model.root->long_range.kernel !=
+                                                       MLIPCore::Family::LongRange::Kernel::None)
+                        family_ = std::make_unique<MLIPCore::Family::Adapter>(
+                            lmp, std::move(family_model));
+                    else
+                    {
+                        p_mlip = family_model.root->mtp.release();
+                        p_mlip->type_mapping = spmap;
+                    }
+                }
+                else
+                    p_mlip =
+                        MLIPCore::setup_from_text(model_text, spmap.data(), &cutoff, spmap.size());
+                if (!use_gpu && !family_)
+                    p_cpu_buffers = MLIPCore::create_mlip_buffer(p_mlip);
+            });
     }
     catch (const std::exception &e)
     {
         error->all(FLERR, e.what());
     }
-    no_virial_fdotr_compute = use_gpu ? 1 : 0;
-    if (!use_gpu && p_mlip->site_model != MLIPCore::mlip::MODEL_LINEAR)
+    if (family_ && specialize_model)
+        error->all(FLERR, "mlip/gpudirect model_specialization requires an individual MTP");
+    if (family_ && gpu_precision != MLIPCore::GpuDirect::MTPGpuPrecision::FP64 &&
+        deterministic_reduction)
+        error->all(
+            FLERR,
+            "deterministic reduced precision is supported for individual short-range heads only");
+    if (family_ && gpu_precision == MLIPCore::GpuDirect::MTPGpuPrecision::MixedAggressive)
+        error->all(FLERR, "mixed-aggressive supports classic MTP only");
+    no_virial_fdotr_compute = use_gpu || family_ ? 1 : 0;
+    if (!use_gpu && !family_ && p_mlip->site_model != MLIPCore::mlip::MODEL_LINEAR)
     {
         error->all(FLERR, "mlip/gpudirect nonlinear MTP-M models require a GPU device");
     }
@@ -317,7 +380,8 @@ void PairMLIPGpuDirect::settings(int narg, char **arg)
                 world,
                 [&]
                 {
-                    p_gpu = new MLIPCore::GpuDirect::MTPGpuDirect();
+                    if (!family_)
+                        p_gpu = new MLIPCore::GpuDirect::MTPGpuDirect();
                     int device_count = 0;
                     if (!MLIPCore::GpuDirect::MTPGpuDirect::available_device_count(&device_count,
                                                                                    &gpu_error) ||
@@ -347,11 +411,28 @@ void PairMLIPGpuDirect::settings(int narg, char **arg)
                 world,
                 [&]
                 {
+                    if (family_)
+                    {
+                        MLIPCore::Family::GpuOptions options;
+                        options.precision = gpu_precision;
+                        options.device = selected_gpu_id;
+                        options.centers_per_chunk = centers_per_chunk;
+                        options.memory_budget_bytes = memory_budget_bytes;
+                        options.force_kernel = force_kernel;
+                        options.deterministic = deterministic_reduction;
+                        options.basic_tile = basic_tile;
+                        options.neighbor_lanes = neighbor_lanes;
+                        options.basic_lanes = basic_lanes;
+                        options.propagate_threads = propagate_threads;
+                        family_->gpu_options(options);
+                        return;
+                    }
                     if (!p_gpu->set_device(selected_gpu_id, &gpu_error))
                         throw std::runtime_error(gpu_error);
                     MLIPCore::GpuDirect::MTPGpuInitializationOptions options;
                     options.precision = gpu_precision;
                     options.memory_budget_bytes = memory_budget_bytes;
+                    options.specialize_model = specialize_model;
                     if (!p_gpu->initialize_from_mlip(*p_mlip, options, &gpu_error))
                         throw std::runtime_error(gpu_error);
                 });
@@ -363,6 +444,15 @@ void PairMLIPGpuDirect::settings(int narg, char **arg)
         gpu_initialized = true;
         if (comm->me == 0)
         {
+            const auto mode = MLIPCore::GpuDirect::precision_name(gpu_precision);
+            const auto policy = MLIPCore::GpuDirect::precision_description(gpu_precision);
+            if (screen)
+                fprintf(screen, "mlip/gpudirect precision=%s %s\n", mode, policy);
+            if (logfile)
+                fprintf(logfile, "mlip/gpudirect precision=%s %s\n", mode, policy);
+        }
+        if (comm->me == 0 && !family_)
+        {
             const auto stats = p_gpu->potential_stats();
             std::ostringstream message;
             message << "mlip/gpudirect " << MLIPCore::GpuDirect::MTPGpuDirect::backend_name()
@@ -373,7 +463,8 @@ void PairMLIPGpuDirect::settings(int narg, char **arg)
                     << ", resident potential bytes " << stats.potential_bytes
                     << ", deterministic reduction " << (deterministic_reduction ? "yes" : "no")
                     << ", force kernel " << MLIPCore::GpuDirect::force_kernel_name(force_kernel)
-                    << "\n";
+                    << ", folded reverse entries " << stats.folded_reverse_entries
+                    << ", AOT graph matched " << (stats.aot_graph_matched ? "yes" : "no") << "\n";
             utils::logmesg(lmp, message.str());
         }
     }
@@ -458,7 +549,7 @@ void PairMLIPGpuDirect::init_style()
     {
         error->all(FLERR, "Pair style mlip/gpudirect requires Newton pair on");
     }
-    if (p_mlip == nullptr)
+    if (p_mlip == nullptr && !family_)
     {
         error->all(FLERR, "Pair style mlip/gpudirect potential is not initialized");
     }
@@ -468,7 +559,7 @@ void PairMLIPGpuDirect::init_style()
     }
     if (static_cast<std::size_t>(atom->ntypes) >= spmap.size())
         error->all(FLERR, "mlip/gpudirect is missing atom type mappings");
-    if (p_mlip->site_model != MLIPCore::mlip::MODEL_LINEAR)
+    if (family_ || p_mlip->site_model != MLIPCore::mlip::MODEL_LINEAR)
     {
         if (domain->dimension != 3)
             error->all(FLERR, "MTP_M requires dimension 3");
@@ -488,7 +579,8 @@ void PairMLIPGpuDirect::init_style()
     }
     for (int type = 1; type <= atom->ntypes; ++type)
     {
-        if (spmap[type] < 0 || spmap[type] >= p_mlip->species_count)
+        if (spmap[type] < 0 ||
+            spmap[type] >= (family_ ? family_->model().root->species_count : p_mlip->species_count))
         {
             error->all(FLERR, "mlip/gpudirect is missing a valid species mapping");
         }
@@ -498,7 +590,12 @@ void PairMLIPGpuDirect::init_style()
         allocate();
     }
 
-    cutoffsq = cutoff * cutoff;
+    neighbor_cutoff = cutoff;
+    const bool fp32 = gpu_precision == MLIPCore::GpuDirect::MTPGpuPrecision::FP32;
+    if (fp32)
+        refresh_fp32_envelope(true);
+    precision_guard(fp32);
+    cutoffsq = neighbor_cutoff * neighbor_cutoff;
     const int n = atom->ntypes;
     for (int i = 1; i <= n; ++i)
     {
@@ -540,6 +637,7 @@ void PairMLIPGpuDirect::deallocate()
 void PairMLIPGpuDirect::compute(int eflag, int vflag)
 try
 {
+    check_fp32_geometry();
     if (eflag || vflag)
     {
         ev_setup(eflag, vflag);
@@ -549,6 +647,11 @@ try
         eflag = vflag = eflag_global = eflag_atom = vflag_global = vflag_atom = vflag_fdotr = 0;
     }
 
+    if (family_)
+    {
+        compute_family();
+        return;
+    }
     double en = 0.0;
     double direct_virial[6] = {};
     double *p_site_en = nullptr;
@@ -589,6 +692,7 @@ try
         req.site_virial = p_site_virial;
         req.global_virial = vflag_global ? direct_virial : nullptr;
         req.inference_only = true;
+        req.discard_terminal_moments = true;
         req.centers_per_chunk = centers_per_chunk;
         req.memory_budget_bytes = memory_budget_bytes;
         req.neighbor_index_mask = NEIGHMASK;
@@ -621,16 +725,23 @@ try
                         << ", adjoint " << stats.adjoint_workspace_bytes << ", input "
                         << stats.input_bytes << ", output " << stats.output_bytes << ", topology "
                         << stats.topology_bytes << ", neural cache " << stats.neural_cache_bytes
-                        << ", conversion " << stats.conversion_buffer_bytes
-                        << "; uploads: topology " << runtime.topology_uploads << "/"
-                        << runtime.topology_upload_bytes << " bytes, types " << runtime.type_uploads
-                        << "/" << runtime.type_upload_bytes << " bytes, coordinates "
+                        << ", conversion " << stats.conversion_buffer_bytes << ", parameter copies "
+                        << stats.parameter_copy_bytes << "; uploads: topology "
+                        << runtime.topology_uploads << "/" << runtime.topology_upload_bytes
+                        << " bytes, types " << runtime.type_uploads << "/"
+                        << runtime.type_upload_bytes << " bytes, coordinates "
                         << runtime.coordinate_uploads << "/" << runtime.coordinate_upload_bytes
                         << " bytes; force launches: basic-tile "
                         << runtime.basic_tile_force_launches << ", center-neighbors "
                         << runtime.center_neighbors_force_launches << "; centers/chunk "
                         << runtime.last_centers_per_chunk << ", chunks " << runtime.last_chunk_count
-                        << ", output bytes " << runtime.output_download_bytes << "\n";
+                        << ", output bytes " << runtime.output_download_bytes
+                        << "; AOT launches: graph " << runtime.aot_graph_launches << ", angular "
+                        << runtime.angular_force_launches << ", warp "
+                        << runtime.aot_warp_force_launches << ", basic "
+                        << runtime.aot_basic_launches << ", transposed "
+                        << runtime.aot_transpose_launches << ", overlay "
+                        << runtime.aot_overlay_launches << "\n";
                 utils::logmesg(lmp, message.str());
             }
         }
@@ -657,5 +768,173 @@ catch (const std::exception &e)
 
 double PairMLIPGpuDirect::init_one(int, int)
 {
-    return cutoff;
+    return neighbor_cutoff > 0 ? neighbor_cutoff : cutoff;
+}
+
+void PairMLIPGpuDirect::check_fp32_geometry()
+{
+    if (gpu_precision != MLIPCore::GpuDirect::MTPGpuPrecision::FP32)
+        return;
+    int invalid = 0;
+    for (int i = 0; i < atom->nlocal + atom->nghost; ++i)
+        for (int d = 0; d < 3; ++d)
+            invalid |=
+                !std::isfinite(atom->x[i][d]) || std::abs(atom->x[i][d]) > fp32_coordinate_envelope;
+    int any = 0;
+    MPI_Allreduce(&invalid, &any, 1, MPI_INT, MPI_MAX, world);
+    if (any)
+        error->all(
+            FLERR,
+            "FP32 coordinates exceeded the neighbor coverage envelope; reinitialize the pair and rebuild neighbors or use mixed-compute");
+}
+
+void PairMLIPGpuDirect::precision_guard(bool enable)
+{
+    if (!enable)
+    {
+        if (!precision_guard_id.empty() && modify && modify->get_fix_by_id(precision_guard_id))
+            modify->delete_fix(precision_guard_id);
+        precision_guard_id.clear();
+        return;
+    }
+    if (precision_guard_id.empty())
+        precision_guard_id =
+            "mlip_precision_" + std::to_string(reinterpret_cast<std::uintptr_t>(this));
+    auto *fix = modify->get_fix_by_id(precision_guard_id);
+    if (!fix)
+        fix = modify->add_fix(precision_guard_id + " all mlip/precision/guard");
+    static_cast<FixMLIPPrecision *>(fix)->owner = this;
+}
+
+bool PairMLIPGpuDirect::refresh_fp32_envelope(bool initial)
+{
+    if (gpu_precision != MLIPCore::GpuDirect::MTPGpuPrecision::FP32)
+        return false;
+    double bound = 1.;
+    // Use current box parameters: triclinic bounding arrays can still describe
+    // the preceding step before Domain::reset_box(), and are unset for orthogonal boxes.
+    for (int corner = 0; corner < 8; ++corner)
+    {
+        const int x = corner & 1, y = (corner >> 1) & 1, z = (corner >> 2) & 1;
+        const double c[] = {domain->boxlo[0] + x * (domain->boxhi[0] - domain->boxlo[0]) +
+                                (domain->triclinic ? y * domain->xy + z * domain->xz : 0.),
+                            domain->boxlo[1] + y * (domain->boxhi[1] - domain->boxlo[1]) +
+                                (domain->triclinic ? z * domain->yz : 0.),
+                            domain->boxlo[2] + z * (domain->boxhi[2] - domain->boxlo[2])};
+        for (double v : c)
+            bound = std::isfinite(v) ? std::max(bound, std::abs(v))
+                                     : std::numeric_limits<double>::infinity();
+    }
+    for (int i = 0; i < atom->nlocal; ++i)
+        for (int d = 0; d < 3; ++d)
+        {
+            const double v = atom->x[i][d];
+            bound = std::isfinite(v) ? std::max(bound, std::abs(v))
+                                     : std::numeric_limits<double>::infinity();
+        }
+    double global = 0.;
+    MPI_Allreduce(&bound, &global, 1, MPI_DOUBLE, MPI_MAX, world);
+    global += 2 * cutoff + neighbor->skin;
+    if (!std::isfinite(global))
+        error->all(FLERR, "FP32 coordinate/cutoff envelope is not representable");
+    if (!initial && global <= .5 * fp32_coordinate_envelope)
+        return false;
+    int exponent = 0;
+    std::frexp(global, &exponent);
+    const double envelope = std::ldexp(1., exponent + 1);
+    const double expanded = std::nextafter(cutoff + 128 * std::numeric_limits<float>::epsilon() *
+                                                        std::max(cutoff, envelope),
+                                           std::numeric_limits<double>::infinity());
+    if (!std::isfinite(float(envelope)) || !std::isfinite(float(expanded * expanded)))
+        error->all(FLERR, "FP32 coordinate/cutoff envelope is not representable");
+    if (!initial && (force->pair != this ||
+                     (neighbor->style != Neighbor::NSQ && neighbor->style != Neighbor::BIN)))
+        error->all(
+            FLERR,
+            "FP32 dynamic neighbor coverage requires a direct pair and nsq or bin neighbors; reinitialize before this coordinate change");
+    fp32_coordinate_envelope = envelope;
+    neighbor_cutoff = expanded;
+    cutoffsq = expanded * expanded;
+    if (initial)
+        return true;
+    cutforce = expanded;
+    const double search = expanded + neighbor->skin, square = search * search;
+    neighbor->cutneighmin = neighbor->cutneighmax = search;
+    neighbor->cutneighmaxsq = square;
+    for (int i = 1; i <= atom->ntypes; ++i)
+    {
+        neighbor->cuttype[i] = search;
+        neighbor->cuttypesq[i] = square;
+        for (int j = 1; j <= atom->ntypes; ++j)
+        {
+            cutsq[i][j] = cutoffsq;
+            neighbor->cutneighsq[i][j] = square;
+            neighbor->cutneighghostsq[i][j] = square;
+        }
+    }
+    // Public NPair/NBin/NStencil refresh hooks update their cached cutoff data.
+    // The fix refreshes communication before exchange and bins before building.
+    for (int i = 0; i < neighbor->nlist; ++i)
+        if (auto *pair = neighbor->lists[i]->np)
+        {
+            pair->copy_neighbor_info();
+            if (pair->nb)
+                pair->nb->copy_neighbor_info();
+            if (pair->ns)
+                pair->ns->copy_neighbor_info();
+        }
+    if (comm->me == 0)
+        utils::logmesg(lmp,
+                       "mlip/gpudirect: expanded FP32 coverage envelope; rebuilding neighbors\n");
+    return true;
+}
+
+void PairMLIPGpuDirect::compute_family()
+{
+    MLIPCore::Family::Request request;
+    request.energy = eflag_global;
+    request.site_energy = eflag_atom;
+    request.virial = vflag_global;
+    request.site_virial = vflag_atom;
+    request.charges = family_->charge_requested();
+    request.latents = family_->latent_requested();
+    const auto &out = family_->compute(list, spmap.data(), request, 1,
+                                       MLIPCore::Cpu::DerivativeMode::Auto, {});
+    if (use_gpu && !gpu_stats_logged)
+    {
+        gpu_stats_logged = true;
+        if (comm->me == 0)
+        {
+            const auto m = family_->gpu_memory_stats();
+            std::ostringstream message;
+            message << "mlip/gpudirect family GPU bytes: total " << m.total << ", parameters "
+                    << m.parameters << ", parameter copies " << m.parameter_copies << ", moment "
+                    << m.moments << ", adjoint " << m.adjoints << ", neural cache " << m.caches
+                    << ", geometry " << m.geometry << ", topology " << m.topology
+                    << ", output/conversion " << m.outputs << ", composite " << m.composite
+                    << ", long-range " << m.long_range << "\n";
+            utils::logmesg(lmp, message.str());
+        }
+    }
+    if (eflag_global)
+        eng_vdwl += out.energy;
+    if (vflag_global)
+        for (int d = 0; d < 6; ++d)
+            virial[d] += out.virial[d];
+    for (int i = 0; i < atom->nlocal + atom->nghost; ++i)
+    {
+        for (int d = 0; d < 3; ++d)
+            atom->f[i][d] += out.forces[3 * i + d];
+        if (eflag_atom)
+            eatom[i] += out.site_energy[i];
+        if (vflag_atom)
+            for (int d = 0; d < 6; ++d)
+                vatom[i][d] += out.site_virial[6 * i + d];
+    }
+}
+
+void *PairMLIPGpuDirect::extract(const char *name, int &dimension)
+{
+    dimension = 0;
+    return std::strcmp(name, "mlip_standalone") == 0 ? family_.get() : nullptr;
 }

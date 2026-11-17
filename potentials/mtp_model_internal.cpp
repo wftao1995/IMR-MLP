@@ -48,7 +48,7 @@ std::map<int, std::string> model_element_map(AnyPotential &model)
                 elements[i] = names[i];
     };
     if (auto *mtp = dynamic_cast<PotMTP *>(&model))
-        named(mtp->potential_tag.elements());
+        named(mtp->metadata.elements());
     else if (auto *eam = dynamic_cast<PotentialEAMPoly *>(&model))
         named(eam->element_names());
     for (const auto &[role, child] : model_children(model))
@@ -137,7 +137,7 @@ template <class T> std::unique_ptr<PotMTP> copy_head(PotMTP_M<T> &model, bool sh
         result->reg_coeff_size -= result->les_head_count();
         result->lr_les = result->req_les = result->req_sog = false;
         result->les_coeffs = result->les_species = result->les_moment = nullptr;
-        result->potential_tag.fields.erase("long_range");
+        result->metadata.fields.erase("long_range");
     }
     return result;
 }
@@ -153,8 +153,8 @@ std::unique_ptr<PotMTP> copy_mtp(PotMTP &model, bool short_range_only)
         if (short_range_only)
         {
             result = std::make_unique<PotMTP>(model);
-            result->potential_tag.fields.erase("long_range");
-            result->potential_tag.fields["type"] = MTPMetadata::Value("MTP");
+            result->metadata.fields.erase("long_range");
+            result->metadata.fields["type"] = MTPMetadata::Value("MTP");
         }
         else
             result = std::make_unique<PotMTP_LES>(*les);

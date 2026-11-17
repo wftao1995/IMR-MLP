@@ -117,11 +117,11 @@ void PairMLIPTransportSpline::load_potential()
     }
 
     ifs >> tmpstr;
-
+    // printf("DEBUG: %s\n", tmpstr.c_str());
     // TODO: read on rank 0, calculate spline coeffs, then bcast to other cores
     if (tmpstr == "radial_splines")
     {
-
+        // printf("HERE\n");
         ifs >> spline_points_ >> spline_delta_ >> radial_func_count;
         if (spline_points_ < 2 || spline_delta_ <= 0.0)
             error->all(FLERR, "Invalid radial spline grid in MTP file");
@@ -131,6 +131,7 @@ void PairMLIPTransportSpline::load_potential()
         for (int t = 0; t < spline_points_; ++t)
         {
             ifs >> spline_radii_[t];
+            // printf("R: %f\n", spline_radii_[t]);
         }
         memory->create(spline_values, species_count, species_count, radial_func_count,
                        spline_points_, "pair:spline_values");
@@ -149,6 +150,7 @@ void PairMLIPTransportSpline::load_potential()
                     for (int i = 0; i < spline_points_; ++i)
                     {
                         ifs >> spline_values[itp][jtp][muc][i];
+                        // printf("%d %d %d\n", jtp);
                     }
                 }
             }
@@ -167,9 +169,9 @@ void PairMLIPTransportSpline::load_potential()
                 }
             }
         }
-
+        // printf("D1: %s\n", tmpstr.c_str());
         ifs >> tmpstr;
-
+        // printf("D2: %s\n", tmpstr.c_str());
         memory->destroy(spline_values);
     }
     else
@@ -219,6 +221,8 @@ void PairMLIPTransportSpline::load_potential()
         if (alpha_index_basic[i].mu > radial_func_max)
             radial_func_max = alpha_index_basic[i].mu;
     }
+
+    // cout << radial_func_count << endl;
 
     if (radial_func_max != radial_func_count - 1)
         error->all(FLERR, "Wrong number of radial functions specified");

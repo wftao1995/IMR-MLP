@@ -9,14 +9,16 @@ installation is required. CMake 3.22+ is required. MKL,
 Python and the training library are not deployment dependencies. Python 3 is
 used only by packaging and optional regression/benchmark scripts.
 
-Supported MTP-M short-range heads are `mtp_m_li`, `mtp_m_q2`, `mtp_m_fs`,
-`mtp_m_n1` and `mtp_m_n2`, with FP64 inference. Long-range LES/SOG files must be
-rejected by this interface. Existing classic linear models keep their original
-CPU execution path. Supported radial formats and runtime option validation are
-controlled by the shared reader and executor; an unsupported model must fail
-at load, never silently lose a contribution. For Zstandard-compressed GPM blocks,
+Standalone GPM inference covers classic MTP, the five MTP-M heads
+(`li/q2/fs/n1/n2`), legacy NNMTP, HMTP, supported additive and scaled hybrids,
+and LES/SOG. CPU, OpenMP, CUDA and HIP default to FP64.
+Short-range text models retain their existing readers and classic CPU execution
+path. Use self-contained GPM for long-range and composite models.
+For Zstandard-compressed GPM blocks,
 configure `-DMTP_ZSTD=ON` and install the libzstd development package; uncompressed
 GPM blocks do not need it.
+
+[中文](README_zh.md)
 
 ## Export and build
 
@@ -60,6 +62,9 @@ cmake --build /tmp/mtp-hip --parallel
 
 Select architectures and the CUDA host compiler to match the actual machine.
 GPU builds retain the CPU styles, so the same binary can run either backend.
+Linux HIP plugins use `-z nodelete` to keep runtime thread-destructor callbacks
+valid after LAMMPS unloads a plugin. Module mappings remain until process exit;
+Pair destruction still frees its device arrays.
 
 ## Build the standard LAMMPS `lmp` executable
 
@@ -195,6 +200,58 @@ saved path when restarting. Relative model paths are interpreted from the
 working directory, so restart in the same directory or initially supply an
 absolute model path. Device buffers and thread workspaces are rebuilt.
 
+### GPM deployment and observables
+
+Convert a legacy model using the existing application command, supplying its
+original settings when its model type needs additional configuration:
+
+```sh
+imrmlp model_convert --input model.mtp --type mtp --profile inference model.gpm
+# For configured NN/composite models:
+imrmlp model_convert --settings model.ini --profile inference model.gpm
+```
+
+Conversion runs in the full IMR-MLP build. The deployment package reads the
+resulting GPM and retains its existing `.mtp` readers.
+Newly converted PolyB and PolyBCos models include their prepared FP64
+orthogonalization matrices and normalizations as numeric blocks. Native and
+standalone readers preserve these values across platforms. Older GPM files
+without these blocks retain the initialization fallback; convert the original
+model again to freeze its radial numerics for strict cross-platform comparison.
+
+The `standalone/examples` directory contains standard `lmp` inputs for
+short-range or composite models (`in.gpm`) and SOG latent channels (`in.sog`).
+Run `lmp -in in.sog -var model /absolute/path/model.gpm` with the species
+mapping and masses for your model. A self-contained GPM stores the child models
+and numeric blocks. The examples use `run 0` to inspect model outputs.
+
+For single-channel Coulomb LES, use `compute predicted_q all mlip/standalone/charge`.
+For SOG, use `compute latent all mlip/standalone/latent`. One channel gives a
+per-atom vector. Multiple channels give a per-atom array accessed as
+`c_latent[1]`, etc. Computes check model compatibility at initialization and
+honor their LAMMPS group.
+
+LES/SOG uses distributed owned centers and packed structure-factor reductions.
+Family GPU evaluators share device
+geometry and accumulate child outputs and weight responses on the device.
+Ordinary MPI stages communication buffers through host memory. No complete
+atom-by-wave phase matrix is stored. A family device memory budget includes all
+child contexts and long-range device buffers. After a conservative first pass,
+the remaining budget selects a fixed chunk size for each head, accounting for
+both forward and reverse storage. Complete resident moments can be reused for
+the response pass; chunked work falls back to recomputation. CPU family inference
+uses thread-private workspaces and caches forward moments only when the aggregate
+budget permits it. Identical radial definitions, coefficients and moment graphs
+share forward work across child heads; different cutoffs or coefficients remain
+separate. Forward-moment values are scoped to one evaluation and never survive
+a coordinate or topology update; storage capacity and valid topology buffers
+can be reused across evaluations.
+
+For a separate CUDA profiling build, set `MTP_PROFILE_RANGES=ON`. NVTX ranges mark
+host geometry preparation, upload, long-range work, structure communication and
+output reduction/download, alongside the existing moment/head/force ranges.
+Formal timings use the default build with these ranges disabled.
+
 ## Runtime options and supported inputs
 
 Use space-separated option/value pairs in `pair_style`:
@@ -214,13 +271,89 @@ pair_coeff * * model.mtp Al Ni
 | CPU `derivative_mode cached` / `recompute` | Override the policy for measured workloads. Recompute releases an existing Jacobian buffer. |
 | GPU `centers_per_chunk N` | Bound the number of owned centers in moment/head/reverse workspaces. Zero uses all centers unless a budget selects a smaller chunk. Coordinates, topology and force buffers still cover the full local/ghost set. |
 | GPU `memory_budget_mib N` | Bound tracked model and workspace device allocations; zero disables the cap. Insufficient fixed storage or space for one center is an error. CUDA/HIP context and external-library allocations are outside this accounting. |
+| CPU/OpenMP `memory_budget_mib N` | Limit tracked resident model, compiled plans, all child/thread workspaces, outputs and long-range storage. Select full forward-moment caching when it fits, otherwise use two passes. If necessary retry with recomputed radial derivatives and direct phases. Zero disables the cap (the automatic moment-cache planning limit is 128 MiB). Allocator metadata, transient reallocation peaks, LAMMPS/MPI storage and process RSS are separate measurements. |
 | GPU `force_kernel auto`, `basic-tile`, `center-neighbors` | Existing force-kernel choices for controlled comparisons; chunking works with either explicit kernel. |
+| GPU `model_specialization yes` / `no` | Opt-in load-time terminal coefficient folding for classic linear FP64 inference; default `no`. Adds a model-specific reverse schedule, accounted for in the GPU memory budget. |
 
-Measure `cached` and `recompute` on a representative model before changing the
-default. Jacobian storage is per thread, so total memory also depends on the
-OpenMP thread count. GPU chunking bounds center workspaces, while coordinates,
-neighbor topology and force buffers still require storage for the full local
-system.
+Measure both CPU derivative modes for large models. Account for Jacobian storage,
+all threads and their force buffers when selecting the mode.
+
+For classic linear `.mtp` models, normal FP64 `mlip/gpudirect` inference skips
+terminal moment forward groups when neither global nor per-atom energy is
+requested. The complete reverse graph still supplies forces and virials.
+Energy requests, deterministic reductions, nonlinear heads, family/GPM paths,
+and other precisions use the complete forward graph. This requires at least 32
+propagation threads and the default propagation variants 1/2, retains the full
+moment workspace, and adds a small model schedule; performance depends on the
+model, energy-output frequency and device.
+
+For an individual classic linear model, add `model_specialization yes` to
+`pair_style mlip/gpudirect` to precompute terminal adjoint times integer-rule
+coefficients. Each reverse entry and its reduction position are retained;
+no terms are merged, no coefficients are pruned, and no model-specific compiler
+is needed. Both energy-output and force/virial-only steps can use this schedule.
+Coefficient updates rebuild the weights; a failed update or nonfinite folded
+weight disables it until a successful finite update. The log reports the number
+of folded entries available. The optimization requires FP64, propagation variant
+1/2 and at least 32 propagation threads. Ordered/deterministic, training, HVP,
+descriptor, weighted, device-moment reuse, SOG and other model/precision requests
+use the generic graph. Family adapters and CPU mode reject this option.
+The moment and adjoint workspaces retain their original sizes; benchmark the
+switch on the intended model and GPU before enabling it in production.
+
+Experimental layered CUDA/HIP AOT is a separate, model-specific build. From an
+exported source package root:
+
+```sh
+python standalone/experiments/generate_mtp_gpu_aot.py --model model.mtp --output /tmp/mtp-aot.h
+cmake -S standalone -B /tmp/mtp-cuda-aot -DMTP_BACKEND=CUDA \
+  -DLAMMPS_SOURCE_DIR=/path/to/lammps -DCMAKE_CUDA_ARCHITECTURES=120 \
+  -DMTP_GPU_AOT_HEADER=/tmp/mtp-aot.h -DCMAKE_BUILD_TYPE=Release
+cmake --build /tmp/mtp-cuda-aot --parallel
+```
+
+Select the CUDA architecture for your GPU and retain `model_specialization yes`
+at runtime. The basic/declared moment counts, every product rule and scalar
+mapping must match exactly; the log reports `AOT graph matched yes`. Other
+topologies fall back to the current generic schedule. Coefficients remain runtime
+data and may be updated. Ordinary builds without `MTP_GPU_AOT_HEADER` do not use
+AOT. Generated headers contain model topology and belong in private/build storage.
+
+The generator emits bounded code tiles per dependency level, transposes moment
+storage across centers, and folds scalar seeds into the first reverse write.
+After tiled energy evaluation, dead terminal-value storage holds reverse
+adjoints. A separate compact buffer holds basic pair data and energy partials.
+For M active moments, R retained slots (product operands plus all basics), B basic
+moments and E energy tiles, the two allocations require `max(M, 2*R) + B + E`
+doubles per center, instead of the first AOT implementation's `4*M`. Rows fully
+initialize their outputs, eliminating full-graph clearing. Both allocations count
+against the GPU budget and support chunking. Regenerate headers when updating the
+generator/core together. Long-row and energy sums still have a different FP64
+addition order from the generic graph and require numerical validation. Compiled
+device code/module loading is outside the dynamic-array accounting. This path
+requires inference callers to discard reusable moment views, including energy
+steps; the LAMMPS adapter already does so. Speedups depend on model, size and GPU.
+For device regression, generate with `--test-fixture`, enable
+`MTP_BUILD_GPU_TESTS`, and run `IMRMLP_REQUIRE_GPU_AOT=1 ctest --test-dir BUILD
+-R '^mtp_gpu$' --output-on-failure` to require a matching compiled fixture.
+
+AOT builds default to `MTP_GPU_AOT_RADIAL_DIRECT=ON`. Matching 2/8-term
+Chebyshev shapes use fixed-size Clenshaw recurrences for each channel and its
+radial derivative. Intermediate values reuse existing shared memory; no dynamic
+GPU arrays are added. Other bases/shapes use the original radial path. Coefficients,
+pair intervals and scaling remain runtime data. The FP64 summation order changes;
+validate the intended model. Set this option OFF to disable it.
+
+`MTP_GPU_AOT_RADIAL_CACHE` is an optional experiment, default OFF. It computes
+radial values/derivatives once per edge per call/chunk for basic and force kernels.
+It uses `2 * channels * max_neighbors * chunk_centers * sizeof(double)` additional
+bytes, accounted in `neural_cache_bytes`. Budgeted requests, mismatched/unsupported
+shapes (dimensions above 64), and overflowing indexing use the original path.
+Enabling this option disables direct recurrence for an independent comparison.
+With the matching fixture, set `IMRMLP_REQUIRE_GPU_RADIAL_DIRECT=1` or
+`IMRMLP_REQUIRE_GPU_RADIAL_CACHE=1` to require the corresponding dispatch.
+
+For paired timing and 101-frame E/F/stress checks, use `standalone/experiments/compare_mtp_gpu.py --help`. Supply both plugins, the same LAMMPS executable/model, timing and validation configurations, element names and masses. `--validate-only` runs the numerical comparison alone.
 
 The five short-range heads accept the same validated model text on CPU and GPU.
 NN1 supports TANH/RELU/SIGMOID/LINEAR; NN2 supports TANH/RELU/SIGMOID.
@@ -228,14 +361,15 @@ Radial families are RBChebyshev, RBChebyCos, RBChebyshevPoly4,
 RBChebyshevPoly5, RBPolyB, RBPolyBCos and RBChebyshevConfigurable, including
 all 120 combinations of its 12 cutoffs, five transforms and two polynomial forms,
 and ordered species-pair blocks. A radial basis size of one is supported. Each block must have the same radial basis size. Unsupported families,
-malformed dimensions, conflicting metadata and long-range coefficients fail at
-load. MTP-M models support dynamic CPU type mappings beyond ten LAMMPS types.
+malformed dimensions and conflicting metadata fail at load. Long-range models
+must use GPM. The CPU styles support dynamic type mappings beyond ten LAMMPS types.
 
 The pair requires `units metal`, three dimensions, `newton on` and complete
 many-body neighborhoods. Neighbor exclusions and nontrivial molecular
 special-bonds scaling are rejected. Centroid stress and pairwise
-`single()` are unavailable. GPU MTP-M inference uses FP64; mixed precision and
-the gpudirect CPU fallback do not support these nonlinear models.
+`single()` are unavailable. GPU MTP-M inference defaults to FP64 and supports
+the reduced-precision modes described in [PRECISION.md](PRECISION.md).
+`mixed-aggressive` and the gpudirect CPU fallback do not support these nonlinear models.
 
 ## Fixed PolyB deployment matrices
 
@@ -330,6 +464,50 @@ These smoke checks cover their selected fixtures.
 The benchmark scripts under `benchmarks/` are documented in
 [benchmarks/README.md](benchmarks/README.md); they are maintenance tooling for
 validating the runtime, not part of deployment.
+
+## CPU tuning
+
+Use `experiments/mtp_cpu.py` to inspect text MTP or GPM models and tune compatible
+CPU kernels against a baseline. See the [CPU tuning commands](experiments/CPU_ENTRY_zh.md)
+and [search-space guide](experiments/CPU_TUNER_zh.md).
+
+## GPU AOT strategy tuning
+
+Use `experiments/mtp_gpu.py` for GPU tooling, with `tune`, `generate`, or
+`compare` followed by the subcommand's options. Each subcommand forwards
+arguments and the exit code to its corresponding script.
+
+`experiments/tune_mtp_gpu.py` builds and scans model-specific CUDA/HIP FP64 strategies,
+gates each candidate on full-energy and mixed-frequency E/F/virial comparisons,
+then alternates timings against a fixed current plugin. The default scan has
+16 CUDA or 14 HIP candidates, including basic-moment specialization and reverse
+reduction variants. It also covers angular grouping and pair-thread layouts. A JSON
+grid can also scan graph tile size, graph threads and radial strategies. The
+winner needs an independent confirmation; no plugin is installed automatically.
+See [GPU AOT tuning](experiments/GPU_TUNER_zh.md) for commands and result files.
+Use `--backend CUDA|HIP` and `--gpu-arch auto` to query the process-visible
+device and select the compilation architecture. Results identify the device,
+model and data used; recommendations apply only to the scanned configurations.
+
+`MTP_GPU_AOT_ANGULAR=ON` combines radial channels sharing an angular monomial
+before evaluating its spatial derivatives. It checks all compiled basic indices
+and nu values separately from graph matching, and adds no global GPU arrays.
+`MTP_GPU_AOT_WARP_REDUCTION=ON` enables the 8-neighbor × 16-basic-lane force
+reduction for matched CUDA AOT graphs; HIP rejects this force strategy.
+`MTP_GPU_AOT_BASIC=ON` uses generated basic indices, register accumulation and
+independent logical 32-lane reductions, including on HIP wave64.
+These options are experimental and default OFF;
+other thread layouts retain shared-memory reduction. Re-generate the AOT header
+before enabling angular specialization. `generate_mtp_gpu_aot.py --threads` accepts
+64, 128 or 256 threads for the layered graph (default 128).
+
+## Precision modes
+
+The standalone CUDA/HIP interface provides `fp64` (default), `mixed`,
+`mixed-aggressive`, `mixed-compute` and experimental short-range `fp32`.
+See [PRECISION.md](PRECISION.md) for arithmetic/storage boundaries, restrictions,
+neighbor coverage, restart behavior and the frozen acceptance runner.
+Historical classic-MTP mixed results do not certify the newly covered families.
 
 ## IMR-MLP public source layout
 

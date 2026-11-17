@@ -56,6 +56,10 @@ made absolute when loaded. Model-relative companion references are resolved
 by the native loader. To change models, delete dependent observable computes,
 issue `pair_style none`, then define the new pair, coefficients and computes.
 
+For MTP models, a `typemap` in the settings must list all model species in
+model order. For MTP-M, explicit `lr_les`, `les_dl`, `remove_self_interaction`,
+and Coulomb `lr_sigma` settings must match the saved definition.
+
 `device` accepts `cpu`, `cuda`, `hip`, or `dcu` (an alias for `hip`). The selected
 GPU backend must match the IMR-MLP build; there is no CPU fallback. New native
 inference uses FP64. For GPU builds, `gpu_id auto` places one rank on each
@@ -64,11 +68,10 @@ distinct node-local device and rejects accidental oversubscription. Explicit
 establish multi-GPU performance.
 
 The initialization log states the actual model, device, and execution path.
-All CPU models use owned-center domain decomposition. Long-range models
-reduce structure factors and charge constraints collectively, and exchange
-nonperiodic source blocks in a ring. No complete configuration is gathered.
+All CPU models use owned-center domain decomposition. LES/SOG evaluates
+long-range terms by reducing structure factors across MPI ranks.
 The native GPU path covers supported MTP/MTP-M heads, legacy neural/HMTP models,
-MTP-based composites and LES/SOG. It is separate from the short-range
+MTP-based composites and LES/SOG. It is separate from the standalone
 `mlip/gpudirect` style and the CLI batch adapter. Supported families still require
 a compatible saved layout and configuration. A requested backend/model combination
 without an implemented evaluator fails explicitly.

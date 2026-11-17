@@ -65,7 +65,7 @@ static std::string topology(Potentials::PotMTP &source, int count)
     if (base.radial_basis_split && count != base.species_count)
         GPERROR("Changing a split template's species count requires explicit basis cloning");
     base.species_count = count;
-    base.potential_tag.fields.clear();
+    base.metadata.fields.clear();
     std::ostringstream text;
     base.write_header(text);
     base.write_radial_info(text);
@@ -147,7 +147,7 @@ std::unique_ptr<AnyPotential> initialize_leaf(GPSettings config,
     if (type != "mtp" && type != "mtp_m")
         GPERROR("Initialization layout is not yet defined for " + type);
     const auto source_meta =
-        source->potential_tag.output(source->model_metadata(), source->species_count);
+        source->metadata.output(source->model_metadata(), source->species_count);
     if (source_meta.count("long_range") && reset)
         GPERROR("Reinitializing a long-range model is not yet implemented");
     bool compatible_head = true;
@@ -193,8 +193,8 @@ std::unique_ptr<AnyPotential> initialize_leaf(GPSettings config,
     }
     if (source_meta.count("long_range") && (!compatible_head || type != source_type))
         GPERROR("Changing the head of a long-range model requires a dedicated layout migration");
-    auto names = elements.empty() ? source->potential_tag.elements() : elements;
-    if (names.empty() && source->potential_tag.elements().empty() && !index.empty() &&
+    auto names = elements.empty() ? source->metadata.elements() : elements;
+    if (names.empty() && source->metadata.elements().empty() && !index.empty() &&
         fs::exists(index))
     {
         GPIO mapping;
@@ -228,15 +228,15 @@ std::unique_ptr<AnyPotential> initialize_leaf(GPSettings config,
         GPERROR("Initialization requires at least one element");
     if (!reset && source->inited() &&
         (count != source->species_count ||
-         (!names.empty() && !source->potential_tag.elements().empty() &&
-          names != source->potential_tag.elements())))
+         (!names.empty() && !source->metadata.elements().empty() &&
+          names != source->metadata.elements())))
         GPERROR("Use adjustmtp or --reinitialize to change elements of an initialized model");
     if (!reset && source_type == type && compatible_head && source->inited())
     {
         if (count != source->species_count)
             GPERROR("Use adjustmtp to change elements of an initialized model");
-        if (!elements.empty() && !source->potential_tag.elements().empty() &&
-            elements != source->potential_tag.elements())
+        if (!elements.empty() && !source->metadata.elements().empty() &&
+            elements != source->metadata.elements())
             GPERROR("Reused model element identities cannot be renamed");
         if (source_bundle)
             model = source_bundle->release_potential();
@@ -435,7 +435,7 @@ struct Builder
             leaf(short_config, input, type == "mtp_les" ? "mtp" : "mtp_m", std::move(short_source));
         auto &mtp = dynamic_cast<PotMTP &>(*short_model);
         const auto short_metadata =
-            mtp.potential_tag.output(mtp.model_metadata(), mtp.species_count);
+            mtp.metadata.output(mtp.model_metadata(), mtp.species_count);
         if (type == "mtp_m")
         {
             config.Modify("extmodel", short_metadata.at("model").get<std::string>());

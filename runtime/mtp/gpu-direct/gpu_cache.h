@@ -31,6 +31,11 @@ struct GpuCacheToken
     {
         return owner == other.owner && revision == other.revision;
     }
+
+    bool operator!=(const GpuCacheToken &other) const
+    {
+        return !(*this == other);
+    }
 };
 
 // Copying a batch copies its data, not its device residency. Moving also gets

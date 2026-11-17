@@ -1888,6 +1888,442 @@
     {
       "source": "tools/picojson.LICENSE",
       "destination": "standalone/vendor/picojson.LICENSE"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/mtp_rank_counter.py",
+      "destination": "standalone/experiments/mtp_rank_counter.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/mtp_rank_launch.py",
+      "destination": "standalone/experiments/mtp_rank_launch.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/CPU_TUNER_zh.md",
+      "destination": "standalone/experiments/CPU_TUNER_zh.md"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/test_tune_mtp_cpu.py",
+      "destination": "standalone/experiments/test_tune_mtp_cpu.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/tune_mtp_cpu.py",
+      "destination": "standalone/experiments/tune_mtp_cpu.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/fullnode_rank_exec.py",
+      "destination": "standalone/experiments/fullnode_rank_exec.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/run_fullnode_benchmark.py",
+      "destination": "standalone/experiments/run_fullnode_benchmark.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/generate_mtp_basic.py",
+      "destination": "standalone/experiments/generate_mtp_basic.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/test_generate_mtp_basic.py",
+      "destination": "standalone/experiments/test_generate_mtp_basic.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/test_batch_lammps.py",
+      "destination": "standalone/experiments/test_batch_lammps.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/run_cpu_benchmark.py",
+      "destination": "standalone/experiments/run_cpu_benchmark.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/run_mpi_benchmark.py",
+      "destination": "standalone/experiments/run_mpi_benchmark.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/reorder_mtp_graph.py",
+      "destination": "standalone/experiments/reorder_mtp_graph.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/run_graph_locality.py",
+      "destination": "standalone/experiments/run_graph_locality.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/test_reorder_mtp_graph.py",
+      "destination": "standalone/experiments/test_reorder_mtp_graph.py"
+    },
+    {
+      "source": "runtime/mtp/cpu/dense_head.h",
+      "destination": "mlip-core/cpu/dense_head.h"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/opt/pair_MLIP_opt_batch.inc",
+      "destination": "opt/pair_MLIP_opt_batch.inc"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/opt/mtp_graph_cpu.h",
+      "destination": "opt/mtp_graph_cpu.h"
+    },
+    {
+      "source": "runtime/mtp/model/family_cpu.cpp",
+      "destination": "mlip-core/model/family_cpu.cpp"
+    },
+    {
+      "source": "runtime/mtp/model/family_cpu.h",
+      "destination": "mlip-core/model/family_cpu.h"
+    },
+    {
+      "source": "runtime/mtp/model/family_model.cpp",
+      "destination": "mlip-core/model/family_model.cpp"
+    },
+    {
+      "source": "runtime/mtp/model/family_model.h",
+      "destination": "mlip-core/model/family_model.h"
+    },
+    {
+      "source": "runtime/mtp/model/long_range.cpp",
+      "destination": "mlip-core/model/long_range.cpp"
+    },
+    {
+      "source": "runtime/mtp/model/long_range.h",
+      "destination": "mlip-core/model/long_range.h"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/family/compute_mlip_standalone.cpp",
+      "destination": "family/compute_mlip_standalone.cpp"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/family/compute_mlip_standalone.h",
+      "destination": "family/compute_mlip_standalone.h"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/family/family_adapter.cpp",
+      "destination": "family/family_adapter.cpp"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/family/family_adapter.h",
+      "destination": "family/family_adapter.h"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/tests/family_regression.py",
+      "destination": "standalone/tests/family_regression.py"
+    },
+    {
+      "source": "runtime/mtp/model/family_reciprocal_phases.h",
+      "destination": "mlip-core/model/family_reciprocal_phases.h"
+    },
+    {
+      "source": "runtime/mtp/model/family_gpu.h",
+      "destination": "mlip-core/model/family_gpu.h"
+    },
+    {
+      "source": "runtime/mtp/model/family_gpu.cu",
+      "destination": "mlip-core/model/family_gpu.cu"
+    },
+    {
+      "source": "runtime/mtp/model/long_range_gpu.h",
+      "destination": "mlip-core/model/long_range_gpu.h"
+    },
+    {
+      "source": "runtime/mtp/model/long_range_gpu.cu",
+      "destination": "mlip-core/model/long_range_gpu.cu"
+    },
+    {
+      "source": "runtime/mtp/model/device_budget.h",
+      "destination": "mlip-core/model/device_budget.h"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/tests/family_differences.py",
+      "destination": "standalone/tests/family_differences.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/tests/family_lifecycle.py",
+      "destination": "standalone/tests/family_lifecycle.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/tests/family_dynamics.py",
+      "destination": "standalone/tests/family_dynamics.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/tests/family_observables.cpp",
+      "destination": "standalone/tests/family_observables.cpp"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/benchmarks/family_allocations.cpp",
+      "destination": "standalone/benchmarks/family_allocations.cpp"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/examples/in.gpm",
+      "destination": "standalone/examples/in.gpm"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/examples/in.sog",
+      "destination": "standalone/examples/in.sog"
+    },
+    {
+      "source": "runtime/mtp/gpu-direct/precision_inference.cuh",
+      "destination": "mlip-core/gpu-direct/precision_inference.cuh"
+    },
+    {
+      "source": "runtime/mtp/model/family_precision.cuh",
+      "destination": "mlip-core/model/family_precision.cuh"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/tests/precision_policy.py",
+      "destination": "standalone/tests/precision_policy.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/tests/precision_acceptance.py",
+      "destination": "standalone/tests/precision_acceptance.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/PRECISION.md",
+      "destination": "standalone/PRECISION.md"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/tests/precision_geometry.py",
+      "destination": "standalone/tests/precision_geometry.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/tests/precision_report.py",
+      "destination": "standalone/tests/precision_report.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/tests/process_run.py",
+      "destination": "standalone/tests/process_run.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/fix_MLIP_precision.h",
+      "destination": "fix_MLIP_precision.h"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/fix_MLIP_precision.cpp",
+      "destination": "fix_MLIP_precision.cpp"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/tests/precision_bulk_dynamics.py",
+      "destination": "standalone/tests/precision_bulk_dynamics.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/tests/precision_determinism.py",
+      "destination": "standalone/tests/precision_determinism.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/tests/test_precision_driver.py",
+      "destination": "standalone/tests/test_precision_driver.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/generate_mtp_graph.py",
+      "destination": "standalone/experiments/generate_mtp_graph.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/test_generate_mtp_graph.py",
+      "destination": "standalone/experiments/test_generate_mtp_graph.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/test_runtime_graph.py",
+      "destination": "standalone/experiments/test_runtime_graph.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/mtp_tuner_candidates.py",
+      "destination": "standalone/experiments/mtp_tuner_candidates.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/opt/mtp_neighbor_cpu.h",
+      "destination": "opt/mtp_neighbor_cpu.h"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/opt/pair_MLIP_opt_forward.inc",
+      "destination": "opt/pair_MLIP_opt_forward.inc"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/test_forward_lammps.py",
+      "destination": "standalone/experiments/test_forward_lammps.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/run_mtp_ablation.py",
+      "destination": "standalone/experiments/run_mtp_ablation.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/verify_mtp_confirmation.py",
+      "destination": "standalone/experiments/verify_mtp_confirmation.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/test_mtp_confirmation.py",
+      "destination": "standalone/experiments/test_mtp_confirmation.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/opt/mtp_graph_reverse_plan.h",
+      "destination": "opt/mtp_graph_reverse_plan.h"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/test_reverse_plan.py",
+      "destination": "standalone/experiments/test_reverse_plan.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/generate_mtp_angular.py",
+      "destination": "standalone/experiments/generate_mtp_angular.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/test_angular_contraction.py",
+      "destination": "standalone/experiments/test_angular_contraction.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/test_terminal_weights.py",
+      "destination": "standalone/experiments/test_terminal_weights.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/terminal_rows.h",
+      "destination": "standalone/experiments/terminal_rows.h"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/terminal_rows_micro.cpp",
+      "destination": "standalone/experiments/terminal_rows_micro.cpp"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/generate_terminal_rows_probe.py",
+      "destination": "standalone/experiments/generate_terminal_rows_probe.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/prepare_terminal_rows.py",
+      "destination": "standalone/experiments/prepare_terminal_rows.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/test_terminal_rows.py",
+      "destination": "standalone/experiments/test_terminal_rows.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/forward_radial_micro.cpp",
+      "destination": "standalone/experiments/forward_radial_micro.cpp"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/prepare_forward_radial.py",
+      "destination": "standalone/experiments/prepare_forward_radial.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/test_forward_radial.py",
+      "destination": "standalone/experiments/test_forward_radial.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/analyze_mpi_waits.py",
+      "destination": "standalone/experiments/analyze_mpi_waits.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/test_mpi_waits.py",
+      "destination": "standalone/experiments/test_mpi_waits.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/test_mtp_layout.py",
+      "destination": "standalone/experiments/test_mtp_layout.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/audit_mtp_invariance.py",
+      "destination": "standalone/experiments/audit_mtp_invariance.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/test_mtp_invariance.py",
+      "destination": "standalone/experiments/test_mtp_invariance.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/tune_mtp_suite.py",
+      "destination": "standalone/experiments/tune_mtp_suite.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/test_mtp_suite.py",
+      "destination": "standalone/experiments/test_mtp_suite.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/mtp_cpu.py",
+      "destination": "standalone/experiments/mtp_cpu.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/mtp_model_inspect.py",
+      "destination": "standalone/experiments/mtp_model_inspect.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/test_mtp_entry.py",
+      "destination": "standalone/experiments/test_mtp_entry.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/CPU_ENTRY_zh.md",
+      "destination": "standalone/experiments/CPU_ENTRY_zh.md"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/generate_mtp_gpu_aot.py",
+      "destination": "standalone/experiments/generate_mtp_gpu_aot.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/test_generate_mtp_gpu_aot.py",
+      "destination": "standalone/experiments/test_generate_mtp_gpu_aot.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/compare_mtp_gpu.py",
+      "destination": "standalone/experiments/compare_mtp_gpu.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/tune_mtp_gpu.py",
+      "destination": "standalone/experiments/tune_mtp_gpu.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/test_tune_mtp_gpu.py",
+      "destination": "standalone/experiments/test_tune_mtp_gpu.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/GPU_TUNER_zh.md",
+      "destination": "standalone/experiments/GPU_TUNER_zh.md"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/benchmarks/precision_benchmark.py",
+      "destination": "standalone/benchmarks/precision_benchmark.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/benchmarks/precision_mpi.py",
+      "destination": "standalone/benchmarks/precision_mpi.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/benchmarks/precision_profile.py",
+      "destination": "standalone/benchmarks/precision_profile.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/benchmarks/precision_trace.py",
+      "destination": "standalone/benchmarks/precision_trace.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/README_zh.md",
+      "destination": "standalone/README_zh.md"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/PRECISION_zh.md",
+      "destination": "standalone/PRECISION_zh.md"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/mtp_gpu.py",
+      "destination": "standalone/experiments/mtp_gpu.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/mtp_tuner_storage.py",
+      "destination": "standalone/experiments/mtp_tuner_storage.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/mtp_cpu_deploy.py",
+      "destination": "standalone/experiments/mtp_cpu_deploy.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/test_mtp_delivery.py",
+      "destination": "standalone/experiments/test_mtp_delivery.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/analyze_mtp_profile.py",
+      "destination": "standalone/experiments/analyze_mtp_profile.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/prepare_nonlinear_baseline.py",
+      "destination": "standalone/experiments/prepare_nonlinear_baseline.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/benchmarks/mpi_audit.cpp",
+      "destination": "standalone/benchmarks/mpi_audit.cpp"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/tests/test_precision_mpi.py",
+      "destination": "standalone/tests/test_precision_mpi.py"
     }
   ]
 }
