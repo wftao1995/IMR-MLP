@@ -1248,3 +1248,57 @@ TEST_CASE("GPM interoperability worker", "[.gpm-interop]")
             out << atoms.stress_(i, j) << "\n";
     REQUIRE(bool(out));
 }
+
+TEST_CASE("Potential index maps allow trailing unused species", "[gpm][mtp][metadata]")
+{
+    const int species = GENERATE(1, 2);
+    const bool native = GENERATE(false, true);
+    const bool tagged = GENERATE(false, true);
+    PotMTP model;
+    load_swap_fixture(model, species, false);
+    std::map<int, std::string> expected{{0, "Al"}};
+    if (species == 2)
+        expected[1] = "Ni";
+    if (tagged)
+        model.set_element_map(expected);
+    Directory dir;
+    const auto file = dir.file(native ? "model.mtp" : "model.gpm");
+    if (native)
+    {
+        std::ofstream output(file);
+        model.Save(output);
+    }
+    else
+        model.Save(file);
+    const auto index = dir.file("index.map");
+    auto write_index = [&](const std::string &contents)
+    {
+        std::ofstream(index) << contents;
+    };
+    write_index(species == 1 ? "Al\nNi\nU\n" : "Al\nNi\nU\nNb\n");
+    GPSettings settings;
+    settings.Modify("potfile", file);
+    settings.Modify("pottype", "auto");
+    settings.Modify("typemap", index);
+    potential_wrapper restored(settings);
+    REQUIRE(restored.pot->species_count == species);
+    REQUIRE(restored.pot->gpm_elements == expected);
+    const auto *mtp = dynamic_cast<PotMTP *>(restored.pot);
+    REQUIRE(mtp != nullptr);
+    REQUIRE(mtp->metadata.elements().size() == size_t(species));
+    equivalent(model, *restored.pot, swap_lattice(2, species));
+    // Saved models must not acquire the unused species from the index file.
+    restored.pot->Save(dir.file("restored.gpm"));
+    auto saved = ModelBundle::load(dir.file("restored.gpm"));
+    REQUIRE(saved->potential().gpm_elements == expected);
+    if (tagged)
+    {
+        write_index("Ni\nAl\nU\n");
+        REQUIRE_THROWS(potential_wrapper(settings));
+    }
+    if (species == 2)
+    {
+        write_index("Al\n");
+        REQUIRE_THROWS(potential_wrapper(settings));
+    }
+}

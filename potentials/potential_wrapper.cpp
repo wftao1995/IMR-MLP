@@ -235,6 +235,9 @@ void potential_wrapper::init(GPSettings &settings)
             std::map<std::string, int> reverse;
             read_map(settings["typemap"], mapping, reverse);
             auto &model = bundle->potential();
+            // index.map may also describe species unused by this potential.
+            if (model.species_count > 0)
+                mapping.erase(mapping.lower_bound(model.species_count), mapping.end());
             GPM::require(model.species_count == 0 || mapping.size() == size_t(model.species_count),
                          "element mapping dimensions conflict with model");
             for (const auto &[id, name] : model.gpm_elements)
@@ -399,6 +402,9 @@ void potential_wrapper::init(GPSettings &settings)
         std::cerr << "FORMAT IS " << pottype << std::endl;
         GPERROR("Unknown format");
     }
+    // Keep the original type IDs: only trailing species outside the model are unused.
+    if (pot->species_count > 0)
+        mappingid2type.erase(mappingid2type.lower_bound(pot->species_count), mappingid2type.end());
     pot->set_element_map(mappingid2type);
     if (!mappingid2type.empty())
         pot->gpm_elements = mappingid2type;
