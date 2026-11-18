@@ -160,11 +160,16 @@ def compile_pdf(tree, passes=5):
     ]
     if errors:
         raise RuntimeError(f'{len(errors)} LaTeX error(s) in {log}:\n' + '\n'.join(errors[:5]))
-    missing = log.read_text(encoding='utf-8', errors='replace').count('Missing character')
+    log_text = log.read_text(encoding='utf-8', errors='replace')
+    missing_lines = [line for line in log_text.splitlines() if 'Missing character' in line]
+    missing = len(missing_lines)
+    missing_codes = sorted(
+        {match.group(1) for line in missing_lines if (match := re.search(r'\(U\+([0-9A-Fa-f]+)\)', line))}
+    )
     pdf = tree / 'refman_manual.pdf'
     if not pdf.is_file():
         raise RuntimeError(f'no PDF produced in {tree}; see {log}')
-    return pdf, missing
+    return pdf, missing, missing_codes
 
 
 def build(language):
@@ -182,7 +187,7 @@ def build(language):
     if rename_chapter(tree, spec['chapter']):
         fixes.append('chapter title')
     write_manual(tree)
-    pdf, missing = compile_pdf(tree)
+    pdf, missing, missing_codes = compile_pdf(tree)
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     target = OUTPUT_DIR / spec['output']
     shutil.copyfile(pdf, target)
@@ -193,6 +198,8 @@ def build(language):
     detail = f'{pages.group(1)} pages' if pages else 'pages unknown'
     if missing:
         detail += f', {missing} missing glyph(s)'
+        if missing_codes:
+            detail += ' (U+' + ', U+'.join(missing_codes) + ')'
     print(
         f'{language}: {target.relative_to(ROOT)} ({detail})'
         + (f'; applied fixes: {", ".join(fixes)}' if fixes else '')
