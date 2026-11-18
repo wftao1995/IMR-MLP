@@ -203,3 +203,13 @@ python3 LAMMPS/USER-MLIP/standalone/experiments/mtp_cpu.py profile-report \
 `MTP_STAGE.graph_forward_ns` 包含投影、非线性头和伴随量种子。
 新增 `MTP_HEAD` 分别计数，报告将三项从包含它们的图前向中扣除，避免重复计数。
 阶段比例只针对被采样计算区间，不能代替整步、Pair 或 MPI 时间比例。
+
+## 筛选 FP64 反向计划
+
+`mtp_cpu.py inspect --model model.gpm --portfolio fp64-reverse --output inspect-fp64`
+会检查定长规则块的覆盖率。`mtp_cpu.py tune` 使用同一 `--portfolio` 和
+`--precision fp64` 时，配对比较现有反向计划 1 与定长块计划 3。
+筛选结果可通过 `confirm` 和 `verify` 独立复测。
+
+CMake 的反向计划 4、5、6 分别测试共享输入、延迟伴随写回和两者组合，
+要求紧凑 FP64 力图。`mtp_cpu.py reverse-access` 可分析反向访存与复用情况。

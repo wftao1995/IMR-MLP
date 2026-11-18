@@ -12,6 +12,7 @@ import argparse
 import collections
 import hashlib
 import json
+import re
 from pathlib import Path
 
 from generate_mtp_basic import basic_indices, integer_field
@@ -114,7 +115,7 @@ def analyze_graph(basic, moments, rules, mapping):
     }
 
 
-def angular_code(rows):
+def angular_code(rows, grouped=False, radial_transpose=False):
     """Contract radial channels sharing a monomial before its spatial derivative.
 
     Only indices are compiled in. Adjoint weights, radial values and geometry
@@ -144,7 +145,9 @@ def angular_code(rows):
         f"  for (int group = threadIdx.y; group < {len(groups)}; group += blockDim.y) {{",
         "    switch (group) {",
     ]
+    bodies = []
     for group, ((x, y, z), entries) in enumerate(groups.items()):
+        start = len(lines)
         lines += [f"    case {group}: {{", "      double val = 0.0, der = 0.0;"]
         for i, mu in entries:
             lines += [
@@ -177,41 +180,93 @@ def angular_code(rows):
                 exponent[axis] -= 1
                 lines.append(f"      {name} += {power}.0 * val * ({monomial(exponent)});")
         lines += ["      break;", "    }"]
-    lines += ["    }", "  }", "}", "#endif"]
+        bodies.append(lines[start + 1 : -2])
+    lines += ["    }", "  }", "}"]
+    if grouped:
+        # The full basic tile and 32x4 force layout are common. Specializing
+        # each y lane removes the group dispatch loop and exposes shared loads
+        # for reuse. Other layouts and partial tiles keep the generic helper.
+        lines = [
+            line.replace("void angular_force(", "void angular_force_generic(") for line in lines
+        ]
+        lines += [
+            "template <typename WorkReal>",
+            "__device__ __forceinline__ void angular_force(const WorkReal *adj, int begin, int end, const double *vm, const double *dm, const double *dp, const double *cp, const double *rv, double inv, double &fx, double &fy, double &fz) {",
+            f"  if (blockDim.y != 4 || begin != 0 || end < {len(rows)}) {{",
+            "    angular_force_generic(adj, begin, end, vm, dm, dp, cp, rv, inv, fx, fy, fz);",
+            "    return;",
+            "  }",
+            "  switch (threadIdx.y) {",
+        ]
+        for warp in range(4):
+            body = [
+                line
+                for group in range(warp, len(bodies), 4)
+                for line in ["    {", *bodies[group], "    }"]
+            ]
+            # Keep the exact arithmetic sequence; only name repeated loads.
+            refs = sorted(set(re.findall(r"(?:vm|dm|dp|cp|rv)\[\d+\]", "\n".join(body))))
+            lines.append(f"    case {warp}: {{")
+            for ref in refs:
+                name = ref.replace("[", "_").replace("]", "")
+                lines.append(f"      const double {name} = {ref};")
+                body = [line.replace(ref, name) for line in body]
+            lines.extend(body)
+            lines += ["      break;", "    }"]
+        lines += ["  }", "}"]
+    lines.append("#endif")
+    if radial_transpose:
+        # vm and dm start at the current neighbor lane in a channel-major tile.
+        lines = [re.sub(r"(vm|dm)\[(\d+)\]", r"\1[\2 * blockDim.x]", line) for line in lines]
     return lines, len(groups)
 
 
-def basic_layout(rows):
+def basic_layout(rows, warps=4, balanced=False):
     groups = collections.defaultdict(list)
     for i, (mu, x, y, z) in enumerate(rows):
         groups[x, y, z].append((i, mu))
-    warps = [[] for _ in range(4)]
-    for group, item in enumerate(groups.items()):
-        warps[group % 4].append(item)
-    return warps
+    if type(warps) is not int or warps not in (2, 4, 8):
+        raise ValueError("Basic warps must be 2, 4 or 8")
+    if type(balanced) is not bool:
+        raise ValueError("Basic balanced must be boolean")
+    result = [[] for _ in range(warps)]
+    work = [0] * warps
+    slots = [0] * warps
+    items = list(groups.items())
+    if balanced:
+        items.sort(key=lambda item: -(len(item[1]) + sum(v != 0 for v in item[0])))
+    for group, item in enumerate(items):
+        target = (
+            min(range(warps), key=lambda i: (slots[i], work[i], i)) if balanced else group % warps
+        )
+        result[target].append(item)
+        slots[target] += len(item[1])
+        work[target] += len(item[1]) + sum(v != 0 for v in item[0])
+    return result
 
 
-def basic_code(rows, radial_mode, transpose=False):
+def basic_code(rows, radial_mode, transpose=False, warps=4, balanced=False):
     """Keep per-neighbor basic sums in registers, sharing radial/geometry data.
 
-    Four warps process one center. Each warp owns complete angular groups so
-    one monomial serves all radial channels. No edge or moment cache is added.
-    The fixed 32x4 layout is independent of the force-kernel layout.
+    A configurable number of 32-lane groups process one center. Each group owns
+    complete angular groups, so one monomial serves all radial channels. No edge or moment cache is added.
+    The neighbor width stays 32, preserving each moment's accumulation order.
     """
-    warps = basic_layout(rows)
+    warps = basic_layout(rows, warps, balanced)
     register_count = max(1, max(sum(len(e) for _, e in warp) for warp in warps))
-    supported = 0 < len(rows) <= 256 and register_count <= 64
+    supported = 0 < len(rows) <= 512 and register_count <= 64
     lines = [
         "#ifdef MTP_GPU_AOT_BASIC",
         f"constexpr bool basic_supported = {str(supported).lower()};",
+        f"constexpr int basic_warps = {len(warps)};",
     ]
     # Bound generated register state for unusually large models; the host falls back.
     if not supported:
-        warps = [[] for _ in range(4)]
+        warps = [[] for _ in warps]
         register_count = 1
     lines += [
         "template <typename WorkReal>",
-        "__global__ void basic_moments(DevicePotential pot, const int *centers, const int *offsets, const int *neighbors, const double *vectors, const int *type, const double *x, WorkReal *moments, int n) {",
+        "__global__ void basic_moments(MTP_GPU_AOT_PARAMETER pot, const int *centers, const int *offsets, const int *neighbors, const double *vectors, const int *type, const double *x, WorkReal *moments, int n) {",
         *(["  pot.direct_chebyshev = false;"] if radial_mode == "shared" else []),
         "  extern __shared__ double shared[];",
         "  const int center = blockIdx.x, lane = threadIdx.x, atom = centers[center];",
@@ -235,7 +290,7 @@ def basic_code(rows, radial_mode, transpose=False):
                 "      if (valid[lane] != 0.0) {",
                 "        const int atj = neighbors[offsets[center] + jj];",
                 "        const int pair = pot.spmap[type[atom]] * pot.species_count + pot.spmap[type[atj]];",
-                "        for (int mu = threadIdx.y; mu < radial_channels; mu += 4) {",
+                f"        for (int mu = threadIdx.y; mu < radial_channels; mu += {len(warps)}) {{",
                 "          const double *coeff = pot.radial_coeffs + (size_t(pair) * pot.radial_func_count + mu) * radial_size;",
                 "          double value = 0.0;",
                 "          #pragma unroll",
@@ -365,7 +420,23 @@ def generate(
     reverse_level2=None,
     reverse_level3=None,
     reverse_levels=None,
+    basic_warps=4,
+    basic_balance=False,
+    angular_grouped=False,
+    reverse_row_order="original",
+    parameter_mode="value",
+    reverse_reuse_level=0,
+    force_radial_transpose=False,
 ):
+    if parameter_mode not in ("value", "const", "grid-constant"):
+        raise ValueError("Invalid parameter mode")
+    if parameter_mode != "value" and basic_radial == "shared":
+        raise ValueError("Read-only parameters require basic_radial=inherit")
+    basic_layout(angular_rows or [], basic_warps, basic_balance)
+    if type(angular_grouped) is not bool:
+        raise ValueError("Angular grouped must be boolean")
+    if reverse_row_order not in ("original", "length"):
+        raise ValueError("Invalid reverse row order")
     if not 16 <= limit <= 2048:
         raise ValueError("Tile term limit must be between 16 and 2048")
     if threads not in (64, 128, 256):
@@ -379,6 +450,10 @@ def generate(
     if angular_rows is not None and len(angular_rows) != basic:
         raise ValueError("Basic/angular counts differ")
     forward, reverse, used, active = schedule(basic, moments, rules, mapping)
+    if type(reverse_reuse_level) is not int or not 0 <= reverse_reuse_level <= len(reverse):
+        raise ValueError("Invalid reverse reuse level")
+    if type(force_radial_transpose) is not bool:
+        raise ValueError("force_radial_transpose must be boolean")
     default_reverse = {
         "tile_terms": limit,
         "threads": threads,
@@ -432,7 +507,22 @@ def generate(
         "// Generated by generate_mtp_gpu_aot.py. Model topology; do not commit.",
         f"// Input SHA-256: {source_hash}",
         "#pragma once",
-        "#define MTP_GPU_AOT_LAYOUT_VERSION 2",
+        "#define MTP_GPU_AOT_LAYOUT_VERSION 3",
+        *(
+            [
+                "#if !defined(IMRMLP_CUDA) || !defined(__CUDACC_VER_MAJOR__) || __CUDACC_VER_MAJOR__ < 12",
+                '#error "grid-constant parameters require CUDA 12+ and SM70+"',
+                "#endif",
+                "#define MTP_GPU_AOT_PARAMETER const __grid_constant__ DevicePotential",
+            ]
+            if parameter_mode == "grid-constant"
+            else [
+                "#define MTP_GPU_AOT_PARAMETER "
+                + ("const " if parameter_mode == "const" else "")
+                + "DevicePotential"
+            ]
+        ),
+        *(["#define MTP_GPU_FORCE_RADIAL_TRANSPOSE 1"] if force_radial_transpose else []),
         "namespace GraphAot {",
         f"constexpr bool radial_shape_supported = {str(radial_supported).lower()};",
         f"constexpr int radial_size = {radial_size if radial_supported else 1};",
@@ -462,9 +552,13 @@ def generate(
     ]
     angular_groups = 0
     if angular_rows:
-        angular_lines, angular_groups = angular_code(angular_rows)
+        angular_lines, angular_groups = angular_code(
+            angular_rows, angular_grouped, force_radial_transpose
+        )
         lines.extend(angular_lines)
-        lines.extend(basic_code(angular_rows, basic_radial, basic_transpose))
+        lines.extend(
+            basic_code(angular_rows, basic_radial, basic_transpose, basic_warps, basic_balance)
+        )
     else:
         lines += [
             "#if defined(MTP_GPU_AOT_ANGULAR) || defined(MTP_GPU_AOT_BASIC)",
@@ -472,7 +566,7 @@ def generate(
             "#endif",
         ]
 
-    def reverse_sum(entries, policy, initial="0.0"):
+    def reverse_sum(entries, policy, initial="0.0", shared_operands=()):
         accumulators = min(policy["accumulators"], len(entries))
         result = [
             f"    double sum{i} = {initial if i == 0 else '0.0'};" for i in range(accumulators)
@@ -483,9 +577,10 @@ def generate(
                 if source not in used
                 else f"(a[{adjoint_map[source]} * n] * {coefficient}.0)"
             )
-            result.append(
-                f"    sum{index % accumulators} += {weight} * m[{moment_map[other]} * n];"
+            operand = (
+                f"cached_{other}" if other in shared_operands else f"m[{moment_map[other]} * n]"
             )
+            result.append(f"    sum{index % accumulators} += {weight} * {operand};")
         result.append(
             "    const double sum = " + " + ".join(f"sum{i}" for i in range(accumulators)) + ";"
         )
@@ -493,11 +588,15 @@ def generate(
 
     counts = {}
     reverse_helpers = 0
+    reused_operand_count = 0
     for direction, levels in (("forward", forward), ("reverse", reverse)):
         counts[direction] = []
         for level, rows in enumerate(levels, 1):
             policy = reverse_policies[level] if direction == "reverse" else default_reverse
             chunk = policy["chunk"] if direction == "reverse" else 0
+            if direction == "reverse" and reverse_row_order == "length":
+                # Reorder independent destinations only; never reorder terms.
+                rows = sorted(rows, key=lambda row: (len(row[1]), row[0]))
             blocks = tiles(rows, policy["tile_terms"])
             counts[direction].append(len(blocks))
             for tile, block in enumerate(blocks):
@@ -525,7 +624,24 @@ def generate(
                 lines += [
                     f"template <typename MomentReal> __device__ __noinline__ void {name}(MomentReal *m, double *a, const SpecializedReverseTerm *w, const double *c, size_t n, bool prune) {{"
                 ]
-                for destination, entries in block:
+                shared_operands = ()
+                for row_index, (destination, entries) in enumerate(block):
+                    reuse_pair = direction == "reverse" and level == reverse_reuse_level
+                    if reuse_pair and row_index % 2 == 0:
+                        lines.append("  {")
+                        shared_operands = ()
+                        if row_index + 1 < len(block):
+                            next_dest, next_entries = block[row_index + 1]
+                            if destination not in helpers and next_dest not in helpers:
+                                # Only live forward operands are shared. Adjoint writes cannot
+                                # overwrite them, even with the mixed workspace overlay.
+                                common = {e[1] for e in entries} & {e[1] for e in next_entries}
+                                shared_operands = sorted(common)[:4]
+                                for other in shared_operands:
+                                    lines.append(
+                                        f"  const MomentReal cached_{other} = m[{moment_map[other]} * n];"
+                                    )
+                                reused_operand_count += len(shared_operands)
                     terminal = direction == "forward" and destination not in used
                     lines.append("  if (!prune) {" if terminal else "  {")
                     if direction == "forward":
@@ -543,7 +659,9 @@ def generate(
                                 for helper in helpers[destination]
                             )
                         else:
-                            lines.extend(reverse_sum(entries, policy))
+                            lines.extend(
+                                reverse_sum(entries, policy, shared_operands=shared_operands)
+                            )
                         slot = adjoint_map[destination]
                         if level == first_reverse[destination]:
                             lines.append("    double seed = 0.0;")
@@ -554,6 +672,8 @@ def generate(
                         else:
                             lines.append(f"    a[{slot} * n] += sum;")
                     lines.append("  }")
+                    if reuse_pair and (row_index % 2 or row_index + 1 == len(block)):
+                        lines.append("  }")
                 lines.append("}")
             lines += [
                 f"template <typename MomentReal> __global__ void {direction}_level_{level}(MomentReal *m, double *a, const SpecializedReverseTerm *w, const double *c, int n, bool prune) {{",
@@ -690,8 +810,24 @@ def generate(
         "reverse_chunk": reverse_chunk,
         "reverse_helpers": reverse_helpers,
         "basic_register_supported": bool(angular_rows)
-        and basic <= 256
-        and max(sum(len(e) for _, e in warp) for warp in basic_layout(angular_rows)) <= 64,
+        and basic <= 512
+        and max(
+            sum(len(e) for _, e in warp)
+            for warp in basic_layout(angular_rows, basic_warps, basic_balance)
+        )
+        <= 64,
+        "parameter_mode": parameter_mode,
+        "reverse_reuse_level": reverse_reuse_level,
+        "reused_operand_count": reused_operand_count,
+        "force_radial_transpose": force_radial_transpose,
+        "basic_warps": basic_warps,
+        "basic_balance": basic_balance,
+        "basic_slots_per_lane": [
+            sum(len(e) for _, e in warp)
+            for warp in basic_layout(angular_rows or [], basic_warps, basic_balance)
+        ],
+        "angular_grouped": angular_grouped,
+        "reverse_row_order": reverse_row_order,
         "basic_radial": basic_radial,
         "angular_groups": angular_groups,
         "tiles": counts,
@@ -714,6 +850,15 @@ def main():
     parser.add_argument("--reverse-chunk", type=int, choices=(0, 32, 64, 128), default=0)
     parser.add_argument("--mixed-overlay", action="store_true")
     parser.add_argument("--basic-transpose", action="store_true")
+    parser.add_argument(
+        "--parameter-mode", choices=("value", "const", "grid-constant"), default="value"
+    )
+    parser.add_argument("--reverse-reuse-level", type=int, default=0)
+    parser.add_argument("--force-radial-transpose", action="store_true")
+    parser.add_argument("--basic-warps", type=int, choices=(2, 4, 8), default=4)
+    parser.add_argument("--basic-balance", action="store_true")
+    parser.add_argument("--angular-grouped", action="store_true")
+    parser.add_argument("--reverse-row-order", choices=("original", "length"), default="original")
     parser.add_argument("--reverse-level2", type=json.loads)
     parser.add_argument("--reverse-level3", type=json.loads)
     parser.add_argument(
@@ -751,6 +896,13 @@ def main():
         args.reverse_level2,
         args.reverse_level3,
         args.reverse_levels,
+        args.basic_warps,
+        args.basic_balance,
+        args.angular_grouped,
+        args.reverse_row_order,
+        args.parameter_mode,
+        args.reverse_reuse_level,
+        args.force_radial_transpose,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(code)

@@ -11,15 +11,14 @@ from pathlib import Path
 
 def generate(parent):
     source = parent.read_text()
-    start = source.index("template <class Real, int W, int TerminalMode = 0, class Moment = Real>")
+    signature = "template <class Real, int W, int TerminalMode = 0, class Moment = Real, int Residency = 0>"
+    start = source.index(signature)
     end = source.index("\n#endif", start)
     kernel = source[start:end]
     replacements = [
         ("typename std::common_type<Moment>::type", "Real"),
-        (
-            "template <class Real, int W, int TerminalMode = 0, class Moment = Real>",
-            "template <class Real, int W, bool SoA, bool Parallel = false>",
-        ),
+        ("std::is_same<Real, Moment>::value", "true"),
+        (signature, "template <class Real, int W, bool SoA, bool Parallel = false>"),
         ("reverse_planned(", "reverse_terminal_rows("),
         (
             "const TerminalWeights<Real> *terminal = nullptr",
@@ -27,7 +26,7 @@ def generate(parent):
         ),
         (
             "    using V = LaneVector<Real, W>;",
-            "    constexpr int TerminalMode = 2;\n    using V = LaneVector<Real, W>;",
+            "    constexpr int TerminalMode = 2, Residency = 0;\n    using V = LaneVector<Real, W>;",
         ),
         (
             "        if constexpr (TerminalMode == 2)\n        {\n            if (block.terminal)\n            {",

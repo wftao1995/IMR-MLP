@@ -2336,6 +2336,18 @@
     {
       "source": "LAMMPS/USER-MLIP/standalone/tests/test_precision_mpi.py",
       "destination": "standalone/tests/test_precision_mpi.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/analyze_reverse_access.py",
+      "destination": "standalone/experiments/analyze_reverse_access.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/reverse_access_probe.cpp",
+      "destination": "standalone/experiments/reverse_access_probe.cpp"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/test_reverse_access.py",
+      "destination": "standalone/experiments/test_reverse_access.py"
     }
   ]
 }

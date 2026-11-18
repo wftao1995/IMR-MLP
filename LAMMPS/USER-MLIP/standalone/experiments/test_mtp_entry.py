@@ -56,6 +56,74 @@ def nonlinear_markers(head="n1"):
 
 
 class EntryTests(unittest.TestCase):
+    def test_fp64_reverse_pairs_and_coverage(self):
+        spec = {"portfolio": "fp64-reverse"}
+        for head in ("n1", "n2", "linear", "li"):
+            model = info(head)
+            control, trial = model_candidates(model, spec)
+            self.assertEqual((control["reverse_plan"], trial["reverse_plan"]), (1, 3))
+            self.assertTrue(all(c["precision"] == "fp64" for c in (control, trial)))
+            ignore = {"name", "reverse_plan", "comparison_role"}
+            self.assertEqual(
+                {k: v for k, v in control.items() if k not in ignore},
+                {k: v for k, v in trial.items() if k not in ignore},
+            )
+            coverage = {"packed": True, "full_rules": 0, "nonterminal_rules": 0}
+            model["fp64_reverse_blocks"] = coverage
+            self.assertEqual(model_candidates(model, spec), [control])
+            coverage["full_rules"] = 3
+            self.assertEqual(len(model_candidates(model, spec)), 2 if head in ("n1", "n2") else 1)
+        trial = model_candidates(info("n1"), spec)[1]
+        markers = (
+            nonlinear_markers()
+            + " "
+            + " ".join(
+                "MTP_OPT_LAB_" + v
+                for v in (
+                    "GRAPH_REVERSE_PLAN=3",
+                    "GRAPH_REVERSE_BLOCK=16",
+                    "REVERSE_SCHEDULE=packed",
+                    "RADIAL_KERNEL=2",
+                    "RADIAL_PATH=packed",
+                    "FORWARD_ACCUMULATION=1",
+                    "FORWARD_ACCUMULATOR=generated",
+                )
+            )
+        )
+        for count in ("0", "missing", "-3"):
+            with self.assertRaisesRegex(RuntimeError, "inactive"):
+                validate_markers(trial, markers + " MTP_OPT_LAB_FIXED_FULL_RULES=" + count)
+        validate_markers(trial, markers + " MTP_OPT_LAB_FIXED_FULL_RULES=3")
+
+    def test_shared_columns_require_compact_fp64_and_runtime_coverage(self):
+        trial = dict(
+            model_candidates(info("linear"), {"portfolio": "fp64-reverse"})[0], reverse_plan=6
+        )
+        for head, variant in [
+            ("n1", trial),
+            ("linear", dict(trial, full_graph=True)),
+            ("linear", dict(trial, precision="fp32")),
+        ]:
+            with self.assertRaisesRegex(ValueError, "compact FP64"):
+                model_candidates(info(head), {"variants": [variant]})
+        marks = nonlinear_markers().replace("MTP_OPT_LAB_N1=batched", "")
+        additional = (
+            "GRAPH_LEAF_SKIP=1",
+            "GRAPH_LEAF_COMPACT=packed",
+            "GRAPH_REVERSE_PLAN=6",
+            "GRAPH_REVERSE_BLOCK=16",
+            "REVERSE_SCHEDULE=packed",
+            "RADIAL_KERNEL=2",
+            "RADIAL_PATH=packed",
+            "FORWARD_ACCUMULATION=1",
+            "FORWARD_ACCUMULATOR=generated",
+        )
+        marks += "".join(" MTP_OPT_LAB_" + m for m in additional)
+        for bad in ("", " MTP_OPT_LAB_COLUMN_FORCE_RULES=0"):
+            with self.assertRaisesRegex(RuntimeError, "inactive"):
+                validate_markers(trial, marks + bad)
+        validate_markers(trial, marks + " MTP_OPT_LAB_COLUMN_FORCE_RULES=6")
+
     def test_nonlinear_auto_has_no_mixed_or_pruned_candidates(self):
         for head in ("q2", "fs", "n1", "n2"):
             configs = model_candidates(info(head), {})
@@ -186,6 +254,10 @@ class EntryTests(unittest.TestCase):
                 s.update(seconds_per_step=0.8, peak_rss_median_MiB=64.8)
         self.assertTrue(verify(reports)["accepted"]["frame"]["new"])
         for d in reports:
+            for s in d["cases"]["frame"]["new"]["samples"]:
+                s.update(peak_rss_median_MiB=66.0)
+        self.assertTrue(verify(reports)["accepted"]["frame"]["new"])
+        for d in reports:
             d["matrix"]["max_rss_growth"] = 0.05
         self.assertFalse(verify(reports)["accepted"]["frame"]["new"])
         reports[0]["matrix"]["max_rss_growth"] = 0.10
@@ -285,6 +357,20 @@ class EntryTests(unittest.TestCase):
             result = inspect_model(path, PROBE)
             self.assertEqual((result["format"], result["head"]), ("mtp", "linear"))
             self.assertTrue(result["optimization_supported"])
+            coverage = result["fp64_reverse_blocks"]
+            self.assertEqual((coverage["full_rules"], coverage["nonterminal_rules"]), (3, 3))
+            self.assertEqual(len(model_candidates(result, {"portfolio": "fp64-reverse"})), 2)
+            path.write_text(path.read_text().replace("{1, 1, 1, 6}", "{1, 1, 2, 6}"))
+            result = inspect_model(path, PROBE)
+            self.assertEqual(result["fp64_reverse_blocks"]["full_rules"], 0)
+            self.assertTrue(result["optimization_supported"])
+            self.assertEqual(
+                [
+                    c["reverse_plan"]
+                    for c in model_candidates(result, {"portfolio": "fp64-reverse"})
+                ],
+                [1],
+            )
             write_model(path, False, 2)
             self.assertFalse(inspect_model(path, PROBE)["optimization_supported"])
             path.write_bytes(b"GPMLMODL" + b"\x00" * 64)

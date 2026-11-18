@@ -116,6 +116,13 @@ warp 力归约目前只支持 CUDA 的 `8×16` 布局。其他布局使用共享
 | `basic_transpose` | `false` | 需要 `basic=true`；基本矩核直接写图的转置布局，省略 `prepare`。模型或共享内存条件不满足时，通用基本矩仍写旧布局并执行转换 |
 | `reverse_levels` | `{}` | 任意反向层 ID 到策略的映射，例如 `{"1":{"threads":64},"6":{"chunk":64}}`；字段为 `tile_terms`、`threads`、`accumulators`、`chunk`，省略字段继承全局设置；不改变前向层 |
 | `reverse_level2` / `reverse_level3` | `null` | 兼容旧网格，规范化为 `reverse_levels`；与新映射指定同一层时必须一致，否则报错 |
+| `parameter_mode` | `value` | `const` 将基本矩及力核的势参数声明为只读；CUDA 12+/SM70+ 另支持 `grid-constant`，避免参数取地址时的逐线程局部副本。与 `basic_radial=shared` 互斥；HIP 显式请求 `grid-constant` 会报错 |
+| `basic_warps` | `4` | 基本矩核的逻辑 32-lane 线程组数，可选 2/4/8；改变时需要 `basic=true`，与力核的 `basic_lanes` 分开控制 |
+| `basic_balance` | `false` | 按每组累加器数量及角向工作量分配完整角向组，需要 `basic=true`；每个基本矩的邻居累加顺序不变 |
+| `angular_grouped` | `false` | 需要 `angular=true`；对完整基本矩 tile、四个基本矩线程组展开力核，显式复用径向值、导数和坐标幂；其它布局和部分 tile 使用原角向函数 |
+| `reverse_row_order` | `original` | `length` 按行长排列同层独立反传目标，保留每行内部项的顺序；不增加工作区 |
+| `reverse_reuse_level` | `0` | 正整数指定一个实际存在的反传层。在原 tile 内为相邻两行复用至多 4 个相同的前向矩操作数，分段 helper 的行沿用原实现。生成报告的 `reused_operand_count` 为各行对共享槽位数之和。 |
+| `force_radial_transpose` | `false` | 将两种直接力核内的径向值和导数按通道、邻居 lane 排列，使用与原布局等量的共享内存。完整和部分角向 tile，以及通用角向回退，均从该布局读取。 |
 
 任意层初始候选可以写成如下对象列表（该示例要求模型至少六层）：
 
@@ -163,7 +170,8 @@ warp 力归约目前只支持 CUDA 的 `8×16` 布局。其他布局使用共享
 写入计划。它是跨设备的候选筛选依据，不是实测耗时或硬件瓶颈证明。
 
 搜索从初始网格中通过精度/显存门槛的最快配置开始，先试重点层统一策略的联合
-配置，再按优先次序逐层试探并保留测得更快的配置。各候选仍与同一个冻结基线
+配置，再按优先次序逐层试探。默认保留一个候选并扫描一轮，搜索共用
+`--max-layer-candidates` 的总预算。各候选仍与同一个冻结基线
 交替配对，失败候选不参与选择；重复配置复用已有结果。最后胜者仍需独立复测，
 才能获得推荐。该方法是有界搜索，不是各层策略的全笛卡尔积，也不保证全局最优。
 
@@ -171,10 +179,17 @@ warp 力归约目前只支持 CUDA 的 `8×16` 布局。其他布局使用共享
 |---|---|---|
 | `--layer-search` | `auto` | `off` 关闭额外逐层搜索；显式 `--grid` 也默认继续逐层搜索 |
 | `--layer-top-k` | `3` | 自动选择层数上限，可随深层模型增大 |
-| `--layer-coverage` | `0.8` | 目标静态分数覆盖率，范围 `(0,1]` |
+| `--layer-coverage` | `0.8` | 目标分数覆盖率，有 profile 时为实测耗时覆盖率，范围 `(0,1]` |
 | `--focus-levels` | 自动 | 如 `--focus-levels 1 5 8`，指定存在且不重复的层，替代自动选择 |
 | `--max-layer-candidates` | `12` | 初始网格之外，最多新增评测的配置数；与 `--max-candidates` 分开计数，0 表示不新增 |
 | `--layer-policies` | 三种策略 | JSON 策略对象列表，用于联合试探和逐层调整 |
+| `--layer-profile` | 无 | 导入同一模型、同一后端的逐层累计耗时，覆盖全部反向层 |
+| `--layer-beam-width` | `1` | 每步保留的合格配置数，范围 1–16 |
+| `--layer-rounds` | `1` | 逐层扫描轮数上限，范围 1–16 |
+
+`--layer-profile` 接收含 `source_sha256`、`backend` 和 `layer_time_us` 的 JSON。
+`layer_time_us` 将反向层 ID 映射到代表性负载中该层的累计微秒数。
+模型哈希、后端和层号须匹配。显式指定 `--focus-levels` 可覆盖自动选层。
 
 默认策略为 `(tile_terms, threads, chunk)` 的 `(128,64,32)`、 `(128,128,64)` 和
 `(256,256,128)`，累加器数继承当前种子配置，不自动改变精度模式。用户策略省略的

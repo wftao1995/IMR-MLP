@@ -644,12 +644,14 @@ TEST_CASE("Layered GPU AOT validates topology and handles coefficients chunks an
     r.force_kernel = c.force_kernel = kernel;
     c.discard_terminal_moments = true;
     c.centers_per_chunk = chunk;
-    const int layout = GENERATE(0, 1, 2);
+    const int layout = GENERATE(0, 1, 2, 3);
     if (layout)
     {
-        c.neighbor_lanes = layout == 1 ? 32 : 3;
-        c.basic_lanes = layout == 1 ? 4 : 7;
-        c.basic_tile = layout == 1 ? 2 : 1;
+        c.neighbor_lanes = layout == 2 ? 3 : 32;
+        c.basic_lanes = layout == 2 ? 7 : 4;
+        // Full 32x4 tiles exercise grouped angular reuse; the other
+        // layouts retain coverage of partial tiles and arbitrary lane counts.
+        c.basic_tile = layout == 3 ? 128 : layout == 1 ? 2 : 1;
     }
     for (int step = 0; step < 3; ++step)
     {

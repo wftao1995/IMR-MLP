@@ -1,6 +1,7 @@
 #include "mlip.h"
 #include "model/family_model.h"
 #include "gpm_container.h"
+#include "opt/mtp_graph_reverse_plan.h"
 #include <iostream>
 #include <memory>
 #include <vector>
@@ -11,6 +12,35 @@
 
 namespace
 {
+GPM::Object fixed_reverse_coverage(const MLIPCore::mlip &m)
+{
+    using namespace MLIPOptGraphCPU;
+    std::vector<Rule> rules;
+    ReversePlan plan;
+    int internal_rules = 0;
+    const bool packed =
+        pack(m.alpha_index_times, m.alpha_index_times_count, m.alpha_moments_count, rules);
+    if (packed)
+    {
+        plan.build(rules, 3, 16);
+        const auto leaf = terminals(m.alpha_index_times, m.alpha_index_times_count,
+                                    m.alpha_index_basic_count, m.alpha_moments_count);
+        for (const auto &block : plan.blocks)
+        {
+            // Compact remapping is bijective; only nonterminal output groups
+            // use the fixed kernels when force-only pruning is active.
+            if ((block.kind == ReversePlan::unit3 || block.kind == ReversePlan::unit9 ||
+                 block.kind == ReversePlan::contiguous_unit3) &&
+                !leaf[block.id])
+                internal_rules += block.end - block.begin;
+        }
+    }
+    return {{"packed", GPM::Value(packed)},
+            {"block_limit", GPM::Value(16.)},
+            {"full_rules", GPM::Value(double(plan.fixed_rules))},
+            {"nonterminal_rules", GPM::Value(double(internal_rules))}};
+}
+
 void inspect(const char *path)
 {
     using namespace MLIPCore;
@@ -63,6 +93,7 @@ void inspect(const char *path)
     result["species_count"] = Value(double(m.species_count));
     result["descriptor_count"] = Value(double(m.descriptor_count));
     result["moments"] = Value(double(m.alpha_moments_count));
+    result["fp64_reverse_blocks"] = Value(fixed_reverse_coverage(m));
     result["products"] = Value(double(m.alpha_index_times_count));
     result["scalars"] = Value(double(m.alpha_scalar_moments));
     result["radial_channels"] = Value(double(m.radial_func_count));

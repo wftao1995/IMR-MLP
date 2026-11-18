@@ -1871,13 +1871,15 @@ __device__ void fill_pair_cache(const DevicePotential &pot, int lane, int center
 // Neighbors occupy x lanes; distribute radial channels over the y lanes.
 // Keep each channel's coefficient sum in its original order. The caller
 // synchronizes the block before reading the basis and after writing channels.
-template <bool Derivatives>
+template <bool Derivatives, bool Transpose = false>
 __device__ void contract_pair_radial(const DevicePotential &pot, int ati, int jj, int center_idx,
                                      const int *offsets, const int *neighbors, const int *type,
                                      const double *valid_cache, const double *rb_vals,
                                      const double *rb_ders, double *val_mu, double *der_mu)
 {
     const int lane = threadIdx.x;
+    const int first = Transpose ? lane : lane * pot.max_mu;
+    const int stride = Transpose ? static_cast<int>(blockDim.x) : 1;
     if (valid_cache[lane] == 0.0)
         return;
     if (pot.pair_radial_cache)
@@ -1886,9 +1888,9 @@ __device__ void contract_pair_radial(const DevicePotential &pot, int ati, int jj
         {
             const size_t index =
                 (size_t(center_idx) * 2 * pot.max_mu + mu) * pot.pair_cache_neighbors + jj;
-            val_mu[lane * pot.max_mu + mu] = pot.pair_radial_cache[index];
+            val_mu[first + mu * stride] = pot.pair_radial_cache[index];
             if constexpr (Derivatives)
-                der_mu[lane * pot.max_mu + mu] =
+                der_mu[first + mu * stride] =
                     pot.pair_radial_cache[index + size_t(pot.max_mu) * pot.pair_cache_neighbors];
         }
         return;
@@ -1913,9 +1915,9 @@ __device__ void contract_pair_radial(const DevicePotential &pot, int ati, int jj
             else
                 contract_chebyshev<2, Derivatives>(coeff, rb_vals[base], dx, rb_vals[base + 1], dfc,
                                                    scaling, value, derivative);
-            val_mu[lane * pot.max_mu + mu] = value;
+            val_mu[first + mu * stride] = value;
             if constexpr (Derivatives)
-                der_mu[lane * pot.max_mu + mu] = derivative;
+                der_mu[first + mu * stride] = derivative;
         }
         return;
     }
@@ -1931,9 +1933,9 @@ __device__ void contract_pair_radial(const DevicePotential &pot, int ati, int jj
             if constexpr (Derivatives)
                 der += coeff * rb_ders[lane * pot.rb_size + xi];
         }
-        val_mu[lane * pot.max_mu + mu] = val;
+        val_mu[first + mu * stride] = val;
         if constexpr (Derivatives)
-            der_mu[lane * pot.max_mu + mu] = der;
+            der_mu[first + mu * stride] = der;
     }
 }
 
@@ -3777,12 +3779,25 @@ __device__ inline void store_force_partials(double *partial, double fx, double f
     __syncthreads();
 }
 
+// Read-only AOT parameters can stay in CUDA kernel parameter storage instead
+// of becoming a per-thread local copy when passed by reference to pair helpers.
+// Older generated headers retain their existing by-value behavior.
+#ifndef MTP_GPU_AOT_PARAMETER
+#define MTP_GPU_AOT_PARAMETER DevicePotential
+#endif
+
+#ifdef MTP_GPU_FORCE_RADIAL_TRANSPOSE
+constexpr bool force_radial_transpose = true;
+#else
+constexpr bool force_radial_transpose = false;
+#endif
+
 template <typename WorkReal, bool ComputeSiteVirial, bool WarpReduction = false>
-__global__ void direct_force_kernel(DevicePotential pot, const int *centers, const int *offsets,
-                                    const int *neighbors, const double *neighbor_vectors,
-                                    const int *type, const double *x, const WorkReal *dmom,
-                                    double *force, double *site_virial, int basic_tile,
-                                    int center_offset, int tile_offset)
+__global__ void
+direct_force_kernel(MTP_GPU_AOT_PARAMETER pot, const int *centers, const int *offsets,
+                    const int *neighbors, const double *neighbor_vectors, const int *type,
+                    const double *x, const WorkReal *dmom, double *force, double *site_virial,
+                    int basic_tile, int center_offset, int tile_offset)
 {
     extern __shared__ double shared[];
     const int center_idx = blockIdx.x + center_offset;
@@ -3839,8 +3854,9 @@ __global__ void direct_force_kernel(DevicePotential pot, const int *centers, con
             }
         }
         __syncthreads();
-        contract_pair_radial<true>(pot, ati, jj, center_idx, offsets, neighbors, type, valid_cache,
-                                   rb_vals, rb_ders, val_mu, der_mu);
+        contract_pair_radial<true, force_radial_transpose>(pot, ati, jj, center_idx, offsets,
+                                                           neighbors, type, valid_cache, rb_vals,
+                                                           rb_ders, val_mu, der_mu);
         __syncthreads();
 
         double fx = 0.0;
@@ -3848,8 +3864,10 @@ __global__ void direct_force_kernel(DevicePotential pot, const int *centers, con
         double fz = 0.0;
         if (valid_cache[tx] != 0.0)
         {
-            const double *vm = val_mu + tx * pot.max_mu;
-            const double *dm = der_mu + tx * pot.max_mu;
+            const int radial_base = force_radial_transpose ? tx : tx * pot.max_mu;
+            const int radial_stride = force_radial_transpose ? nlane : 1;
+            const double *vm = val_mu + radial_base;
+            const double *dm = der_mu + radial_base;
             const double *dp = dist_powers + tx * pot.max_alpha_index_basic;
             const double *cp = coord_powers + tx * pot.coord_power_count * 3;
             const double *rv = rvec_cache + tx * 3;
@@ -3869,8 +3887,8 @@ __global__ void direct_force_kernel(DevicePotential pot, const int *centers, con
                     const int b2 = pot.basic_b2[bi];
                     const int b3 = pot.basic_b3[bi];
                     const int nu = pot.basic_nu[bi];
-                    double val = vm[mu];
-                    double der = dm[mu];
+                    double val = vm[mu * radial_stride];
+                    double der = dm[mu * radial_stride];
                     const double rpow = dp[nu];
                     val *= rpow;
                     der = der * rpow - nu * val * rijinv;
@@ -4037,7 +4055,7 @@ __global__ void direct_force_kernel(DevicePotential pot, const int *centers, con
 }
 
 template <typename WorkReal, bool ComputeSiteVirial, bool WarpReduction = false>
-__global__ void center_neighbors_force_kernel(DevicePotential pot, const int *centers,
+__global__ void center_neighbors_force_kernel(MTP_GPU_AOT_PARAMETER pot, const int *centers,
                                               const int *offsets, const int *neighbors,
                                               const double *neighbor_vectors, const int *type,
                                               const double *x, const WorkReal *dmom, double *force,
@@ -4092,8 +4110,9 @@ __global__ void center_neighbors_force_kernel(DevicePotential pot, const int *ce
             }
         }
         __syncthreads();
-        contract_pair_radial<true>(pot, ati, jj, center_idx, offsets, neighbors, type, valid_cache,
-                                   rb_vals, rb_ders, val_mu, der_mu);
+        contract_pair_radial<true, force_radial_transpose>(pot, ati, jj, center_idx, offsets,
+                                                           neighbors, type, valid_cache, rb_vals,
+                                                           rb_ders, val_mu, der_mu);
         __syncthreads();
 
         double fx = 0.0;
@@ -4101,8 +4120,10 @@ __global__ void center_neighbors_force_kernel(DevicePotential pot, const int *ce
         double fz = 0.0;
         if (valid_cache[tx] != 0.0)
         {
-            const double *vm = val_mu + tx * pot.max_mu;
-            const double *dm = der_mu + tx * pot.max_mu;
+            const int radial_base = force_radial_transpose ? tx : tx * pot.max_mu;
+            const int radial_stride = force_radial_transpose ? nlane : 1;
+            const double *vm = val_mu + radial_base;
+            const double *dm = der_mu + radial_base;
             const double *dp = dist_powers + tx * pot.max_alpha_index_basic;
             const double *cp = coord_powers + tx * pot.coord_power_count * 3;
             const double *rv = rvec_cache + tx * 3;
@@ -4120,8 +4141,8 @@ __global__ void center_neighbors_force_kernel(DevicePotential pot, const int *ce
                     const int b2 = pot.basic_b2[bi];
                     const int b3 = pot.basic_b3[bi];
                     const int nu = pot.basic_nu[bi];
-                    double val = vm[mu];
-                    double der = dm[mu];
+                    double val = vm[mu * radial_stride];
+                    double der = dm[mu * radial_stride];
                     const double rpow = dp[nu];
                     val *= rpow;
                     der = der * rpow - nu * val * rijinv;
@@ -11049,7 +11070,13 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
                                 ++state_->runtime_stats.aot_transpose_launches;
                             }
 #endif
-                            GraphAot::basic_moments<<<active_centers, dim3(32, 4), shared>>>(
+                            // Older generated headers retain the fixed four groups.
+#if defined(MTP_GPU_AOT_LAYOUT_VERSION) && MTP_GPU_AOT_LAYOUT_VERSION >= 3
+                            const dim3 aot_basic_block(32, GraphAot::basic_warps);
+#else
+                            const dim3 aot_basic_block(32, 4);
+#endif
+                            GraphAot::basic_moments<<<active_centers, aot_basic_block, shared>>>(
                                 pair_pot, chunk_center_ids, chunk_offsets, state_->d_neighbors,
                                 request.neighbor_vectors ? state_->d_neighbor_vectors : nullptr,
                                 state_->d_type, state_->d_x, moments

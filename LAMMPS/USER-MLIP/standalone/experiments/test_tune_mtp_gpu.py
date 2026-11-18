@@ -2,6 +2,7 @@
 """Host checks for GPU sweep validation, precision gates and ranking."""
 
 import copy
+import hashlib
 import json
 import subprocess
 import sys
@@ -20,13 +21,123 @@ from tune_mtp_gpu import (
     generator_options,
     layer_config,
     layer_policies,
+    measured_layer_scores,
     refine_layers,
     require_strategies,
     select_layers,
+    validate_config,
 )
 
 
 class GpuTunerTests(unittest.TestCase):
+    def test_reuse_and_radial_transpose_grid(self):
+        config = validate_config(
+            {"reverse_reuse_level": 3, "force_radial_transpose": True}, level_count=4
+        )
+        flags = generator_options(config)
+        self.assertEqual(flags[flags.index("--reverse-reuse-level") + 1], "3")
+        self.assertIn("--force-radial-transpose", flags)
+        for invalid in (
+            {"reverse_reuse_level": 3},
+            {"reverse_reuse_level": False},
+            {"force_radial_transpose": 1},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                validate_config(invalid, level_count=2)
+
+    def test_readonly_parameter_backend_guard(self):
+        config = validate_config({"parameter_mode": "grid-constant"})
+        self.assertIn("grid-constant", generator_options(config))
+        with self.assertRaises(ValueError):
+            validate_config({"parameter_mode": "grid-constant"}, backend="HIP")
+        with self.assertRaises(ValueError):
+            validate_config({"parameter_mode": "const", "basic": True, "basic_radial": "shared"})
+        self.assertEqual(
+            validate_config({"parameter_mode": "const"}, backend="HIP")["parameter_mode"], "const"
+        )
+
+    def test_model_schedule_options_and_validation(self):
+        config = validate_config(
+            {
+                "basic": True,
+                "angular": True,
+                "basic_warps": 8,
+                "basic_balance": True,
+                "angular_grouped": True,
+                "reverse_row_order": "length",
+            }
+        )
+        flags = generator_options(config)
+        self.assertEqual(flags[flags.index("--basic-warps") + 1], "8")
+        self.assertIn("--angular-grouped", flags)
+        for override in (
+            {"basic_warps": 8},
+            {"basic": True, "basic_warps": True},
+            {"basic_balance": True},
+            {"angular_grouped": True},
+            {"reverse_row_order": "typo"},
+        ):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                validate_config(override)
+
+    def test_profile_selection_requires_model_and_complete_times(self):
+        analysis = analyze_graph(*deep_fixture())
+        analysis["source_sha256"] = "a" * 64
+        profile = {
+            "source_sha256": "a" * 64,
+            "backend": "CUDA",
+            "layer_time_us": {str(i): (100.0 if i == 1 else 1.0) for i in range(1, 7)},
+        }
+        measured = measured_layer_scores(analysis, profile, "CUDA")
+        self.assertEqual(select_layers(analysis, measured=measured)["levels"], [1])
+        self.assertEqual(select_layers(analysis, measured=measured)["selection"], "measured_time")
+        for bad in (
+            dict(profile, source_sha256="b" * 64),
+            dict(profile, backend="HIP"),
+            dict(profile, layer_time_us={"1": 100}),
+            dict(profile, layer_time_us={str(i): float("nan") for i in range(1, 7)}),
+        ):
+            with self.assertRaises(ValueError):
+                measured_layer_scores(analysis, bad, "CUDA")
+
+    def test_beam_search_can_escape_single_sweep_local_choice(self):
+        seed = {
+            "name": "seed",
+            "config": configurations([{}])[0],
+            "status": "passed",
+            "score_ratio": 1.0,
+        }
+        trials = []
+
+        def evaluate(config, *args):
+            shape = tuple(
+                config["reverse_levels"].get(str(i), {}).get("threads", 128) for i in (1, 2, 3)
+            )
+            score = {(64, 64, 64): 0.9, (256, 256, 256): 0.91, (256, 64, 256): 0.7}.get(shape, 0.99)
+            item = {
+                "name": f"trial-{len(trials)}",
+                "config": config,
+                "status": "passed",
+                "score_ratio": score,
+            }
+            trials.append(item)
+            return item
+
+        policies = [{"threads": 64}, {"threads": 256}]
+        greedy, _ = refine_layers(seed, [1, 2, 3], policies, evaluate, budget=20)
+        beam, search = refine_layers(
+            seed, [1, 2, 3], policies, evaluate, budget=20, beam_width=2, rounds=2
+        )
+        self.assertEqual(greedy["score_ratio"], 0.9)
+        self.assertEqual(beam["score_ratio"], 0.7)
+        self.assertLessEqual(search["evaluated"], 20)
+        self.assertLessEqual(len(search["final_beam"]), 2)
+        _, capped = refine_layers(
+            seed, [1, 2, 3], policies, evaluate, budget=2, beam_width=2, rounds=2
+        )
+        self.assertEqual(capped["evaluated"], 2)
+        self.assertTrue(capped["budget_exhausted"])
+
     def test_layout_and_per_level_grid(self):
         for grid, precision in (
             ([{"mixed_overlay": True}], "fp64"),
@@ -197,6 +308,32 @@ class GpuTunerTests(unittest.TestCase):
             self.assertEqual(plan["layer_search"]["selection"]["levels"], [5, 6])
             self.assertEqual(plan["layer_search"]["max_additional_candidates"], 12)
             self.assertFalse((root / "plan/device-probe.json").exists())
+            profile = root / "profile.json"
+            profile.write_text(
+                json.dumps(
+                    {
+                        "source_sha256": hashlib.sha256(model.read_bytes()).hexdigest(),
+                        "backend": "CUDA",
+                        "layer_time_us": {str(i): 100 if i == 1 else 1 for i in range(1, 7)},
+                    }
+                )
+            )
+            command[command.index("--output") + 1] = str(root / "profile-plan")
+            command += [
+                "--layer-profile",
+                str(profile),
+                "--layer-beam-width",
+                "2",
+                "--layer-rounds",
+                "2",
+            ]
+            measured = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(measured.returncode, 0, measured.stderr)
+            plan = json.loads((root / "profile-plan/plan.json").read_text())
+            self.assertEqual(plan["layer_search"]["selection"]["levels"], [1])
+            self.assertEqual(plan["layer_search"]["beam_width"], 2)
+            self.assertEqual(plan["layer_search"]["rounds"], 2)
+            self.assertIsNotNone(plan["layer_search"]["profile"]["sha256"])
 
     def test_strict_baseline_is_an_additional_gate(self):
         report = self.report()

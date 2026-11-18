@@ -95,6 +95,24 @@ def build_order(groups, models):
     return first + duplicates
 
 
+def check_plugin_command(lmp):
+    """Reject a known incompatible binary before spending time compiling plugins."""
+    try:
+        result = subprocess.run(
+            [str(lmp), "-h"], capture_output=True, text=True, timeout=15, check=False
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"status": "unknown", "reason": str(exc)}
+    section = re.search(r"(?ims)^\* Command styles:?[ \t]*\n(.*?)(?=^\* |\Z)", result.stdout)
+    if result.returncode or section is None or not section[1].split():
+        return {"status": "unknown", "reason": "LAMMPS did not list its commands on the build host"}
+    if "plugin" not in section[1].split():
+        raise ValueError(
+            f"{lmp} does not list the plugin command; select a LAMMPS build with PKG_PLUGIN=ON"
+        )
+    return {"status": "available"}
+
+
 def build(spec, out, jobs, cache, model_jobs=1):
     out.mkdir(parents=True, exist_ok=False)
     args = SimpleNamespace(
@@ -110,6 +128,7 @@ def build(spec, out, jobs, cache, model_jobs=1):
     )
     if "fast-math" in args.arch_flags or "-Ofast" in args.arch_flags:
         raise ValueError("fast-math is not supported")
+    plugin_check = check_plugin_command(args.lmp)
     args.build_identity = build_identity(args)
     write_json(out / "build-environment.json", args.build_identity)
     spec.setdefault("max_rss_growth", 0.10)
@@ -135,6 +154,7 @@ def build(spec, out, jobs, cache, model_jobs=1):
     configs = []
     matrix = {
         "lmp": spec["lmp"],
+        "lammps_plugin_command": plugin_check,
         "reference_plugin": spec.get("reference_plugin"),
         "cases": spec["cases"],
         "configs": configs,
@@ -155,8 +175,12 @@ def build(spec, out, jobs, cache, model_jobs=1):
             json.dumps({"schema": 1, "basic_indices": rows}, separators=(",", ":")).encode()
         ).hexdigest()
         write_json(work / "model-info.json", info)
+        planned = model_candidates(info, spec)
+        modes = {c.get("contraction", "legacy") for c in planned if c["basic"] == "generated"}
+        if not modes <= {"legacy", "grouped", "separable"}:
+            raise ValueError("unknown generated contraction mode")
         headers = {}
-        for mode in ("legacy", "grouped", "separable"):
+        for mode in sorted(modes):
             header = work / (mode + ".h")
             header.write_text(
                 generate(
@@ -168,7 +192,6 @@ def build(spec, out, jobs, cache, model_jobs=1):
                 )
             )
             headers[mode] = header
-        planned = model_candidates(info, spec)
         for config in planned:
             config["kernel_structure_sha256"] = structure
         names = [c["name"] for c in planned]
@@ -185,8 +208,6 @@ def build(spec, out, jobs, cache, model_jobs=1):
     if matrix["reference_plugin"] is None:
         work = out / "reference"
         work.mkdir()
-        header = work / "unused.h"
-        header.write_text("// Generic reference does not use a generated kernel.\n")
         reference = {
             "name": "reference",
             "precision": "fp64",
@@ -198,7 +219,7 @@ def build(spec, out, jobs, cache, model_jobs=1):
             args,
             [reference],
             work,
-            dict.fromkeys(("legacy", "grouped", "separable"), header),
+            {},
             dict(os.environ),
         )
         if "plugin" not in reference:
@@ -321,33 +342,50 @@ def shortlist(report, mixed_limits=None):
         ranked, excluded = rank_rows(report, name, mixed_limits)
         by_name = {c["name"]: c for c in matrix["configs"] if c.get("case", name) == name}
         wanted = set()
+        recommendable = set()
         entry = {"ranked": ranked, "excluded": excluded, "scope": "screening", "recommended": None}
         for precision, field in (("fp64", "best_fp64"), ("fp32", "best_fp32_measured")):
             group = [r for r in ranked if r["precision"] == precision]
             base = [r for r in group if r["comparison_role"] == "baseline"]
             entry[field] = group[0]["name"] if group else None
             entry[field + "_baseline"] = base[0]["name"] if base else None
+            entry[field + "_finalist"] = None
             reason = "missing valid candidate or existing baseline"
-            if group and base:
-                winner, control = group[0], base[0]
-                gain = 1 - winner["median_seconds_per_step"] / control["median_seconds_per_step"]
-                growth = winner["median_rank_rss_MiB"] / control["median_rank_rss_MiB"] - 1
+            if base:
+                control = base[0]
+                recommendable.update(r["name"] for r in base if r["eligible"])
                 reason = "existing baseline is already fastest"
-                if winner["comparison_role"] == "candidate":
-                    reason = (
-                        "screening gain is below 3%"
-                        if gain < 0.03
-                        else f"screening RSS growth exceeds {max_rss_growth:.0%}"
-                    )
-                    if gain >= 0.03 and growth <= max_rss_growth:
+                for row in group:
+                    gain = (
+                        control["median_seconds_per_step"] - row["median_seconds_per_step"]
+                    ) / control["median_seconds_per_step"]
+                    growth = (
+                        row["median_rank_rss_MiB"] - control["median_rank_rss_MiB"]
+                    ) / control["median_rank_rss_MiB"]
+                    if row is group[0]:
+                        entry[field + "_screening_gain"] = gain
+                        entry[field + "_screening_rss_growth"] = growth
+                    if row["comparison_role"] != "candidate":
+                        continue
+                    if gain < 0.03:
+                        rejection = "screening gain is below 3%"
+                    elif growth > max_rss_growth:
+                        rejection = f"screening RSS growth exceeds {max_rss_growth:.0%}"
+                    elif mixed_limits is not None and not row["eligible"]:
+                        rejection = "screening errors exceed user limits"
+                    else:
+                        entry[field + "_finalist"] = row["name"]
+                        entry[field + "_finalist_gain"] = gain
+                        entry[field + "_finalist_rss_growth"] = growth
                         reason = "pending independent confirmation"
-                        wanted.update((winner["name"], control["name"]))
-                entry[field + "_screening_gain"] = gain
-                entry[field + "_screening_rss_growth"] = growth
+                        wanted.update((control["name"], row["name"]))
+                        if row["eligible"]:
+                            recommendable.add(row["name"])
+                        break
+                    if row is group[0]:
+                        reason = rejection
             entry[field + "_confirmation"] = reason
-        eligible = [r for r in ranked if r["eligible"]]
-        if eligible:
-            entry["recommended"] = eligible[0]["name"]
+        entry["recommended"] = next((r["name"] for r in ranked if r["name"] in recommendable), None)
         selected[name] = entry
         # Preserve the original order of parent snapshots and retain the entire
         # parent chain even when a calibrator was slower than all finalists.
@@ -435,8 +473,8 @@ def suite_report(summary):
         f"Frozen RSS growth gate: {rss_limit(summary):.1%}; whole-step gain gate: 3%.",
         "",
         "Timing warnings retain all samples and do not alter the frozen confirmation matrix.",
-        "| Ranks | Case | Precision | Fastest measured | ms/step | RSS MiB/rank | Timing quality |",
-        "|---|---|---|---|---:|---:|---|",
+        "| Ranks | Case | Precision | Fastest measured | ms/step | RSS MiB/rank | Confirmation finalist | Timing quality |",
+        "|---|---|---|---|---:|---:|---|---|",
     ]
     for ranks, result in summary["selections"].items():
         for case, selection in result.get("cases", {}).items():
@@ -454,7 +492,7 @@ def suite_report(summary):
                     .get("status", "not assessed")
                 )
                 lines.append(
-                    f"| {ranks} | {case} | {row['precision']} | {name} | {1000 * row['median_seconds_per_step']:.6f} | {row['median_rank_rss_MiB']:.3f} | {quality} |"
+                    f"| {ranks} | {case} | {row['precision']} | {name} | {1000 * row['median_seconds_per_step']:.6f} | {row['median_rank_rss_MiB']:.3f} | {selection.get(key + '_finalist') or '—'} | {quality} |"
                 )
     lines += [
         "",

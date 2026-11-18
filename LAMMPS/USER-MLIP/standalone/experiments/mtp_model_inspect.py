@@ -167,7 +167,10 @@ def model_candidates(info, spec):
     explicit = spec.get("variants") is not None
     if explicit and (not isinstance(spec["variants"], list) or not spec["variants"]):
         raise ValueError("variants must be a nonempty list")
-    precisions = spec.get("precisions", ["fp64"] if nonlinear else ["fp64", "fp32"])
+    paired = spec.get("portfolio") == "fp64-reverse"
+    precisions = spec.get("precisions", ["fp64"] if nonlinear or paired else ["fp64", "fp32"])
+    if paired and (explicit or precisions != ["fp64"]):
+        raise ValueError("fp64-reverse generates paired FP64 variants; use fp64 precision")
     if not precisions or any(p not in ("fp64", "fp32") for p in precisions):
         raise ValueError("precisions must contain fp64 and/or fp32")
     if nonlinear and not explicit and any(p != "fp64" for p in precisions):
@@ -188,8 +191,8 @@ def model_candidates(info, spec):
             )
         return [generic]
     spec = copy.deepcopy(spec)
-    if spec.get("portfolio", "full") not in ("full", "compact"):
-        raise ValueError("portfolio must be full or compact")
+    if spec.get("portfolio", "full") not in ("full", "compact", "fp64-reverse"):
+        raise ValueError("portfolio must be full, compact or fp64-reverse")
     if spec.get("portfolio") == "compact" and not explicit:
         spec.setdefault("angular_modes", [0, 2] if info.get("nu_max", 0) >= 4 else [0])
     planned = (
@@ -199,11 +202,17 @@ def model_candidates(info, spec):
             spec.get("widths", {"fp64": [8], "fp32": [16]}),
             precisions,
             spec.get("neighbor_widths", [8]),
-            spec.get("forward_widths", [4, 8]),
-            spec.get("angular_modes", [0, 2]),
+            spec.get("forward_widths", [4] if paired else [4, 8]),
+            spec.get("angular_modes", [0] if paired else [0, 2]),
             spec.get("prefer_512", False),
         )
     )
+    if any(
+        c.get("reverse_plan", 0) >= 4
+        and (nonlinear or c.get("full_graph") or c.get("precision") != "fp64")
+        for c in planned
+    ):
+        raise ValueError("shared-column variants require a compact FP64 force graph")
     if any(c.get("precision") not in precisions for c in planned):
         raise ValueError("explicit variants conflict with the requested precisions")
     if spec.get("portfolio") == "compact" and not explicit:
@@ -236,6 +245,24 @@ def model_candidates(info, spec):
                 c["comparison_role"] = "baseline" if current else "candidate"
         if not planned:
             raise ValueError("nonlinear MTP-M optimization requires a forward neighbor block")
+    if paired:
+        controls = [c for c in planned if c.get("forward_accumulation")]
+        planned = []
+        for control in controls:
+            control["comparison_role"] = "baseline"
+            planned.append(control)
+            coverage = info.get("fp64_reverse_blocks")
+            if coverage is not None:
+                needed = coverage["full_rules" if nonlinear else "nonterminal_rules"]
+                if not coverage["packed"] or needed == 0:
+                    continue
+            trial = dict(
+                control,
+                name=control["name"].replace("_rp1b16", "_rp3b16"),
+                reverse_plan=3,
+                comparison_role="candidate",
+            )
+            planned.append(trial)
     # The generic plugin always validates snapshots, but its much slower MD
     # samples are optional when selecting among existing optimized variants.
     if spec.get("include_generic", nonlinear and spec.get("portfolio", "full") == "full"):

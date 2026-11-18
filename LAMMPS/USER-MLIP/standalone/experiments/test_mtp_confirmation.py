@@ -76,6 +76,13 @@ class ConfirmationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "settings"):
             verify([a, b])
 
+    def test_shared_columns_always_require_a_force_only_snapshot(self):
+        a, b = report("a"), report("b")
+        for d in (a, b):
+            d["matrix"]["configs"][-1]["reverse_plan"] = 6
+        with self.assertRaisesRegex(ValueError, "force-only probe"):
+            verify([a, b])
+
     def test_rank_output_protocol_must_match(self):
         a, b = report("a"), report("b")
         b["rank_output_protocol"] = "rank-files-v1"

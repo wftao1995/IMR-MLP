@@ -162,7 +162,7 @@ def verify(reports):
                     errors, dict(zip(FIELDS, (1e-8, 1e-10, 1e-8)))
                 ):
                     raise ValueError("FP64 energy/force/pressure limits exceeded")
-                if any(
+                if configs[name].get("reverse_plan", 0) >= 4 or any(
                     configs[name].get(k)
                     for k in (
                         "terminal_weights",
@@ -235,8 +235,8 @@ def verify(reports):
                     raise ValueError("no existing baseline of the same precision")
                 base_name = min(bases, key=lambda n: clean[n]["median"])
                 base, candidate = clean[base_name], clean[name]
-                reduction = 1 - candidate["median"] / base["median"]
-                rss_growth = candidate["rss"] / base["rss"] - 1
+                reduction = (base["median"] - candidate["median"]) / base["median"]
+                rss_growth = (candidate["rss"] - base["rss"]) / base["rss"]
                 wins = sum(candidate["times"][r] < base["times"][r] for r in range(5))
                 output[name] = {
                     "baseline": base_name,

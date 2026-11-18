@@ -13,7 +13,7 @@ from pathlib import Path
 from mtp_rank_launch import collect_rank_logs
 from mtp_tuner_candidates import latest_candidates, read_work
 from tune_mtp_cpu import FIELDS, RANK_EXEC, check_accuracy, read_rank_affinity, validate_binding
-from tune_mtp_suite import LIMITS, rank_rows, shortlist, timing_quality
+from tune_mtp_suite import LIMITS, check_plugin_command, rank_rows, shortlist, timing_quality
 
 
 class SuiteTests(unittest.TestCase):
@@ -156,6 +156,23 @@ class SuiteTests(unittest.TestCase):
                 [{"rank": 0, "host": "a", "cpus": [0]}, {"rank": 1, "host": "b", "cpus": [1]}], None
             )
 
+    def test_plugin_preflight_rejects_only_explicitly_missing_command(self):
+        from unittest.mock import patch
+
+        with patch("tune_mtp_suite.subprocess.run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = "* Command styles:\n\ninfo plugin minimize\n"
+            self.assertEqual(check_plugin_command("/example/lmp")["status"], "available")
+            run.return_value.stdout = (
+                "plugin found in unrelated section\n* Command styles\n\ninfo minimize\n"
+            )
+            with self.assertRaisesRegex(ValueError, "PKG_PLUGIN"):
+                check_plugin_command("/example/lmp")
+            run.return_value.stdout = "MPI launcher required"
+            self.assertEqual(check_plugin_command("/example/lmp")["status"], "unknown")
+            run.side_effect = OSError("launcher unavailable")
+            self.assertEqual(check_plugin_command("/example/lmp")["status"], "unknown")
+
     def test_size_specific_selection_and_parent_chain(self):
         report = self.fixture()
         first = report["matrix"]["configs"][0]["name"]
@@ -170,6 +187,41 @@ class SuiteTests(unittest.TestCase):
         by_name = {c["name"]: c for c in matrix["configs"]}
         self.assertIn(by_name[mixed]["parent"], by_name)
         self.assertIn(by_name[by_name[mixed]["parent"]]["parent"], by_name)
+
+    def test_fastest_over_budget_does_not_hide_qualifying_runner_up(self):
+        data = self.fixture()
+        data["matrix"]["max_rss_growth"] = 0.10
+        configs = data["matrix"]["configs"]
+        base = next(
+            c for c in configs if c["precision"] == "fp64" and c["comparison_role"] == "baseline"
+        )
+        second = "within-budget"
+        configs.append(dict(base, name=second, comparison_role="candidate"))
+        for rows in data["cases"].values():
+            rows[second] = copy.deepcopy(rows[base["name"]])
+            for cfg in configs:
+                for sample in rows[cfg["name"]]["samples"]:
+                    sample.update(seconds_per_step=100.0, peak_rss_median_MiB=100.0)
+            fastest = next(
+                c["name"]
+                for c in configs
+                if c["precision"] == "fp64" and c["comparison_role"] == "candidate"
+            )
+            for sample in rows[fastest]["samples"]:
+                sample.update(seconds_per_step=90.0, peak_rss_median_MiB=111.0)
+            for sample in rows[second]["samples"]:
+                sample.update(seconds_per_step=97.0, peak_rss_median_MiB=110.0)
+        choices, matrix = shortlist(data)
+        selection = choices["small"]
+        self.assertEqual(selection["best_fp64"], fastest)
+        self.assertEqual(selection["best_fp64_finalist"], second)
+        self.assertEqual(selection["recommended"], second)
+        self.assertEqual({c["name"] for c in matrix["configs"]}, {base["name"], second})
+        for sample in data["cases"]["small"][second]["samples"]:
+            sample["seconds_per_step"] = 99.0
+        selection = shortlist(data)[0]["small"]
+        self.assertIsNone(selection["best_fp64_finalist"])
+        self.assertEqual(selection["recommended"], base["name"])
 
     def test_bad_evidence_never_enters_ranking(self):
         for change in (

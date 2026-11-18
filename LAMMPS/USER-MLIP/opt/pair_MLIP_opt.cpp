@@ -669,10 +669,6 @@ bool PairMLIPOPT::load_batched_head(const MLIPCore::mlip &model)
 
 void PairMLIPOPT::load_classic(const MLIPCore::mlip &model)
 {
-#ifdef MTP_OPT_LAB_PROFILE_STAGES
-    if (getenv("MTP_OPT_LAB_TRACE"))
-        fprintf(stderr, "MTP_OPT_LAB_PROFILE=1\n");
-#endif
     if (allocated)
         deallocate();
     mtp_workspace_.reset();
@@ -837,6 +833,10 @@ PairMLIPOPT::lab_workspace_counters(int active, int graph_moments, int width,
 
 void PairMLIPOPT::prepare_classic()
 {
+#ifdef MTP_OPT_LAB_PROFILE_STAGES
+    if (getenv("MTP_OPT_LAB_TRACE"))
+        fprintf(stderr, "MTP_OPT_LAB_PROFILE=1\n");
+#endif
     lab_work_reported_ = false;
     lab_sites_.clear();
 #ifdef MTP_OPT_LAB_DIRECT_CONTRACTION
@@ -1122,6 +1122,12 @@ void PairMLIPOPT::prepare_classic()
                                           lab_force_graph_.active_count);
 #endif
     }
+    if (MTP_OPT_LAB_GRAPH_REVERSE_PLAN >= 4 && getenv("MTP_OPT_LAB_TRACE"))
+        fprintf(stderr, "MTP_OPT_LAB_COLUMN_FORCE_RULES=%d MTP_OPT_LAB_COLUMN_REUSES=%d\n",
+                lab_force_reverse_plan_.column_rules, lab_force_reverse_plan_.column_reuses);
+    if (MTP_OPT_LAB_GRAPH_REVERSE_PLAN == 3 && getenv("MTP_OPT_LAB_TRACE"))
+        fprintf(stderr, "MTP_OPT_LAB_FIXED_FULL_RULES=%d MTP_OPT_LAB_FIXED_FORCE_RULES=%d\n",
+                lab_reverse_plan_.fixed_rules, lab_force_reverse_plan_.fixed_rules);
     if (getenv("MTP_OPT_LAB_TRACE"))
         fprintf(stderr, "MTP_OPT_LAB_GRAPH_REVERSE_PLAN=%d MTP_OPT_LAB_GRAPH_REVERSE_BLOCK=%d "
                         "MTP_OPT_LAB_REVERSE_SCHEDULE=%s blocks=%zu force_blocks=%zu "

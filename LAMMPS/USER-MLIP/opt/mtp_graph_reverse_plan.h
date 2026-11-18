@@ -6,8 +6,7 @@
 
 namespace MLIPOptGraphCPU
 {
-// This is an execution schedule, not a reordered graph. Each lane visits the
-// original rules in reverse order. Aliasing rules retain both ordered updates.
+// Blocks preserve the original accumulation order of each individual adjoint.
 struct ReversePlan
 {
     enum Kind : unsigned char
@@ -15,8 +14,18 @@ struct ReversePlan
         scalar,
         output,
         left_input,
-        right_input
+        right_input,
+        unit3,
+        contiguous_unit3,
+        unit9,
+        shared_columns
     };
+
+#if defined(MTP_OPT_LAB_GRAPH_REVERSE_PLAN) && MTP_OPT_LAB_GRAPH_REVERSE_PLAN == 3
+    static constexpr bool fixed_units = true;
+#else
+    static constexpr bool fixed_units = false;
+#endif
 
     struct Block
     {
@@ -28,6 +37,63 @@ struct ReversePlan
 
     std::vector<Block> blocks;
     int output_reuses = 0, input_reuses = 0, fallback_rules = 0;
+    int fixed_rules = 0;
+    int column_rules = 0, column_reuses = 0;
+
+    // A tile can change the order of independent rows. A shared destination
+    // must stay in one column and every output seed must be read-only.
+    void fold_columns(const std::vector<Rule> &rules)
+    {
+        std::size_t dst = 0;
+        for (std::size_t src = 0; src < blocks.size();)
+        {
+            Block tile = blocks[src];
+            const int length = tile.end - tile.begin;
+            int groups = 1;
+            auto compatible = [&](const Block &next)
+            {
+                if (next.kind != output || next.terminal != tile.terminal ||
+                    next.end - next.begin != length)
+                    return false;
+                for (int j = 0; j < length; ++j)
+                {
+                    const Rule r = rules[next.begin + j];
+                    if (r.right != rules[tile.begin + j].right)
+                        return false;
+                    // Include both the original rows and the proposed row.
+                    for (int i = next.begin; i < tile.end; ++i)
+                    {
+                        const Rule other = rules[i];
+                        if (r.left == other.out || r.right == other.out || r.out == other.left ||
+                            r.out == other.right || r.left == other.right || r.right == other.left)
+                            return false;
+                        if ((r.left == other.left || r.right == other.right) &&
+                            (i - next.begin) % length != j)
+                            return false;
+                    }
+                }
+                return true;
+            };
+            // Check the first group as well: two of its left inputs could alias
+            // across columns without appearing in any other group.
+            if (tile.kind == output && src + 1 < blocks.size() && blocks[src + 1].kind == output &&
+                compatible(tile))
+                while (groups < 4 && src + groups < blocks.size() &&
+                       compatible(blocks[src + groups]))
+                    ++groups;
+            if (groups > 1)
+            {
+                tile.begin = blocks[src + groups - 1].begin;
+                tile.kind = shared_columns;
+                tile.id = static_cast<std::uint16_t>(groups);
+                column_rules += groups * length;
+                column_reuses += (groups - 1) * length;
+            }
+            blocks[dst++] = tile;
+            src += groups;
+        }
+        blocks.resize(dst);
+    }
 
     void build(const std::vector<Rule> &rules, int mode, int limit, int active_count = -1)
     {
@@ -85,10 +151,28 @@ struct ReversePlan
                     }
                 }
             const auto id = kind == output ? last.out : kind == left_input ? last.left : last.right;
-            append({begin, end, id, end - begin == 1 ? scalar : kind, leaf});
             (kind == output ? output_reuses : input_reuses) += end - begin - 1;
+            const int length = end - begin;
+            if (fixed_units && mode == 3 && !leaf && (length == 3 || length == 9) &&
+                std::all_of(rules.begin() + begin, rules.begin() + end,
+                            [](const Rule &r)
+                            {
+                                return r.coefficient == 1;
+                            }))
+            {
+                kind = length == 3 ? unit3 : unit9;
+                if (length == 3 && rules[begin + 1].left == last.left - 1 &&
+                    rules[begin].left == last.left - 2 &&
+                    rules[begin + 1].right == last.right - 1 &&
+                    rules[begin].right == last.right - 2)
+                    kind = contiguous_unit3;
+                fixed_rules += length;
+            }
+            append({begin, end, id, end - begin == 1 ? scalar : kind, leaf});
             end = begin;
         }
+        if (mode >= 4 && active_count >= 0)
+            fold_columns(rules);
     }
 };
 
@@ -159,7 +243,78 @@ template <class Real> struct TerminalWeights
 };
 
 #ifdef MTP_OPT_LAB_GRAPH_VECTOR
-template <class Real, int W, int TerminalMode = 0, class Moment = Real>
+// The planner excludes output aliases. Inputs can coincide, so the second
+// adjoint update must see the result of the first, even in the contiguous case.
+template <int Count, bool Contiguous, class Real, int W>
+inline void reverse_unit_block(const Rule *last, const Real *values, Real *grad)
+{
+    using V = LaneVector<Real, W>;
+    for (int lane = 0; lane < W; lane += V::lanes)
+    {
+        const auto seed = V::load(grad + last->out * W + lane);
+        for (int j = 0; j < Count; ++j)
+        {
+            const int l = Contiguous ? last->left - j : last[-j].left;
+            const int r = Contiguous ? last->right - j : last[-j].right;
+            auto *right = grad + r * W + lane;
+            auto *left = grad + l * W + lane;
+            V::save(right, V::load(right) + seed * V::load(values + l * W + lane));
+            V::save(left, V::load(left) + seed * V::load(values + r * W + lane));
+        }
+    }
+}
+
+// The right input and its adjoint are independently optional for ablation.
+// Within a column the output groups execute in their original reverse order.
+template <int Groups, int Mode, int W>
+inline void reverse_columns(const ReversePlan::Block &block, const Rule *rules,
+                            const double *values, double *grad, const ForcePlan &force)
+{
+    using V = LaneVector<double, W>;
+    using Vec = typename V::Type;
+    const int length = (block.end - block.begin) / Groups;
+    const Rule *last = rules + block.end - 1;
+    for (int lane = 0; lane < W; lane += V::lanes)
+    {
+        Vec seeds[Groups];
+        for (int g = 0; g < Groups; ++g)
+        {
+            const int out = last[-g * length].out;
+            if (block.terminal)
+                for (int k = 0; k < V::lanes; ++k)
+                    seeds[g][k] = force.terminal_seeds[out - force.active_count];
+            else
+                seeds[g] = V::load(grad + out * W + lane);
+        }
+        for (int j = 0; j < length; ++j)
+        {
+            const int shared = last[-j].right * W + lane;
+            Vec value{}, acc{};
+            if constexpr (Mode & 1)
+                value = V::load(values + shared);
+            if constexpr (Mode & 2)
+                acc = V::load(grad + shared);
+            for (int g = 0; g < Groups; ++g)
+            {
+                const Rule r = last[-j - g * length];
+                const auto weight = seeds[g] * double(r.coefficient);
+                const int left = r.left * W + lane, right = r.right * W + lane;
+                if constexpr (!(Mode & 2))
+                    acc = V::load(grad + right);
+                acc += weight * V::load(values + left);
+                if constexpr (!(Mode & 2))
+                    V::save(grad + right, acc);
+                if constexpr (!(Mode & 1))
+                    value = V::load(values + right);
+                V::save(grad + left, V::load(grad + left) + weight * value);
+            }
+            if constexpr (Mode & 2)
+                V::save(grad + shared, acc);
+        }
+    }
+}
+
+template <class Real, int W, int TerminalMode = 0, class Moment = Real, int Residency = 0>
 __attribute__((noinline)) void reverse_planned(const ReversePlan &schedule, const Rule *rules,
                                                const typename std::common_type<Moment>::type *batch,
                                                Real *grad, const ForcePlan *force = nullptr,
@@ -169,6 +324,20 @@ __attribute__((noinline)) void reverse_planned(const ReversePlan &schedule, cons
     const auto &blocks = TerminalMode == 2 ? terminal->blocks : schedule.blocks;
     for (const auto &block : blocks)
     {
+        if constexpr (Residency > 0)
+        {
+            static_assert(TerminalMode == 0 && Residency <= 3);
+            if (block.kind == ReversePlan::shared_columns)
+            {
+                if (block.id == 2)
+                    reverse_columns<2, Residency, W>(block, rules, batch, grad, *force);
+                else if (block.id == 3)
+                    reverse_columns<3, Residency, W>(block, rules, batch, grad, *force);
+                else
+                    reverse_columns<4, Residency, W>(block, rules, batch, grad, *force);
+                continue;
+            }
+        }
         if constexpr (TerminalMode == 2)
         {
             if (block.terminal)
@@ -188,6 +357,25 @@ __attribute__((noinline)) void reverse_planned(const ReversePlan &schedule, cons
                     }
                 }
                 continue;
+            }
+        }
+        if constexpr (ReversePlan::fixed_units && TerminalMode == 0 &&
+                      std::is_same<Real, Moment>::value)
+        {
+            const Rule *last = rules + block.end - 1;
+            switch (block.kind)
+            {
+            case ReversePlan::contiguous_unit3:
+                reverse_unit_block<3, true, Real, W>(last, batch, grad);
+                continue;
+            case ReversePlan::unit3:
+                reverse_unit_block<3, false, Real, W>(last, batch, grad);
+                continue;
+            case ReversePlan::unit9:
+                reverse_unit_block<9, false, Real, W>(last, batch, grad);
+                continue;
+            default:
+                break;
             }
         }
         if (block.kind == ReversePlan::scalar)

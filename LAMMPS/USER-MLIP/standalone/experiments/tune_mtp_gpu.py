@@ -37,6 +37,13 @@ DEFAULT = {
     "angular": False,
     "basic": False,
     "basic_radial": "inherit",
+    "parameter_mode": "value",
+    "force_radial_transpose": False,
+    "reverse_reuse_level": 0,
+    "basic_warps": 4,
+    "basic_balance": False,
+    "angular_grouped": False,
+    "reverse_row_order": "original",
     "warp_reduction": False,
     "neighbor_lanes": 8,
     "basic_lanes": 16,
@@ -50,6 +57,13 @@ BUILD_KEYS = (
     "reverse_accumulators",
     "reverse_chunk",
     "basic_radial",
+    "parameter_mode",
+    "force_radial_transpose",
+    "reverse_reuse_level",
+    "basic_warps",
+    "basic_balance",
+    "angular_grouped",
+    "reverse_row_order",
     "reverse_levels",
     "mixed_overlay",
     "basic_transpose",
@@ -72,7 +86,14 @@ def validate_config(config, backend="CUDA", precision="fp64", level_count=None):
     if unknown:
         raise ValueError(f"Unknown grid keys: {sorted(unknown)}")
     config = dict(DEFAULT, **config)
-    for key in (*STRATEGY_KEYS, "mixed_overlay", "basic_transpose"):
+    for key in (
+        *STRATEGY_KEYS,
+        "mixed_overlay",
+        "basic_transpose",
+        "basic_balance",
+        "angular_grouped",
+        "force_radial_transpose",
+    ):
         if type(config[key]) is not bool:
             raise ValueError(f"{key} must be boolean")
     for key in (
@@ -83,6 +104,8 @@ def validate_config(config, backend="CUDA", precision="fp64", level_count=None):
         "neighbor_lanes",
         "basic_lanes",
         "basic_tile",
+        "basic_warps",
+        "reverse_reuse_level",
     ):
         if type(config[key]) is not int:
             raise ValueError(f"{key} must be an integer")
@@ -92,6 +115,24 @@ def validate_config(config, backend="CUDA", precision="fp64", level_count=None):
         raise ValueError("Invalid reverse_accumulators")
     if config["reverse_chunk"] not in (0, 32, 64, 128):
         raise ValueError("Invalid reverse_chunk")
+    if config["reverse_reuse_level"] < 0 or (
+        level_count is not None and config["reverse_reuse_level"] > level_count
+    ):
+        raise ValueError("Invalid reverse reuse level")
+    if config["parameter_mode"] not in ("value", "const", "grid-constant"):
+        raise ValueError("Invalid parameter_mode")
+    if config["parameter_mode"] == "grid-constant" and backend != "CUDA":
+        raise ValueError("grid-constant parameters require CUDA 12+ and SM70+")
+    if config["parameter_mode"] != "value" and config["basic_radial"] == "shared":
+        raise ValueError("Read-only parameters require basic_radial=inherit")
+    if config["basic_warps"] not in (2, 4, 8):
+        raise ValueError("Invalid basic_warps")
+    if (config["basic_warps"] != 4 or config["basic_balance"]) and not config["basic"]:
+        raise ValueError("Basic scheduling requires basic=true")
+    if config["angular_grouped"] and not config["angular"]:
+        raise ValueError("Angular grouped requires angular=true")
+    if config["reverse_row_order"] not in ("original", "length"):
+        raise ValueError("Invalid reverse_row_order")
     if config["basic_radial"] not in ("inherit", "shared"):
         raise ValueError("Invalid basic_radial")
     if config["basic_radial"] == "shared" and not config["basic"]:
@@ -190,11 +231,38 @@ def configurations(grid=None, maximum=64, backend="CUDA", precision="fp64", leve
     return list(unique.values())
 
 
-def select_layers(analysis, top_k=3, coverage=0.8, explicit=None):
+def measured_layer_scores(analysis, profile, backend):
+    """Validate externally measured total layer times for this exact model."""
+    if not isinstance(profile, dict):
+        raise TypeError("Layer profile must be an object")
+    if (
+        profile.get("source_sha256") != analysis.get("source_sha256")
+        or profile.get("backend") != backend
+    ):
+        raise ValueError("Layer profile model hash or backend mismatch")
+    times = profile.get("layer_time_us")
+    expected = {str(row["level"]) for row in analysis["layers"]}
+    if not isinstance(times, dict) or set(times) != expected:
+        raise ValueError("Layer profile must cover every model level exactly once")
+    if any(
+        type(value) not in (int, float) or not math.isfinite(value) or value < 0
+        for value in times.values()
+    ):
+        raise ValueError("Layer profile times must be finite nonnegative numbers")
+    if expected and (sum(times.values()) <= 0 or not math.isfinite(sum(times.values()))):
+        raise ValueError("Layer profile has no measured work")
+    return {int(key): value for key, value in times.items()}
+
+
+def select_layers(analysis, top_k=3, coverage=0.8, explicit=None, measured=None):
     """Shortlist expensive reverse levels without requiring a GPU profiler."""
     if top_k < 1 or not 0 < coverage <= 1:
         raise ValueError("Layer top-k must be positive and coverage in (0, 1]")
-    ranked = sorted(analysis["layers"], key=lambda row: (-row["priority_score"], row["level"]))
+    rows = [
+        dict(row, priority_score=measured[row["level"]]) if measured is not None else row
+        for row in analysis["layers"]
+    ]
+    ranked = sorted(rows, key=lambda row: (-row["priority_score"], row["level"]))
     total = sum(row["priority_score"] for row in ranked)
     if explicit is not None:
         if (
@@ -220,7 +288,11 @@ def select_layers(analysis, top_k=3, coverage=0.8, explicit=None):
     return {
         "levels": selected,
         "ranked_levels": [row["level"] for row in ranked],
-        "selection": "explicit" if explicit is not None else "static_priority",
+        "selection": "explicit"
+        if explicit is not None
+        else "measured_time"
+        if measured is not None
+        else "static_priority",
         "top_k": top_k,
         "requested_coverage": coverage,
         "achieved_coverage": score / total if total else 0.0,
@@ -254,17 +326,18 @@ def layer_config(config, levels, policy):
     return result
 
 
-def refine_layers(seed, levels, policies, evaluate, known=(), budget=12):
-    """Bounded joint probes followed by one measured coordinate sweep.
+def refine_layers(seed, levels, policies, evaluate, known=(), budget=12, beam_width=1, rounds=1):
+    """Bounded joint probes followed by measured coordinate beam sweeps.
 
     evaluate must return a passed/rejected candidate after the usual precision
     and memory gates. The same frozen baseline is used throughout the search.
     """
-    if budget < 0 or seed["status"] != "passed":
+    if budget < 0 or seed["status"] != "passed" or beam_width < 1 or rounds < 1:
         raise ValueError("Layer search needs a passed seed and a nonnegative budget")
     cache = {json.dumps(item["config"], sort_keys=True): item for item in (*known, seed)}
     search = {"seed": seed["name"], "levels": levels, "budget": budget, "evaluated": 0, "trace": []}
-    best = seed
+    beam = [seed]
+    search.update(beam_width=beam_width, rounds=rounds, completed_rounds=0)
 
     def probe(parent, targets, policy, stage):
         config = layer_config(parent["config"], targets, policy)
@@ -290,18 +363,29 @@ def refine_layers(seed, levels, policies, evaluate, known=(), budget=12):
         return item if item["status"] == "passed" else None
 
     def round_(targets, stage):
-        nonlocal best
-        parent = best
-        for policy in policies:
-            candidate = probe(parent, targets, policy, stage)
-            if candidate is not None and candidate["score_ratio"] < best["score_ratio"]:
-                best = candidate
+        nonlocal beam
+        candidates = {json.dumps(item["config"], sort_keys=True): item for item in beam}
+        for parent in beam:
+            for policy in policies:
+                candidate = probe(parent, targets, policy, stage)
+                if candidate is not None:
+                    candidates[json.dumps(candidate["config"], sort_keys=True)] = candidate
+        beam = sorted(candidates.values(), key=lambda item: item["score_ratio"])[:beam_width]
 
     if levels:
         round_(levels, "layer_joint")
-        for level in levels:
-            round_([level], "layer_coordinate")
+        for cycle in range(rounds):
+            previous = [item["name"] for item in beam]
+            for level in levels:
+                round_(
+                    [level], "layer_coordinate" if cycle == 0 else f"layer_coordinate_{cycle + 1}"
+                )
+            search["completed_rounds"] += 1
+            if previous == [item["name"] for item in beam]:
+                break
+    best = beam[0]
     search["winner"] = best["name"]
+    search["final_beam"] = [item["name"] for item in beam]
     search.setdefault("budget_exhausted", False)
     return best, search
 
@@ -410,9 +494,22 @@ def require_strategies(log, config):
 
 def generator_options(config):
     result = []
-    for key in ("mixed_overlay", "basic_transpose"):
+    for key in ("mixed_overlay", "basic_transpose", "basic_balance", "angular_grouped"):
         if config[key]:
             result.append("--" + key.replace("_", "-"))
+    result.extend(
+        [
+            "--basic-warps",
+            str(config["basic_warps"]),
+            "--reverse-row-order",
+            config["reverse_row_order"],
+        ]
+    )
+    result.extend(["--parameter-mode", config["parameter_mode"]])
+    if config["force_radial_transpose"]:
+        result.append("--force-radial-transpose")
+    if config["reverse_reuse_level"]:
+        result.extend(["--reverse-reuse-level", str(config["reverse_reuse_level"])])
     if config["reverse_levels"]:
         result.extend(["--reverse-levels", json.dumps(config["reverse_levels"], sort_keys=True)])
     return result
@@ -478,6 +575,23 @@ def main():
     parser.add_argument(
         "--focus-levels", type=int, nargs="+", help="Override the automatic shortlist"
     )
+    parser.add_argument(
+        "--layer-profile",
+        type=Path,
+        help="Measured total reverse-layer times (JSON), with model SHA-256 and backend",
+    )
+    parser.add_argument(
+        "--layer-beam-width",
+        type=int,
+        default=1,
+        help="Passed configurations retained during each search step",
+    )
+    parser.add_argument(
+        "--layer-rounds",
+        type=int,
+        default=1,
+        help="Maximum coordinate sweeps within the same candidate budget",
+    )
     parser.add_argument("--layer-policies", type=Path, help="JSON list of per-level policy probes")
     parser.add_argument(
         "--max-layer-candidates",
@@ -496,15 +610,30 @@ def main():
         or not math.isfinite(args.max_memory_growth_percent)
         or args.max_memory_growth_percent < 0
         or args.max_layer_candidates < 0
+        or not 1 <= args.layer_beam_width <= 16
+        or not 1 <= args.layer_rounds <= 16
     ):
         parser.error("Invalid counts, gain threshold, GPU id or memory bound")
-    if args.layer_search == "off" and (args.focus_levels or args.layer_policies):
+    if args.layer_search == "off" and (
+        args.focus_levels
+        or args.layer_policies
+        or args.layer_profile
+        or args.layer_beam_width != 1
+        or args.layer_rounds != 1
+    ):
         parser.error("Focus levels and layer policies require --layer-search auto")
     try:
         analysis = analyze_graph(*graph_arrays(args.model.read_text(encoding="latin-1"))[:4])
         analysis["source_sha256"] = sha256(args.model)
+        measured = (
+            measured_layer_scores(
+                analysis, json.loads(args.layer_profile.read_text()), args.backend
+            )
+            if args.layer_profile
+            else None
+        )
         selection = select_layers(
-            analysis, args.layer_top_k, args.layer_coverage, args.focus_levels
+            analysis, args.layer_top_k, args.layer_coverage, args.focus_levels, measured
         )
         policies = layer_policies(
             json.loads(args.layer_policies.read_text()) if args.layer_policies else None
@@ -538,7 +667,16 @@ def main():
             "selection": selection,
             "policies": policies,
             "max_additional_candidates": args.max_layer_candidates,
-            "method": "joint probes, then one coordinate sweep from the best passed initial candidate",
+            "method": "joint probes, then bounded coordinate beam sweeps",
+            "beam_width": args.layer_beam_width,
+            "rounds": args.layer_rounds,
+            "profile": {
+                "path": str(args.layer_profile.resolve()),
+                "sha256": sha256(args.layer_profile),
+                "layer_time_us": measured,
+            }
+            if args.layer_profile
+            else None,
             "adaptive_configs": [],
         },
     }
@@ -765,7 +903,14 @@ def main():
     summary["initial_scan_winner"] = best["name"]
     if args.layer_search == "auto":
         best, summary["layer_search"] = refine_layers(
-            best, selection["levels"], policies, evaluate, records, args.max_layer_candidates
+            best,
+            selection["levels"],
+            policies,
+            evaluate,
+            records,
+            args.max_layer_candidates,
+            args.layer_beam_width,
+            args.layer_rounds,
         )
     else:
         summary["layer_search"] = {"mode": "off"}

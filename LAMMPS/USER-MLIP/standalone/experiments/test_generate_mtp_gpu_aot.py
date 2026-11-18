@@ -5,6 +5,7 @@ import unittest
 
 from generate_mtp_gpu_aot import (
     analyze_graph,
+    basic_layout,
     generate,
     normalize_reverse_levels,
     schedule,
@@ -24,6 +25,100 @@ def deep_fixture():
 
 
 class GpuAotTests(unittest.TestCase):
+    def test_cross_row_operands_are_shared_only_inside_selected_reverse_tile(self):
+        # Destinations 0 and 1 both read m[2] on the first reverse level.
+        graph = (3, 6, [(0, 2, 1, 3), (1, 2, 2, 4), (3, 4, 1, 5)], [5])
+        plain, _ = generate(*graph, "fixture")
+        code, report = generate(*graph, "fixture", reverse_reuse_level=1, mixed_overlay=True)
+        self.assertNotIn("cached_2", plain)
+        self.assertEqual(report["reused_operand_count"], 1)
+        self.assertEqual(code.count("const MomentReal cached_2 ="), 1)
+        self.assertEqual(code.count("* cached_2;"), 2)
+        for level in (-1, 3, True):
+            with self.assertRaises(ValueError):
+                generate(*graph, "fixture", reverse_reuse_level=level)
+
+    def test_force_radial_transpose_covers_full_and_partial_angular_tiles(self):
+        code, _ = generate(
+            *test_fixture(),
+            "fixture",
+            angular_rows=[(0, 1, 1, 0), (1, 1, 1, 0), (0, 0, 0, 2)],
+            angular_grouped=True,
+            force_radial_transpose=True,
+        )
+        self.assertIn("#define MTP_GPU_FORCE_RADIAL_TRANSPOSE 1", code)
+        self.assertIn("val += a * vm[1 * blockDim.x];", code)
+        self.assertIn("const double dm_1 = dm[1 * blockDim.x];", code)
+        self.assertNotIn("= dm[1];", code)
+
+    def test_readonly_parameter_generation_and_mutable_radial_rejection(self):
+        for mode in ("const", "grid-constant"):
+            code, report = generate(*test_fixture(), "fixture", parameter_mode=mode)
+            self.assertEqual(report["parameter_mode"], mode)
+            self.assertIn("#define MTP_GPU_AOT_PARAMETER const", code)
+            if mode == "grid-constant":
+                self.assertIn("__grid_constant__", code)
+            with self.assertRaises(ValueError):
+                generate(*test_fixture(), "fixture", parameter_mode=mode, basic_radial="shared")
+
+    def test_basic_balancing_preserves_moment_groups(self):
+        rows = [
+            (mu, degree, 0, 0)
+            for degree, count in enumerate((11, 2, 9, 3, 8, 1))
+            for mu in range(count)
+        ]
+        for warps in (2, 4, 8):
+            layout = basic_layout(rows, warps, True)
+            indices = [i for group in layout for _, entries in group for i, _ in entries]
+            self.assertEqual(sorted(indices), list(range(len(rows))))
+            for group in layout:
+                for angular, entries in group:
+                    self.assertEqual(
+                        entries, [(i, row[0]) for i, row in enumerate(rows) if row[1:] == angular]
+                    )
+        old = basic_layout(rows)
+        balanced = basic_layout(rows, 4, True)
+        peak = lambda layout: max(sum(len(entries) for _, entries in group) for group in layout)
+        self.assertLess(peak(balanced), peak(old))
+        for warps in (0, 3, 16, True):
+            with self.assertRaises(ValueError):
+                basic_layout(rows, warps)
+
+    def test_grouped_force_and_large_basic_layout(self):
+        rows = [(0, i, 0, 0) for i in range(300)]
+        _, report = generate(
+            300, 300, [], [0], "large", angular_rows=rows, basic_warps=8, basic_balance=True
+        )
+        self.assertTrue(report["basic_register_supported"])
+        self.assertLessEqual(max(report["basic_slots_per_lane"]), 64)
+        _, fallback = generate(300, 300, [], [0], "large", angular_rows=rows)
+        self.assertFalse(fallback["basic_register_supported"])
+        code, _ = generate(
+            *test_fixture(),
+            "fixture",
+            angular_rows=[(0, 1, 1, 0), (1, 1, 1, 0), (0, 0, 0, 2)],
+            angular_grouped=True,
+        )
+        self.assertIn("blockDim.y != 4 || begin != 0 || end < 3", code)
+        self.assertIn("const double vm_0 = vm[0]", code)
+        self.assertIn("angular_force_generic(adj", code)
+
+    def test_reverse_length_order_preserves_each_row(self):
+        import re
+
+        old, before = generate(*test_fixture(), "fixture")
+        new, after = generate(*test_fixture(), "fixture", reverse_row_order="length")
+        # Whole independent rows may move; arithmetic within a row must not.
+        pattern = r"double sum0 = 0.0;(.*?)a\[(\d+) \* n\] (?:\+?=)"
+        self.assertEqual(
+            sorted(re.findall(pattern, old, re.DOTALL)), sorted(re.findall(pattern, new, re.DOTALL))
+        )
+        self.assertEqual(
+            before["mixed_workspace_bytes_per_center"], after["mixed_workspace_bytes_per_center"]
+        )
+        with self.assertRaises(ValueError):
+            generate(*test_fixture(), "fixture", reverse_row_order="typo")
+
     def test_deep_graph_arbitrary_levels_and_derivatives(self):
         import re
 

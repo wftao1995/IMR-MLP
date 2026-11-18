@@ -236,6 +236,22 @@ def validate_markers(config, text):
             f"MTP_OPT_LAB_GRAPH_REVERSE_BLOCK={config.get('reverse_block', 8)}",
             "MTP_OPT_LAB_REVERSE_SCHEDULE=packed",
         ]
+    if config.get("reverse_plan", 0) >= 4:
+        counts = observed.get("COLUMN_FORCE_RULES", ())
+        if not counts or any(not n.isdecimal() or int(n) <= 0 for n in counts):
+            raise RuntimeError("shared-column force blocks inactive")
+    if config.get("reverse_plan") == 3:
+        # Nonlinear heads always use the full schedule. Linear force steps
+        # may instead select the separately packed force graph.
+        keys = ["FIXED_FULL_RULES"]
+        if not config.get("full_graph"):
+            keys.append("FIXED_FORCE_RULES")
+        for key in keys:
+            count = next(iter(observed.get(key, ())), "")
+            if not count.isdecimal() or int(count) <= 0:
+                raise RuntimeError(
+                    f"fixed FP64 reverse blocks inactive: {key}={count or 'missing'}"
+                )
     if ("MTP_OPT_LAB_GRAPH_PRECISION=fp32" in text) != (config["precision"] == "fp32"):
         raise RuntimeError("graph precision marker mismatch")
     if config.get("pipeline") == "current":

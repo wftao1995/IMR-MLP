@@ -20,6 +20,7 @@ from tune_mtp_suite import build, read_spec, screen, write_json
 
 HERE = Path(__file__).resolve().parent
 DELEGATES = {
+    "reverse-access": ("analyze_reverse_access.py", []),
     "profile-report": ("analyze_mtp_profile.py", []),
     "export": ("mtp_cpu_deploy.py", ["export"]),
     "check": ("mtp_cpu_deploy.py", ["check"]),
@@ -104,6 +105,7 @@ def main(argv=None):
         "--output", type=Path, required=True, help="new directory for metadata and reader build"
     )
     p.add_argument("--model-probe", type=Path, help="optional prebuilt mtp_model_probe")
+    p.add_argument("--portfolio", choices=("full", "compact", "fp64-reverse"), default="full")
     p.add_argument("--build-jobs", type=positive_int, default=4)
     p.add_argument("--compiler")
     p.add_argument(
@@ -134,7 +136,7 @@ def main(argv=None):
         )
         p.add_argument("--build-cache", type=Path)
         p.add_argument("--build-jobs", type=positive_int, default=4)
-        p.add_argument("--portfolio", choices=("full", "compact"))
+        p.add_argument("--portfolio", choices=("full", "compact", "fp64-reverse"))
         p.add_argument("--model-jobs", type=positive_int, default=1)
         p.add_argument("--model-probe", type=Path)
         p.add_argument("--zstd", action="store_true", default=None)
@@ -183,7 +185,7 @@ def main(argv=None):
             )
             info = inspect_model(args.model, probe)
             write_json(out / "model-info.json", info)
-            candidates = model_candidates(info, {})
+            candidates = model_candidates(info, {"portfolio": args.portfolio})
             write_json(out / "candidates.json", candidates)
             print(json.dumps({k: v for k, v in info.items() if k != "basic_indices"}, indent=2))
             return 0

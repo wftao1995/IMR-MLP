@@ -857,7 +857,9 @@ def build_plugins(args, configs, output: Path, headers: dict, env: dict) -> None
         name = config["name"]
         build = output / "builds" / name
         arch = args.arch_flags + (" -mprefer-vector-width=512" if config["v512"] else "")
-        header = headers[config.get("contraction", "legacy")]
+        header = (
+            headers[config.get("contraction", "legacy")] if config["basic"] == "generated" else None
+        )
         flags = {key: "OFF" for key in switches}
         flags.update(
             MTP_LAB_PROFILE_STAGES="ON" if config.get("profile_stages") else "OFF",
@@ -870,7 +872,7 @@ def build_plugins(args, configs, output: Path, headers: dict, env: dict) -> None
             MTP_LAB_FORWARD_GRAPH_PROMOTE="ON" if config.get("forward_graph_promote") else "OFF",
             MTP_LAB_TERMINAL_PROJECTION="ON" if config.get("terminal_projection") else "OFF",
             MTP_LAB_SIMD_BASIC="ON" if config["basic"] == "simd" else "OFF",
-            MTP_LAB_BASIC_HEADER=str(header) if config["basic"] == "generated" else "",
+            MTP_LAB_BASIC_HEADER=str(header) if header else "",
             MTP_LAB_GRAPH_HEADER="",
             MTP_LAB_NEIGHBOR_WIDTH="0",
             MTP_LAB_FORWARD_NEIGHBOR_WIDTH="0",

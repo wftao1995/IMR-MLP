@@ -792,7 +792,9 @@ template <bool Nonlinear> void PairMLIPOPT::compute_batched()
                 lab_force_reverse_plan_, lab_force_graph_.rules.data(), batch, grad, &lab_force_graph_,
                 &terminal_weights);
 #else
-            MLIPOptGraphCPU::reverse_planned<LabAdjointReal, width, 0, LabGraphReal>(
+            constexpr int residency =
+                MTP_OPT_LAB_GRAPH_REVERSE_PLAN >= 4 ? MTP_OPT_LAB_GRAPH_REVERSE_PLAN - 3 : 0;
+            MLIPOptGraphCPU::reverse_planned<LabAdjointReal, width, 0, LabGraphReal, residency>(
                 lab_force_reverse_plan_, lab_force_graph_.rules.data(), batch, grad,
                 &lab_force_graph_);
 #endif
