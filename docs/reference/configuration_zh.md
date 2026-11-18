@@ -109,8 +109,8 @@ MaxVol、FPS/CUR 与拥挤度命令从 `builder:` 和 `selector:` 块读取构�
 | `relax:constraint_loops` | int | `5` | AUL 外层乘子更新的轮数（仅 AUL 生效，SQP/NLC 忽略） |
 | `relax:stepmax` | float | `0.1` | 每次变量更新的最大允许步长 |
 | `relax:pressure` | float | 0.0 | 外部静水压 (GPa) |
-| `relax:external_stress` | str | — | 外部应力张量，3 或 6 个分量 (GPa) |
-| `relax:stiffness` | str | — | 应变模式的刚度，6 个分量 (GPa) |
+| `relax:external_stress` | str | 空 | 外部应力张量，3 或 6 个分量 (GPa) |
+| `relax:stiffness` | str | 空 | 应变模式的刚度，6 个分量 (GPa) |
 
 ### 几何控制
 
@@ -126,9 +126,9 @@ MaxVol、FPS/CUR 与拥挤度命令从 `builder:` 和 `selector:` 块读取构�
 | `relax:selective_dynamics` | bool | no | 启用选择性动力学过滤 |
 | `relax:cartesian` | bool | no | 使用笛卡尔坐标 (yes) 或分数坐标 (no) |
 | `relax:car_mode` | bool | no | cartesian 的别名 |
-| `relax:couple` | int | — | 晶格矢量耦合模式：`0` 不耦合，`1` a-b，`2` b-c，`3` c-a，`4` 全耦合 |
-| `relax:strain_mask` | str | — | 晶格/应变分量掩码（应变模式 6 个值，晶格模式 9 个值；1=弛豫 0=固定） |
-| `relax:lattice_mask` | str | — | strain_mask 的别名 |
+| `relax:couple` | int | 0 | 晶格矢量耦合模式：`0` 不耦合，`1` a-b，`2` b-c，`3` c-a，`4` 全耦合 |
+| `relax:strain_mask` | str | 空 | 晶格/应变分量掩码（应变模式 6 个值，晶格模式 9 个值；1=弛豫 0=固定） |
+| `relax:lattice_mask` | str | 空 | strain_mask 的别名 |
 
 ### 收敛容差
 
@@ -164,9 +164,9 @@ MaxVol、FPS/CUR 与拥挤度命令从 `builder:` 和 `selector:` 块读取构�
 | `relax:lf_file` | path | `LINEAR_TRANSFORM` | 线性变换定义文件 |
 | `relax:vib_file` | path | `VIB_CONSTRAINT` | 振动简正模式文件 |
 | `relax:seldyn_file` | path | `SELECTIVE_DYNAMICS` | 选择性动力学配置文件 |
-| `relax:precond_file` | path | 空（不读取） | 预处理配置文件 |
+| `relax:precond_file` | path | 空 | 对角优化缩放文件：先写 `n`，再写全坐标下的 `n` 个有限正值；覆盖 `dprecond`/stiffness，但不是完整 Hessian。与 `lbfgspp`、`keep_symm`、VIB/VIB2、`force_switchoff_scaling` 或外部修改器互斥 |
 
-对应的开关为真且文件存在时才会读取；文件格式见[约束下的弛豫计算](../advanced/relax-controls_zh.md)。
+约束文件仅在对应开关为真时读取；设置 `relax:precond_file` 后即读取。文件格式见[约束下的弛豫计算](../advanced/relax-controls_zh.md)。
 
 ### 轨迹输出
 
@@ -192,6 +192,8 @@ MaxVol、FPS/CUR 与拥挤度命令从 `builder:` 和 `selector:` 块读取构�
 | 键 | 默认值 | 描述 |
 |-----|---------|-------------|
 | `relax:bfgs_m` | `15` | L-BFGS 记忆参数 |
+| `relax:mdmin:dt` | `0.2` | 阻尼 MD 最小化器的正时间步（仅 `mdmin`） |
+| `relax:quickmin:dt` | `0.2` | QuickMin 的正时间步（仅 `quickmin`） |
 | `relax:gd:step_max_init_cell` | `0.1` | GD：晶胞初始最大步长 |
 | `relax:gd:step_upscale` | `1.2` | GD：步长放大因子 |
 | `relax:gd:step_downscale` | `0.2` | GD：步长缩小因子 |
@@ -259,9 +261,10 @@ VarPro 和条件线性精修控制属于 `trainnlpot`。可用 `imrmlp <command>
 `fit:device`、`fit:gpu_id`、`fit:gpu_device_loss`、`fit:gpu_deterministic_reduction`，
 正批次上限（默认 4096 原子 / 32 构型）、`fit:gpu_memory_mib`（256）、
 `fit:gpu_workspace_mib`（64）及 `fit:gpu_curvature_host_mib`（128，仅 CUDA 线性曲率）。
-MiB 为 2²⁰ 字节，详见 [trainmtp GPU 训练](../development/trainmtp-gpu_zh.md)。
+MiB 为 2^20 字节，详见 [trainmtp GPU 训练](../development/trainmtp-gpu_zh.md)。
 下方 GPU 表描述 `trainnlpot`；自动批次、显存比例和批次缓存为该训练器的设置。
-`train_linear` 和 Python 训练仍只支持 CPU。
+`train_linear`、Python 线性拟合与性质目标仍只支持 CPU；Python `NonlinearTrainer`
+通过 `device=` 使用与 `trainnlpot` 相同的 GPU 路径。
 
 ### 数据集与 I/O
 
@@ -269,8 +272,6 @@ MiB 为 2²⁰ 字节，详见 [trainmtp GPU 训练](../development/trainmtp-gpu
 |-----|------|-------------|
 | `fit:save_to` | path | 已接受迭代的系数检查点基础路径（`trainnlpot` 追加 `.iter-NNNNNN.mtp`） |
 | `fit:save_every` | int | 每 N 个已接受的优化器迭代保存一次系数检查点 |
-| `fit:lfit_eng_only` | bool | 线性拟合仅使用能量 |
-| `fit:lfit_fastalgo` | bool | 使用快速线性拟合算法 |
 | `fit:device` | `cpu`（默认）、`cuda`、`hip` 或 `dcu` | 训练计算后端；`dcu` 是 `hip` 的别名。GPU 支持兼容的普通 MTP、MTP-M 与 SOG 模型，限制见 [GPU 指南](../development/cuda_zh.md) |
 | `fit:gpu_id` | int | GPU 设备编号；`-1` 按节点内 MPI rank 自动映射 |
 
@@ -285,6 +286,9 @@ MiB 为 2²⁰ 字节，详见 [trainmtp GPU 训练](../development/trainmtp-gpu
 | `fit:gpu_deterministic_reduction` | bool | false | 使用有序、可复现的 GPU 归约进行诊断 |
 | `fit:gpu_radial_parameter_tile` | int | 128 | 每个径向参数部分梯度分块包含的参数数目 |
 | `fit:gpu_cache_batches` | bool | true | 在优化器多次回调之间缓存固定全量数据在主机端打包的批次与标签 |
+| `fit:gpu_hvp_memory_mib` | int | 256 | GPU 曲率暂存的设备预算 |
+| `fit:gpu_hvp_host_memory_mib` | int | 128 | GPU 曲率暂存的主机预算 |
+| `fit:linear_refit_gpu_workspace_mib` | int | 64 | 线性重拟合的 GPU 工作区预算 |
 
 缓存可避免在重复全量回调中重建 CSR 拓扑和标签，代价是与打包数据量
 成比例的主机内存。随机或部分 SGD 选择不会使用全量缓存。多 GPU 采用
@@ -314,6 +318,8 @@ MiB 为 2²⁰ 字节，详见 [trainmtp GPU 训练](../development/trainmtp-gpu
 |-----|------|---------|-------------|
 | `fit:weight_L1` | float | 0 | L1 正则化权重 |
 | `fit:weight_L2` | float | 1e-10 | L2 正则化权重 |
+| `fit:weight_reg` | float | 1e-10 | `fit:weight_L2` 的已弃用别名 |
+| `fit:debug` | int | 0 | 调试输出级别（`1`–`10`；`0` 关闭） |
 | `fit:weight_rad_w0` | float | 1e-8 | 径向光滑性：0 阶导数 |
 | `fit:weight_rad_w1` | float | 0 | 径向光滑性：1 阶导数 |
 | `fit:weight_rad_w2` | float | 0 | 径向光滑性：2 阶导数 |
@@ -419,6 +425,8 @@ MiB 为 2²⁰ 字节，详见 [trainmtp GPU 训练](../development/trainmtp-gpu
 | `fit:hessian_weight` | `0` | 稠密 Hessian 标签权重 |
 | `fit:hessian_pow` | `0` | Hessian 原子数幂次 |
 | `fit:hessian_fd_step` | `1e-4` | Hessian 有限差分步长 |
+| `fit:curvature_method` | `finite_difference` | `finite_difference` 或 `analytic`；解析曲率要求兼容的 CPU 模型与训练设置 |
+| `fit:final_linear_refit` | `true` | 非线性优化后重新拟合线性参数 |
 | `fit:objective-convention` | `legacy` | `legacy` 或共享 mean-moments 目标 |
 | `fit:l2-reference` | `native` | `native`、`mean` 或 `sum` |
 | `fit:objective-report` | — | 可选的 TSV 目标报告 |
@@ -454,14 +462,34 @@ MiB 为 2²⁰ 字节，详见 [trainmtp GPU 训练](../development/trainmtp-gpu
 | `fit:sog_zero_init_range` | `0.1` | SOG 零初始化范围 |
 | `fit:les_zero_init_seed` | `5489` | LES 初始化种子 |
 | `fit:curvature_precondition` | — | 曲率预条件模式 |
-| `fit:gn_probes` | — | Gauss-Newton 探针数 |
-| `fit:gn_update` | — | Gauss-Newton 更新间隔 |
-| `fit:gn_seed` | — | Gauss-Newton 探针种子 |
-| `fit:gn_floor` | — | Gauss-Newton 特征值下界 |
+| `fit:gn_probes` | `8` | Gauss-Newton 探针数 |
+| `fit:gn_update` | `20` | Gauss-Newton 更新间隔 |
+| `fit:gn_seed` | `5489` | Gauss-Newton 探针种子 |
+| `fit:gn_floor` | `1e-12` | Gauss-Newton 特征值下界 |
 | `fit:parameter_scaling` | `none` | 逐参数缩放模式 |
 | `fit:scale_floor` | `1e-3` | 参数缩放下界 |
 | `fit:scale_ceiling` | `0.1` | 参数缩放上界 |
 | `fit:scaled_step_max` | `0` | 缩放坐标中的最大步长 |
+
+### 性质目标
+
+`trainmtp` 与 `trainnlpot` 通过版本 1 的性质规范加入物理性质项，该规范与
+`fit_properties` 相同；见[物理性质训练](../advanced/property-training_zh.md)。性质
+训练要求 `fit:device=cpu`、仅软目标，并输出 `.gpm` 模型。
+
+| 键 | 默认值 | 描述 |
+|-----|---------|-------------|
+| `fit:properties` | — | 性质规范 JSON；其中的路径相对该文件解析 |
+| `fit:property_weight` | `1` | 性质残差的整体权重，有限且非负 |
+| `fit:property_report` | — | JSON 报告路径 |
+| `fit:property_sampling` | `full` | `full`，或 `groups` 表示每次更新抽取部分观测组 |
+| `fit:property_groups_per_update` | `1` | `groups` 采样时每次更新抽取的组数，至少为 1 |
+| `fit:property_seed` | `1729` | 采样种子 |
+| `fit:property_retries` | `12` | 性质更新允许的回溯重试次数 |
+| `fit:validation_objective` | `efs` | `efs`、`properties` 或 `joint` |
+| `fit:validation_efs_scale` | `-1` | joint 验证的 EFS 尺度，joint 时必须为正 |
+| `fit:validation_efs_weight` | `-1` | joint 验证的 EFS 权重，非负 |
+| `fit:validation_property_weight` | `-1` | joint 验证的性质权重，非负 |
 
 ---
 
@@ -476,15 +504,14 @@ MiB 为 2²⁰ 字节，详见 [trainmtp GPU 训练](../development/trainmtp-gpu
 |---|---|---|---|
 | `al:mode` | str | `none` | `maxvol` 启用监控，`none` 关闭 |
 | `al:state_file` | path | MaxVol 必需 | 已保存的主动集（`.sel`，v10） |
-| `al:index_file` | path | — | 评分器可选的物种索引表 |
+| `al:index_file` | path | 空 | 评分器可选的物种索引表 |
 | `al:threshold` | float | 2.01 | 超过此等级时收集候选 |
 | `al:threshold_break` | float | 100.0 | 超过此等级时由调用方停止弛豫 |
 | `al:interval` | int | 1 | 每 N 次求值检查一次，必须为正数 |
 | `al:export_file` | path | `al_candidates.xyz` | 候选输出文件 |
 | `al:sparsify_to` | int | 1000 | 导出候选池的最大大小；非正数清空候选池 |
 | `al:sparsify_method` | str | `fps` | `fps` 或 `random` |
-| `al:source` | str | `external` | `external` 外部主动集或 `embedded` GPM 内嵌会话 |
-| `al:committee_prefix` | str | — | committee 成员模型文件前缀 |
+| `al:source` | str | 空 | 留空表示外部主动集；GPM 束内部写 `embedded`，其他取值会被拒绝 |
 
 在普通弛豫配置中加入以下 section，再执行 `imrmlp relax relax.ini`：
 
@@ -513,60 +540,60 @@ export_file     candidates.xyz
 | `neb:variablespring` | bool | no | 可变弹簧常数 |
 | `neb:iref` | int | `-1` | 参考晶胞：-1=最终，-2=平均 |
 | `neb:selective_dynamics` | bool | no | 选择性动力学 |
-| `neb:cmask` | str | — | 晶胞参数掩码（9 个分量） |
+| `neb:cmask` | str | `111111111` | 晶胞参数掩码（9 个分量） |
 | `neb:symm_strain` | bool | yes | 对称应变张量 |
 | `neb:recast_atomic_force` | bool | yes | 为 VC-NEB 配合 symm_strain 重铸力 |
 | `neb:pressure` | float | 0.0 | VC-NEB 的外部压力 |
 | `neb:write_traj` | bool | no | 写入优化轨迹 |
-| `neb:trjfile` | path | — | 轨迹文件名 |
+| `neb:trjfile` | path | `nebtraj.cfg` | 轨迹文件名 |
 | `neb:trjformat` | str | `mlpcfg` | 轨迹文件格式 |
 | `neb:nblocks` | int | `5` | 轨迹输出间隔；`stable-v1` 按接受步计数，`legacy` 按力评估计数 |
 | `neb:cellweight` | float | 100.0 | VC-NEB 切线、弹簧与广义力统一使用的晶胞坐标度量权重 |
 | `neb:min_images` | int | 5 | 最小总图像数（包含端点） |
 | `neb:max_images` | int | 20 | 最大总图像数（包含端点） |
 | `neb:solver_policy` | str | `legacy` | 数值策略：`legacy` 或 `stable-v1` |
-| `neb:max_cell_strain` | float | — | 单步最大晶胞应变 |
-| `neb:max_force_evaluations` | int | — | 力求值次数上限 |
+| `neb:max_cell_strain` | float | 0.002 | 单步最大晶胞应变 |
+| `neb:max_force_evaluations` | int | 0 | 力求值次数上限 |
 | `neb:diagnostics` | path | 空 | 可选的接受状态诊断 CSV 文件名 |
 | `neb:vally` / `neb:valley` | bool | 否 | 启用 valley 路径修正 |
 | `neb:pin` | bool | 否 | 固定爬坡图像和谷底图像 |
 | `neb:ciival` | 6 floats | `100 100 100 50 50 50` | 晶胞坐标缩放正权重，顺序为 `xx yy zz yz xz xy` |
-| `neb:apply_scal` | bool | — | 应用标量路径修正 |
-| `neb:omp_mode` | str | — | 力求值的 OpenMP 调度模式 |
+| `neb:apply_scal` | bool | 否 | 应用标量路径修正 |
+| `neb:omp_mode` | str | `images` | 力求值的 OpenMP 调度模式 |
 | `neb:check_mic` | bool | 是 | 检查最小镜像约定 |
-| `neb:restore_F_cholesky` | bool | — | 在 Cholesky 坐标系恢复力 |
+| `neb:restore_F_cholesky` | bool | 是 | 在 Cholesky 坐标系恢复力 |
 | `neb:periodic_subspace` | bool | 否 | 在部分周期边界变胞 NEB 中使用周期/非周期混合坐标 |
 | `neb:keep_symm` | bool | 否 | 保持路径初始对称性 |
 | `neb:symprec` | float | `1e-5` | 对称性容差 |
-| `neb:symmetry_operations` | — | — | 显式对称操作 |
+| `neb:symmetry_operations` | — | 空 | 显式对称操作 |
 | `neb:symmetry_diagnostics` | path | 空 | 可选的对称性报告文件名 |
-| `neb:perturb_amplitude` | float | — | 路径扰动幅度 |
-| `neb:perturb_seed` | int | — | 路径扰动种子 |
+| `neb:perturb_amplitude` | float | 0 | 路径扰动幅度 |
+| `neb:perturb_seed` | int | 0 | 路径扰动种子 |
 | `neb:symmetry_release` | path | 空 | 运行结束后对称性解除检查的新输出目录；空值禁用 |
-| `neb:symmetry_release_trials` | int | — | 对称性解除尝试次数 |
-| `neb:symmetry_release_seed` | int | — | 对称性解除种子 |
-| `neb:symmetry_release_steps` | int | — | 对称性解除优化步数 |
-| `neb:symmetry_release_evaluations` | int | — | 对称性解除时的力求值次数 |
-| `neb:symmetry_release_amplitude` | float | — | 对称性解除时的位移幅度 |
-| `neb:symmetry_release_strain` | float | — | 对称性解除时的晶胞应变 |
-| `neb:symmetry_release_energy_tol` | float | — | 对称性解除时的能量容差 |
-| `neb:traj` | path | — | `neb:trjfile` 的别名 |
-| `neb:traj-format` | str | — | `neb:trjformat` 的别名 |
-| `neb:springmax` | float | — | 最大弹簧常数 |
-| `neb:springmin` | float | — | 最小弹簧常数 |
+| `neb:symmetry_release_trials` | int | 3 | 对称性解除尝试次数 |
+| `neb:symmetry_release_seed` | int | 0 | 对称性解除种子 |
+| `neb:symmetry_release_steps` | int | 200 | 对称性解除优化步数 |
+| `neb:symmetry_release_evaluations` | int | 2001 | 对称性解除时的力求值次数 |
+| `neb:symmetry_release_amplitude` | float | 0.01 | 对称性解除时的位移幅度 |
+| `neb:symmetry_release_strain` | float | 0.001 | 对称性解除时的晶胞应变 |
+| `neb:symmetry_release_energy_tol` | float | 1e-4 | 对称性解除时的能量容差 |
+| `neb:traj` | path | 别名 | `neb:trjfile` 的别名 |
+| `neb:traj-format` | str | `mlpcfg` | `neb:trjformat` 的别名 |
+| `neb:springmax` | float | 15 | 最大弹簧常数 |
+| `neb:springmin` | float | 1 | 最小弹簧常数 |
 | `neb:variableimage` | bool | 否 | 优化过程中插入/删除图像 |
-| `neb:img_insert_thresh` | float | — | 可变图像插入阈值 |
-| `neb:img_remove_thresh` | float | — | 可变图像删除阈值 |
-| `neb:img_adjust_interval` | int | — | 图像调整间隔 |
+| `neb:img_insert_thresh` | float | 2.0 | 可变图像插入阈值 |
+| `neb:img_remove_thresh` | float | 0.3 | 可变图像删除阈值 |
+| `neb:img_adjust_interval` | int | 10 | 图像调整间隔 |
 | `neb:ttype` | int | 1 | 切线类型：1 改进型，2 带保护的原始型，3 EB |
 | `neb:stype` | int | 1 | 弹簧投影类型，通常与 `ttype` 相同 |
-| `neb:mdist_r` | float | — | 路径过滤使用的最小距离半径 |
-| `neb:mdist_factor` | float | — | 最小距离惩罚因子 |
-| `neb:mdist_power` | float | — | 最小距离惩罚幂次 |
-| `neb:apply_mindist` | bool | — | 应用最小距离惩罚 |
-| `neb:init_method` | str | — | 路径初始化方法 |
-| `neb:idpp_fmax` | float | — | IDPP 力收敛目标 |
-| `neb:idpp_max_steps` | int | — | IDPP 迭代上限 |
+| `neb:mdist_r` | float | 5.0 | 路径过滤使用的最小距离半径 |
+| `neb:mdist_factor` | float | 1.0 | 最小距离惩罚因子 |
+| `neb:mdist_power` | float | 2.0 | 最小距离惩罚幂次 |
+| `neb:apply_mindist` | bool | 否 | 应用最小距离惩罚 |
+| `neb:init_method` | str | `linear` | 路径初始化方法 |
+| `neb:idpp_fmax` | float | 0.1 | IDPP 力收敛目标 |
+| `neb:idpp_max_steps` | int | 100 | IDPP 迭代上限 |
 | `neb:neb_ftol` | float | `1e-2` | NEB 力容差 |
 | `neb:gtol` | float | `1e-2` | `neb:neb_ftol` 的别名 |
 | `neb:check_saddle` | bool | 否 | 收敛后校验鞍点 |
@@ -577,45 +604,195 @@ export_file     candidates.xyz
 
 ---
 
+## 鞍点搜索 (`dimer:`)
+
+`calc_dimer`（别名 `dimer`）读取 `[dimer]` 部分；下表中的键在该部分内不带前缀书写。
+
+| 键 | 类型 | 默认值 | 描述 |
+|-----|------|---------|-------------|
+| `dimer:ddr` | float | `5e-3` | Dimer 间距 ΔR |
+| `dimer:rot_force_min` | float | `1e-2` | 旋转力低于该值时跳过旋转 |
+| `dimer:random_seed` | int | `0` | 初始方向种子；`-1` 使用非确定性种子 |
+| `dimer:modecarf` | path | 空 | dimer 坐标下的初始方向；留空时随机，文件不可读时报错 |
+| `dimer:vcflag` | bool | 否 | 变胞 dimer |
+| `dimer:periodic_subspace` | bool | 否 | 部分 PBC 时使用周期 Gram 胞与显式周期/开放混合坐标 |
+| `dimer:symm_strain` | bool | 是 | 使用对称六分量应变 |
+| `dimer:restore_F_cholesky` | bool | 是 | 应变步使用 Cholesky 分解 |
+| `dimer:recast_atomic_force` | bool | 是 | 随应变步重投原子力 |
+| `dimer:pressure` | float | `0` | 外部静水压（GPa） |
+| `dimer:cell_factor` | float | `1` | 晶胞预条件因子 |
+| `dimer:rot_driver` | str | `fire` | 旋转优化器：`fire`、`lbfgs`、`cg` 或 `sgd` |
+| `dimer:rot_max_iter` | int | `50` | 每次旋转子优化的迭代数 |
+| `dimer:rot_gtol` | float | `1e-3` | 旋转力容差 |
+| `dimer:rot_max_step` | float | `0.5` | 最大旋转步长 |
+| `dimer:rot_first_step` | float | `0.01` | 旋转首步 |
+| `dimer:trn_driver` | str | `fire` | 平移优化器：`fire`、`lbfgs`、`cg` 或 `sgd` |
+| `dimer:trn_max_iter` | int | `200` | 每次平移子优化的迭代数 |
+| `dimer:trn_gtol` | float | `1e-2` | 平移力容差 |
+| `dimer:trn_max_step` | float | `0.2` | 最大平移步长 |
+| `dimer:trn_first_step` | float | `0.01` | 平移首步 |
+| `dimer:gtol` | float | `1e-2` | 外层循环力容差 |
+| `dimer:maxiteration` | int | `1000` | 最大外层迭代数 |
+| `dimer:min_curvature` | float | `-1e-6` | 曲率须低于该负阈值才判定鞍点收敛 |
+| `dimer:write_traj` | bool | 否 | 写入 dimer 轨迹 |
+| `dimer:trajfile` | path | `dimer.trj` | 轨迹输出文件 |
+| `dimer:summary` | path | `dimer.dat` | 摘要输出文件 |
+| `dimer:nblock` | int | `10` | 输出间隔 |
+| `dimer:debug` | int | `0` | 调试输出级别 |
+
+距离、步长与容差必须为有限正数；`nblock > 0`、`maxiteration >= 0`、
+`random_seed >= -1`。
+
 ## 势 (`pot:`)
 
 `PotMTP` 及其他势的 MTP 特定设置，在设置文件的 `[pot]` 部分配置。
 
 | 键 | 类型 | 默认值 | 描述 |
 |-----|------|---------|-------------|
-| `pot:potfile` | path | — | 要加载的势文件 |
+| `pot:potfile` | path | 空 | 要加载的势文件 |
 | `pot:pottype` | str | `mtp` | 势类型标识符。全部 21 种类型与文件格式见 @ref reference_potential_types "势类型总览"：`mtp`、`mtpnn1`、`mtp_m`、`hmtp`、`shellfile`、`eamalloy`、`eamfs`、`eampoly`、`openkim`、`acelmp`、`mindist`、`lj612`、`zbl`、`mtp_les`、`descriptor_linear`、`pair_table`、`threebody_table`、`sw`、`tersoff`、`hybrid`、`hybrid_scale` |
 | `pot:radial_split` | bool | no | 每对物种使用独立的径向基 |
-| `pot:typemap` | str | — | 势的显式元素顺序 |
-| `pot:kim_model` | str | — | `pottype openkim` 使用的 OpenKIM 模型名 |
-| `pot:potlevel` | int | — | `hmtp` 实际使用的子势数量 |
-| `pot:radial_local_cache` | bool | — | 缓存局域径向值 |
-| `pot:full_symmetry_reuse` | bool | — | 在多次求值间复用完整对称展开 |
-| `pot:cutoff` | float | — | `mindist` 的截断半径 |
-| `pot:factor` | float | — | `mindist` 的最小距离惩罚因子 |
-| `pot:power` | float | — | `mindist` 的最小距离惩罚幂次 |
-| `pot:les_kernel` | str | — | LES 核函数族 |
-| `pot:les_recurrence` | — | — | LES 递推模式 |
-| `pot:les_cache` | bool | — | 缓存 LES 中间量 |
-| `pot:sog_terms` | int | — | SOG 项数 |
-| `pot:sog_channels` | int | — | SOG 通道数 |
-| `pot:sog_log_bandwidth_min` | float | — | 对数带宽下界 |
-| `pot:sog_log_bandwidth_max` | float | — | 对数带宽上界 |
-| `pot:lr_sigma` | float | — | 长程平滑宽度 |
-| `pot:les_dl` | float | — | LES 有限差分步长 |
-| `pot:les_taper_fraction` | float | — | LES 渐隐比例 |
-| `pot:les_cutoff_mode` | str | — | LES 截断模式 |
-| `pot:les_init_range` | float | — | LES 初始化范围 |
-| `pot:les_balance_initial_charges` | bool | — | 平衡初始电荷 |
-| `pot:les_hessian_fd_nudge` | float | — | Hessian 有限差分微扰 |
-| `pot:remove_self_interaction` | bool | — | 移除长程自相互作用 |
-| `pot:les_response_parity` | str | — | 响应宇称约定 |
+| `pot:typemap` | str | `index.map` | 势的显式元素顺序 |
+| `pot:kim_model` | str | 空 | `pottype openkim` 使用的 OpenKIM 模型名 |
+| `pot:potlevel` | int | 2 | `hmtp` 实际使用的子势数量 |
+| `pot:radial_local_cache` | bool | 否 | 缓存局域径向值 |
+| `pot:full_symmetry_reuse` | bool | 否 | 在多次求值间复用完整对称展开 |
+| `pot:cutoff` | float | `5.0` | `mindist` 的截断半径 |
+| `pot:factor` | float | `1.0` | `mindist` 的最小距离惩罚因子 |
+| `pot:power` | float | `2.0` | `mindist` 的最小距离惩罚幂次 |
+| `pot:les_kernel` | str | `coulomb` | LES 核函数族 |
+| `pot:les_recurrence` | — | 是 | LES 递推模式 |
+| `pot:les_cache` | bool | 是 | 缓存 LES 中间量 |
+| `pot:sog_terms` | int | 8 | SOG 项数 |
+| `pot:sog_channels` | int | 1 | SOG 通道数 |
+| `pot:sog_log_bandwidth_min` | float | -4.0 | 对数带宽下界 |
+| `pot:sog_log_bandwidth_max` | float | 1.0 | 对数带宽上界 |
+| `pot:lr_sigma` | float | 0.5 | 长程平滑宽度 |
+| `pot:les_dl` | float | 2.0 | LES 有限差分步长 |
+| `pot:les_taper_fraction` | float | 0.1 | LES 渐隐比例 |
+| `pot:les_cutoff_mode` | str | `smooth` | LES 截断模式 |
+| `pot:les_init_range` | float | 0.0 | LES 初始化范围 |
+| `pot:les_balance_initial_charges` | bool | 否 | 平衡初始电荷 |
+| `pot:les_hessian_fd_nudge` | float | 1e-3 | Hessian 有限差分微扰 |
+| `pot:remove_self_interaction` | bool | 是 | 移除长程自相互作用 |
+| `pot:les_response_parity` | str | 1 | 响应宇称约定 |
 
 @note `level`、`species_count`、`min_dist`、`max_dist`、`radial_basis_size` 和
 `radial_basis_type` 是 `.mtp` 文件格式的标签，不是设置键——在 `.ini` 中设置它们
 不会生效；这些值从势文件本身读取。
 
 ---
+
+## 描述符设置 (`behler:`, `bondorder:`)
+
+这些键配置由设置构建的描述符，例如 `descriptor_linear` 势在
+`pot:descriptor_linear:descriptor:` 下读取它们。
+
+### Behler/ACSF (`behler:`)
+
+| 键 | 类型 | 默认值 | 描述 |
+|-----|------|---------|-------------|
+| `behler:dispcount` | int | `0` | 对称函数数量，必须设置 |
+| `behler:dispselect` | str | 空 | 输出顺序中的对称函数类型 1–5；留空时使用 1..`dispcount` |
+| `behler:cutoff` | float | `0` | 默认截断半径；初始化后为有效最大值 |
+| `behler:eta` | float | `0` | 默认高斯宽度 |
+| `behler:rshift` | float | `0` | 默认高斯距离平移 |
+| `behler:kppa` | float | `0` | 默认 G3 波数 |
+| `behler:zeta` | float | `1` | 默认角向指数 |
+| `behler:lambda` | float | `0` | 默认角向符号参数 |
+| `behler:weighted` | bool | 否 | 启用化学权重、有序角向对与平移高斯 |
+| `behler:rcs` | str | 空 | 每个特征的截断半径；留空继承 `cutoff` |
+| `behler:etas` | str | 空 | 每个特征的 eta；留空继承 `eta` |
+| `behler:rshifts` | str | 空 | 每个特征的高斯平移；留空继承 `rshift` |
+| `behler:kppas` | str | 空 | 每个特征的 G3 波数；留空继承 `kppa` |
+| `behler:zetas` | str | 空 | 每个特征的角向指数；留空继承 `zeta` |
+| `behler:lambdas` | str | 空 | 每个特征的角向参数；留空继承 `lambda` |
+| `behler:weights` | str | 空 | 显式的内部类型化学权重 |
+| `behler:elements` | str | 空 | 内部类型元素符号，用于提供原子序数权重 |
+
+省略 `dispselect` 时 `dispcount` 必须在 1 到 5 之间；`weighted = true` 需要
+`weights` 或 `elements`。
+
+### 键序参数 (`bondorder:`)
+
+| 键 | 类型 | 默认值 | 描述 |
+|-----|------|---------|-------------|
+| `bondorder:cutoff` | float | `5.0` | 邻域截断半径 |
+| `bondorder:maxl` | int | `4` | 最大角动量；必须为偶数且至少为 2 |
+| `bondorder:normalize_w_inner` | bool | 否 | 必须为 false；逐项归一化不满足旋转不变性 |
+| `bondorder:normalize_w_outer` | bool | 否 | 旧标志：false 输出归一化 Wl，true 输出原始 Wl |
+
+## 外部 Shell 提供者 (`shellfile:`)
+
+`pottype shellfile` 为每个结构写出坐标、运行外部程序并读回能量与力。
+求值时 `runscript` 为必需项。
+
+| 键 | 类型 | 默认值 | 描述 |
+|-----|------|---------|-------------|
+| `shellfile:runscript` | str | 空 | 每个结构执行的命令 |
+| `shellfile:prescript` | str | 空 | 计算前运行的命令 |
+| `shellfile:postscript` | str | 空 | 读取结果后运行的命令 |
+| `shellfile:index` | path | `index.map` | 元素索引文件 |
+| `shellfile:read_energy` | bool | 否 | 从 `engfile` 而非轨迹读取能量 |
+| `shellfile:engfile` | path | `eng.dat` | `read_energy` 开启时使用的能量文件 |
+| `shellfile:write_posfile` | path | `POSCAR` | 运行前写出的结构文件 |
+| `shellfile:write_posformat` | str | `POSCAR` | 写出结构的格式 |
+| `shellfile:read_outfile` | path | `output.cfg` | 运行后读取的结果文件 |
+| `shellfile:read_outformat` | str | `mlpcfg` | 结果文件格式 |
+
+## 线性描述符势 (`descriptor_linear:`)
+
+这些键在 `[pot]` 下以 `descriptor_linear:` 前缀书写。
+
+| 键 | 类型 | 默认值 | 描述 |
+|-----|------|---------|-------------|
+| `pot:descriptor_linear:cutoff` | float | 描述符截断 | 邻域截断半径；单独设置时必须与描述符半径一致 |
+| `pot:descriptor_linear:species_count` | int | `0` | 模型中保存的元素数；不能为负 |
+| `pot:descriptor_linear:descriptor:dtype` | str | 空 | 描述符类型，例如 `behler` 或 `biso4` |
+| `pot:descriptor_linear:descriptor:<type>:<key>` | — | 空 | 类型相关参数，见上文描述符表 |
+
+邻域半径取自描述符（含 SOAP padding）。`mtm` 以 `descriptor:mtm:potfile` 作为只读
+模板依赖，重新加载已保存模型时该文件必须仍可访问。
+
+## 选择输入 (`builder:`, `selector:`)
+
+`maxvol_*`、`diverse_select`（FPS/CUR）与 `calc_crowding` 从 `[builder]` 构建
+B 矩阵行，并从 `[selector]` 选择活动集。
+
+### B 矩阵构建 (`builder:`)
+
+| 键 | 类型 | 默认值 | 描述 |
+|-----|------|---------|-------------|
+| `builder:dtype` | str | `mtm` | 行来源：`mtm`、`pot_efs`、`behler`、`bondorder` 或 `biso4` |
+| `builder:potfile` | path | `potential.mtp` | `pot_efs` 与 `mtm` 使用的势模板 |
+| `builder:pottype` | str | `auto` | 势类型；`auto` 从 `potfile` 检测 |
+| `builder:mode` | str | `nbh` | `nbh` 每个原子一行，`cfg` 每个结构一行 |
+| `builder:all-coeffs` | bool | 否 | 使用全部势系数而非选定基组 |
+| `builder:row-scaling` | str | `uniform` | `uniform` 或 `mlip` 兼容的行缩放 |
+| `builder:w-energy` | float | `1.0` | `pot_efs` 的能量行权重 |
+| `builder:w-site` | float | `0.0` | `pot_efs` 的格点能量行权重 |
+| `builder:w-force` | float | `0.0` | `pot_efs` 的力行权重 |
+| `builder:w-stress` | float | `0.0` | `pot_efs` 的应力行权重 |
+
+### 活动集选择 (`selector:`)
+
+| 键 | 类型 | 默认值 | 描述 |
+|-----|------|---------|-------------|
+| `selector:threshold` | float | `1.001` | MaxVol 选择阈值 |
+| `selector:weight` | float | `1.0` | B 矩阵行权重 |
+| `selector:pow-scale` | float | `0.5` | 原子数缩放幂：`row *= weight / natoms^pow` |
+| `selector:init-mode` | str | `auto` | 活动集初始化：`auto`、`mlip` 或 `data` |
+| `selector:init-value` | float | `1e-6` | `mlip` 初始化的虚拟单位缩放 |
+| `selector:max-swaps` | int | `0` | 交换上限；`0` 表示不限 |
+| `selector:verbose` | bool | 否 | 详细控制台输出 |
+| `selector:select-mode` | str | `stream` | `stream`、`full` 或 `online`（近似且依赖顺序） |
+| `selector:stream-mode` | str | `exact` | 流式后端：`exact`、`fast` 或缓存式 `batch` |
+| `selector:stream-chunk-size` | int | `32` | 每个流式块的结构数 |
+| `selector:stream-fast-passes` | int | `2` | `fast` 模式的遍历上限 |
+| `selector:stream-cache-mode` | str | `auto` | 缓存后端：`auto`、`memory`、`mmap` 或 `off` |
+| `selector:stream-memory-limit-mb` | int | `3072` | 每进程驻留缓存上限（MiB） |
+| `selector:stream-cache-dir` | path | 空 | 临时内存映射缓存目录 |
+| `selector:stream-fast-shortlist` | int | `0` | `fast` 模式的全局候选表大小；`0` 自动选择 |
 
 ## 矩张量基组生成
 
@@ -639,15 +816,15 @@ level = mu_wei * sum(mu_i) + nv_wei * sum(nu_i) + dim_wei * dim
 | `max_mu` | int | 4 | 未提供 `--moments` 时的最大径向指标 `mu` |
 | `max_nv` | int | 10 | 未提供 `--moments` 时的最大张量秩 `nu` |
 | `max_poly` | int | 10000 | 单个标量不变量中张量秩之和的最大值 |
-| `seed` | int | — | GA 缩并搜索的随机种子 |
-| `elite_count` | int | — | 每代保留的精英个体数 |
-| `initial_population` | int | — | GA 初始种群规模 |
+| `seed` | int | -1 | GA 缩并搜索的随机种子 |
+| `elite_count` | int | 0 | 每代保留的精英个体数 |
+| `initial_population` | str | `legacy` | GA 初始种群策略：`legacy` 或 `diverse`（仅全新运行） |
 | `mu_wei` | float | 2 | 级别公式中 `mu` 的权重 |
 | `nv_wei` | float | 1 | 级别公式中 `nu` 的权重 |
 | `dim_wei` | float | 2 | 级别公式中标量维度的权重 |
 | `kselect` | int | 2 | 构建缩并候选时保留的低维分解组数量 |
 | `add_new_scalar_to_pot` | bool | yes | 将新发现的标量中间量加入生成的矩列表 |
-| `sample_rates` | str | — | `--advanced-sample` 使用的空格分隔采样率；依次对应维度 2、3、... |
+| `sample_rates` | str | 空 | `--advanced-sample` 使用的空格分隔采样率；依次对应维度 2、3、... |
 
 提供 `--moments`/`-mts` 时，矩张量对文件的第一个值是数量，
 后续列出相同数量的 `mu nu` 对。未提供时，会考虑所有
@@ -729,12 +906,12 @@ maxiter 1000000
 
 | 键 | 类型 | 默认值 | 描述 |
 |-----|------|---------|-------------|
-| `input` | path | — | 输入文件（格式自动检测） |
-| `output` | path | — | 输出文件 |
-| `input-format` | str | — | 强制输入格式 |
-| `output-format` | str | — | 强制输出格式 |
+| `input` | path | 命令相关 | 输入文件（格式自动检测） |
+| `output` | path | 命令相关 | 输出文件 |
+| `input-format` | str | `auto` | 强制输入格式 |
+| `output-format` | str | 命令相关 | 强制输出格式 |
 | `npbc_extent` | float | 5.0 | 非 PBC 结构的晶胞填充 |
-| `index` | path | — | 种类索引文件 |
+| `index` | path | 命令相关 | 种类索引文件 |
 
 ---
 
@@ -748,15 +925,15 @@ maxiter 1000000
 
 | 键 | 类型 | 默认值 | 描述 |
 |-----|------|---------|-------------|
-| `npot` | int | — | 要组合的子势数量 |
+| `npot` | int | 必填 | 要组合的子势数量 |
 | `spcount` | int | 自动推断 | 物种数量；必须与所有子势一致 |
-| `potN:pottype` | str | — | 第 `N` 个子势的类型 |
-| `potN:potfile` | path | — | 第 `N` 个子势的参数文件 |
+| `potN:pottype` | str | 必填 | 第 `N` 个子势的类型 |
+| `potN:potfile` | path | 必填 | 第 `N` 个子势的参数文件 |
 | `feature` | str | `smooth_coordination` | `smooth_coordination` 或 `min_distance` |
 | `transition` | str | `smoothstep` | 五次平滑过渡函数 |
 | `feature_r0` | float | 0 | 平滑配位特征的内半径 |
 | `feature_r1` | float | 组合势截断半径 | 平滑配位特征的外半径 |
-| `boundaryN` | 2 floats | — | 从第 `N` 个势向后过渡的递增特征区间 |
+| `boundaryN` | 2 floats | `N < npot` 时必填 | 从第 `N` 个势向后过渡的递增特征区间 |
 
 三个及以上子势的有序过渡区可以重叠；顺序切棍（stick-breaking）权重始终非负
 且总和为 1。使用 `trainnlpot` 时，`hybrid_scale` 将子势参数拼接为

@@ -103,7 +103,8 @@ LAMMPS `mlip/gpudirect` 仅支持短程模型。另一个
 `trainmtp` 支持普通 MTP 的 FP64 GPU 线性拟合及 L-BFGS/CG/SGD 训练。
 批次上限、显存预算、CUDA 线性曲率支持和运行示例见
 [trainmtp GPU 训练](trainmtp-gpu_zh.md)。`trainnlpot` 支持下文所述的更多模型族，
-使用自己的分批设置。`train_linear` 和 Python 训练仍只支持 CPU。
+使用自己的分批设置。`train_linear`、Python 线性拟合与性质目标仍只支持 CPU；
+Python `NonlinearTrainer` 通过 `device=` 使用该 GPU 路径。
 
 经典线性 MTP 具备能量、力和应力损失的完整 FP64 GPU 梯度。
 在 `trainnlpot` 中启用：

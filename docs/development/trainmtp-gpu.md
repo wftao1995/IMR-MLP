@@ -32,7 +32,7 @@ than establishing accuracy for a material.
 | `fit:gpu_device_loss` | `true` | Device residuals/loss; false uses host residuals with GPU predictions/gradients |
 | `fit:gpu_deterministic_reduction` | `false` | Ordered diagnostic reduction, without cross-device bitwise guarantees |
 
-MiB means 2²⁰ bytes. Budgets cover tracked allocations, excluding driver/context
+MiB means 2^20 bytes. Budgets cover tracked allocations, excluding driver/context
 storage; they are neither process RSS nor a whole-card memory cap. Nonlinear
 allocation failures shrink whole-structure batches; an oversized single
 structure fails. SGD evaluates its actual shuffled selection.

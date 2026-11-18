@@ -113,8 +113,8 @@ Main configuration for `relax`.
 | `relax:constraint_loops` | int | `5` | Number of AUL outer multiplier updates (AUL only; SQP/NLC ignore it) |
 | `relax:stepmax` | float | `0.1` | Maximum allowable step per variable update |
 | `relax:pressure` | float | 0.0 | External hydrostatic pressure (GPa) |
-| `relax:external_stress` | str | — | External stress tensor, 3 or 6 components (GPa) |
-| `relax:stiffness` | str | — | Stiffness for strain modes, 6 components (GPa) |
+| `relax:external_stress` | str | empty | External stress tensor, 3 or 6 components (GPa) |
+| `relax:stiffness` | str | empty | Stiffness for strain modes, 6 components (GPa) |
 
 ### Geometry Control
 
@@ -130,9 +130,9 @@ Main configuration for `relax`.
 | `relax:selective_dynamics` | bool | no | Enable selective dynamics filter |
 | `relax:cartesian` | bool | no | Use Cartesian (yes) or fractional (no) coordinates |
 | `relax:car_mode` | bool | no | Alias for cartesian |
-| `relax:couple` | int | — | Lattice vector coupling mode: `0` none, `1` a-b, `2` b-c, `3` c-a, `4` all |
-| `relax:strain_mask` | str | — | Mask for lattice/strain components (6 values in strain mode, 9 in lattice mode; 1=relax 0=fix) |
-| `relax:lattice_mask` | str | — | Alias for strain_mask |
+| `relax:couple` | int | 0 | Lattice vector coupling mode: `0` none, `1` a-b, `2` b-c, `3` c-a, `4` all |
+| `relax:strain_mask` | str | empty | Mask for lattice/strain components (6 values in strain mode, 9 in lattice mode; 1=relax 0=fix) |
+| `relax:lattice_mask` | str | empty | Alias for strain_mask |
 
 ### Convergence Tolerances
 
@@ -168,9 +168,10 @@ Main configuration for `relax`.
 | `relax:lf_file` | path | `LINEAR_TRANSFORM` | Linear transforms definition file |
 | `relax:vib_file` | path | `VIB_CONSTRAINT` | Vibrational normal modes file |
 | `relax:seldyn_file` | path | `SELECTIVE_DYNAMICS` | Selective dynamics config file |
-| `relax:precond_file` | path | empty (unused) | Preconditioning config file |
+| `relax:precond_file` | path | empty | Diagonal optimizer scaling file: `n`, then `n` finite positive values in full coordinates; overrides `dprecond`/stiffness but is not a full Hessian. Rejected with `lbfgspp`, `keep_symm`, VIB/VIB2, `force_switchoff_scaling` or external modifiers |
 
-A file is read only when its switch is on and the file exists; see
+Constraint files are read only when their switch is on; `relax:precond_file` is read when
+set. See
 [relaxation under constraints](../advanced/relax-controls.md) for the formats.
 
 ### Trajectory Output
@@ -197,6 +198,8 @@ All driver-specific parameters use the `relax:` prefix (the bare prefix shown is
 | Key | Default | Description |
 |-----|---------|-------------|
 | `relax:bfgs_m` | `15` | L-BFGS memory parameter |
+| `relax:mdmin:dt` | `0.2` | Positive timestep for the damped-MD minimizer (`mdmin` only) |
+| `relax:quickmin:dt` | `0.2` | Positive timestep for QuickMin (`quickmin` only) |
 | `relax:gd:step_max_init_cell` | `0.1` | GD: initial max step for cell |
 | `relax:gd:step_upscale` | `1.2` | GD: factor to upscale step |
 | `relax:gd:step_downscale` | `0.2` | GD: factor to downscale step |
@@ -266,10 +269,11 @@ GPU settings differ between `trainmtp` and `trainnlpot`. `trainmtp` accepts
 `fit:device`, `fit:gpu_id`, `fit:gpu_device_loss`, `fit:gpu_deterministic_reduction`,
 positive batch limits (defaults: 4096 atoms / 32 structures),
 `fit:gpu_memory_mib` (256), `fit:gpu_workspace_mib` (64), and
-`fit:gpu_curvature_host_mib` (128, CUDA linear curvature only). MiB means 2²⁰ bytes.
+`fit:gpu_curvature_host_mib` (128, CUDA linear curvature only). MiB means 2^20 bytes.
 See [trainmtp GPU training](../development/trainmtp-gpu.md). The GPU table below
 describes `trainnlpot`; automatic batch limits, memory fractions and batch caching
-are specific to that trainer. `train_linear` and Python training remain CPU-only.
+are specific to that trainer. `train_linear`, Python linear fitting and Python property objectives remain CPU-only;
+Python `NonlinearTrainer` reaches the same GPU path as `trainnlpot` through `device=`.
 
 ### Dataset & I/O
 
@@ -277,8 +281,6 @@ are specific to that trainer. `train_linear` and Python training remain CPU-only
 |-----|------|-------------|
 | `fit:save_to` | path | Base path for accepted-iteration coefficient checkpoints (`trainnlpot` appends `.iter-NNNNNN.mtp`) |
 | `fit:save_every` | int | Save a coefficient checkpoint every N accepted optimizer iterations |
-| `fit:lfit_eng_only` | bool | Linear fit uses energy only |
-| `fit:lfit_fastalgo` | bool | Use fast linear fitting algorithm |
 | `fit:device` | `cpu` (default), `cuda`, `hip`, or `dcu` | Training backend; `dcu` aliases `hip`. GPU supports compatible ordinary MTP, MTP-M and SOG models; see the [GPU guide](../development/cuda.md) for restrictions |
 | `fit:gpu_id` | int | GPU device id; `-1` maps the node-local MPI rank automatically |
 
@@ -293,6 +295,9 @@ are specific to that trainer. `train_linear` and Python training remain CPU-only
 | `fit:gpu_deterministic_reduction` | bool | false | Use ordered, reproducible GPU reductions for diagnostics |
 | `fit:gpu_radial_parameter_tile` | int | 128 | Number of radial parameters in each partial-gradient tile |
 | `fit:gpu_cache_batches` | bool | true | Cache fixed full-dataset packed batches and labels on the host across optimizer callbacks |
+| `fit:gpu_hvp_memory_mib` | int | 256 | Device budget for GPU curvature staging |
+| `fit:gpu_hvp_host_memory_mib` | int | 128 | Host budget for GPU curvature staging |
+| `fit:linear_refit_gpu_workspace_mib` | int | 64 | GPU workspace budget for linear refitting |
 
 The cache avoids rebuilding CSR topology and labels during repeated full-data
 callbacks, at the cost of host memory proportional to the packed dataset.
@@ -323,6 +328,8 @@ training weights are described in the [HVP guide](../advanced/hvp-training.md).
 |-----|------|---------|-------------|
 | `fit:weight_L1` | float | 0 | L1 regularization weight |
 | `fit:weight_L2` | float | 1e-10 | L2 regularization weight |
+| `fit:weight_reg` | float | 1e-10 | Deprecated alias of `fit:weight_L2` |
+| `fit:debug` | int | 0 | Debug verbosity level (`1`–`10`; `0` off) |
 | `fit:weight_rad_w0` | float | 1e-8 | Radial smoothness: 0th derivative |
 | `fit:weight_rad_w1` | float | 0 | Radial smoothness: 1st derivative |
 | `fit:weight_rad_w2` | float | 0 | Radial smoothness: 2nd derivative |
@@ -429,6 +436,8 @@ Additional `fit:` keys read by the trainers:
 | `fit:hessian_weight` | `0` | Dense Hessian label weight |
 | `fit:hessian_pow` | `0` | Hessian atom-count power |
 | `fit:hessian_fd_step` | `1e-4` | Hessian finite-difference step |
+| `fit:curvature_method` | `finite_difference` | `finite_difference` or `analytic`; analytic requires a compatible CPU model and trainer settings |
+| `fit:final_linear_refit` | `true` | Refit linear parameters after nonlinear optimization |
 | `fit:objective-convention` | `legacy` | `legacy` or shared mean-moments objective |
 | `fit:l2-reference` | `native` | `native`, `mean`, or `sum` |
 | `fit:objective-report` | — | Optional TSV objective report |
@@ -464,14 +473,36 @@ Additional `fit:` keys read by the trainers:
 | `fit:sog_zero_init_range` | `0.1` | SOG zero-initialization range |
 | `fit:les_zero_init_seed` | `5489` | LES initialization seed |
 | `fit:curvature_precondition` | — | Curvature preconditioning mode |
-| `fit:gn_probes` | — | Gauss-Newton probe count |
-| `fit:gn_update` | — | Gauss-Newton update interval |
-| `fit:gn_seed` | — | Gauss-Newton probe seed |
-| `fit:gn_floor` | — | Gauss-Newton eigenvalue floor |
+| `fit:gn_probes` | `8` | Gauss-Newton probe count |
+| `fit:gn_update` | `20` | Gauss-Newton update interval |
+| `fit:gn_seed` | `5489` | Gauss-Newton probe seed |
+| `fit:gn_floor` | `1e-12` | Gauss-Newton eigenvalue floor |
 | `fit:parameter_scaling` | `none` | Per-parameter scaling mode |
 | `fit:scale_floor` | `1e-3` | Lower bound for parameter scales |
 | `fit:scale_ceiling` | `0.1` | Upper bound for parameter scales |
 | `fit:scaled_step_max` | `0` | Maximum step in scaled coordinates |
+
+### Property Objectives
+
+`trainmtp` and `trainnlpot` add physical-property terms through the version-1
+specification also used by `fit_properties`; see
+[training with physical properties](../advanced/property-training.md). Property
+training requires `fit:device=cpu`, soft objectives only, and a `.gpm` model
+output.
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `fit:properties` | — | Property specification JSON; paths inside resolve relative to it |
+| `fit:property_weight` | `1` | Overall weight of property residuals; finite and nonnegative |
+| `fit:property_report` | — | JSON report path |
+| `fit:property_sampling` | `full` | `full`, or `groups` to draw a subset of observation groups per update |
+| `fit:property_groups_per_update` | `1` | Groups drawn per update when sampling is `groups`; at least 1 |
+| `fit:property_seed` | `1729` | Sampling seed |
+| `fit:property_retries` | `12` | Backtracking retries accepted for a property update |
+| `fit:validation_objective` | `efs` | `efs`, `properties` or `joint` |
+| `fit:validation_efs_scale` | `-1` | EFS scale for joint validation; must be positive when joint |
+| `fit:validation_efs_weight` | `-1` | EFS weight for joint validation; nonnegative |
+| `fit:validation_property_weight` | `-1` | Property weight for joint validation; nonnegative |
 
 ---
 
@@ -487,15 +518,14 @@ Reference labeling and model retraining are separate steps.
 |---|---|---|---|
 | `al:mode` | str | `none` | `maxvol` enables monitoring; `none` disables it |
 | `al:state_file` | path | required for MaxVol | Saved active set (`.sel`, v10) |
-| `al:index_file` | path | — | Optional species index map for the scorer |
+| `al:index_file` | path | empty | Optional species index map for the scorer |
 | `al:threshold` | float | 2.01 | Grade above which a candidate is collected |
 | `al:threshold_break` | float | 100.0 | Grade above which the caller stops relaxation |
 | `al:interval` | int | 1 | Check every N evaluations; must be positive |
 | `al:export_file` | path | `al_candidates.xyz` | Candidate output file |
 | `al:sparsify_to` | int | 1000 | Maximum exported pool size; nonpositive clears the pool |
 | `al:sparsify_method` | str | `fps` | `fps` or `random` |
-| `al:source` | str | `external` | `external` active set or `embedded` GPM session |
-| `al:committee_prefix` | str | — | Prefix for committee-member model files |
+| `al:source` | str | empty | Leave unset for an external active set; GPM bundles set `embedded` internally. Other values are rejected |
 
 Add this section to an ordinary relaxation settings file and run
 `imrmlp relax relax.ini`:
@@ -525,60 +555,60 @@ Nudged Elastic Band parameters for `calc_neb`.
 | `neb:variablespring` | bool | no | Variable spring constants |
 | `neb:iref` | int | `-1` | Reference cell: -1=final, -2=average |
 | `neb:selective_dynamics` | bool | no | Selective dynamics |
-| `neb:cmask` | str | — | Cell parameter mask (9 components) |
+| `neb:cmask` | str | `111111111` | Cell parameter mask (9 components) |
 | `neb:symm_strain` | bool | yes | Symmetric strain tensor |
 | `neb:recast_atomic_force` | bool | yes | Recast forces for VC-NEB with symm_strain |
 | `neb:pressure` | float | 0.0 | External pressure for VC-NEB |
 | `neb:write_traj` | bool | no | Write optimization trajectory |
-| `neb:trjfile` | path | — | Trajectory filename |
+| `neb:trjfile` | path | `nebtraj.cfg` | Trajectory filename |
 | `neb:trjformat` | str | `mlpcfg` | Trajectory file format |
 | `neb:nblocks` | int | `5` | Trajectory interval in accepted steps with `stable-v1`, or force evaluations with `legacy` |
 | `neb:cellweight` | float | 100.0 | Cell-coordinate metric weight used by VC-NEB tangents, springs, and forces |
 | `neb:min_images` | int | 5 | Minimum total image count, including endpoints |
 | `neb:max_images` | int | 20 | Maximum total image count, including endpoints |
 | `neb:solver_policy` | str | `legacy` | Numerical policy: `legacy` or `stable-v1` |
-| `neb:max_cell_strain` | float | — | Maximum cell strain per step |
-| `neb:max_force_evaluations` | int | — | Cap on force evaluations |
+| `neb:max_cell_strain` | float | 0.002 | Maximum cell strain per step |
+| `neb:max_force_evaluations` | int | 0 | Cap on force evaluations |
 | `neb:diagnostics` | path | empty | Optional accepted-state diagnostic CSV filename |
 | `neb:vally` / `neb:valley` | bool | no | Enable valley-following path correction |
 | `neb:pin` | bool | no | Pin climbing and valley images |
 | `neb:ciival` | 6 floats | `100 100 100 50 50 50` | Positive cell-coordinate scaling weights in `xx yy zz yz xz xy` order |
-| `neb:apply_scal` | bool | — | Apply scalar path correction |
-| `neb:omp_mode` | str | — | OpenMP scheduling mode for force evaluation |
+| `neb:apply_scal` | bool | no | Apply scalar path correction |
+| `neb:omp_mode` | str | `images` | OpenMP scheduling mode for force evaluation |
 | `neb:check_mic` | bool | yes | Check minimum-image convention |
-| `neb:restore_F_cholesky` | bool | — | Restore forces in the Cholesky frame |
+| `neb:restore_F_cholesky` | bool | yes | Restore forces in the Cholesky frame |
 | `neb:periodic_subspace` | bool | no | Use mixed periodic/open coordinates for partial-PBC variable-cell NEB |
 | `neb:keep_symm` | bool | no | Preserve initial symmetry along the path |
 | `neb:symprec` | float | `1e-5` | Symmetry tolerance |
-| `neb:symmetry_operations` | — | — | Explicit symmetry operations |
+| `neb:symmetry_operations` | — | empty | Explicit symmetry operations |
 | `neb:symmetry_diagnostics` | path | empty | Optional symmetry report filename |
-| `neb:perturb_amplitude` | float | — | Path perturbation amplitude |
-| `neb:perturb_seed` | int | — | Path perturbation seed |
+| `neb:perturb_amplitude` | float | 0 | Path perturbation amplitude |
+| `neb:perturb_seed` | int | 0 | Path perturbation seed |
 | `neb:symmetry_release` | path | empty | New output directory for a post-run symmetry release check; empty disables it |
-| `neb:symmetry_release_trials` | int | — | Symmetry-release trials |
-| `neb:symmetry_release_seed` | int | — | Symmetry-release seed |
-| `neb:symmetry_release_steps` | int | — | Symmetry-release optimizer steps |
-| `neb:symmetry_release_evaluations` | int | — | Symmetry-release force evaluations |
-| `neb:symmetry_release_amplitude` | float | — | Symmetry-release displacement amplitude |
-| `neb:symmetry_release_strain` | float | — | Symmetry-release cell strain |
-| `neb:symmetry_release_energy_tol` | float | — | Symmetry-release energy tolerance |
-| `neb:traj` | path | — | Alias of `neb:trjfile` |
-| `neb:traj-format` | str | — | Alias of `neb:trjformat` |
-| `neb:springmax` | float | — | Maximum spring constant |
-| `neb:springmin` | float | — | Minimum spring constant |
+| `neb:symmetry_release_trials` | int | 3 | Symmetry-release trials |
+| `neb:symmetry_release_seed` | int | 0 | Symmetry-release seed |
+| `neb:symmetry_release_steps` | int | 200 | Symmetry-release optimizer steps |
+| `neb:symmetry_release_evaluations` | int | 2001 | Symmetry-release force evaluations |
+| `neb:symmetry_release_amplitude` | float | 0.01 | Symmetry-release displacement amplitude |
+| `neb:symmetry_release_strain` | float | 0.001 | Symmetry-release cell strain |
+| `neb:symmetry_release_energy_tol` | float | 1e-4 | Symmetry-release energy tolerance |
+| `neb:traj` | path | alias | Alias of `neb:trjfile` |
+| `neb:traj-format` | str | `mlpcfg` | Alias of `neb:trjformat` |
+| `neb:springmax` | float | 15 | Maximum spring constant |
+| `neb:springmin` | float | 1 | Minimum spring constant |
 | `neb:variableimage` | bool | no | Insert/remove images during optimization |
-| `neb:img_insert_thresh` | float | — | Variable-image insertion threshold |
-| `neb:img_remove_thresh` | float | — | Variable-image removal threshold |
-| `neb:img_adjust_interval` | int | — | Iterations between image adjustments |
+| `neb:img_insert_thresh` | float | 2.0 | Variable-image insertion threshold |
+| `neb:img_remove_thresh` | float | 0.3 | Variable-image removal threshold |
+| `neb:img_adjust_interval` | int | 10 | Iterations between image adjustments |
 | `neb:ttype` | int | 1 | Tangent type: 1 improved, 2 original with safeguards, 3 EB |
 | `neb:stype` | int | 1 | Spring projection type; usually matches `ttype` |
-| `neb:mdist_r` | float | — | Minimum-distance radius used by the path filter |
-| `neb:mdist_factor` | float | — | Minimum-distance penalty factor |
-| `neb:mdist_power` | float | — | Minimum-distance penalty power |
-| `neb:apply_mindist` | bool | — | Apply the minimum-distance penalty |
-| `neb:init_method` | str | — | Path initialization method |
-| `neb:idpp_fmax` | float | — | IDPP force convergence target |
-| `neb:idpp_max_steps` | int | — | IDPP iteration limit |
+| `neb:mdist_r` | float | 5.0 | Minimum-distance radius used by the path filter |
+| `neb:mdist_factor` | float | 1.0 | Minimum-distance penalty factor |
+| `neb:mdist_power` | float | 2.0 | Minimum-distance penalty power |
+| `neb:apply_mindist` | bool | no | Apply the minimum-distance penalty |
+| `neb:init_method` | str | `linear` | Path initialization method |
+| `neb:idpp_fmax` | float | 0.1 | IDPP force convergence target |
+| `neb:idpp_max_steps` | int | 100 | IDPP iteration limit |
 | `neb:neb_ftol` | float | `1e-2` | NEB force tolerance |
 | `neb:gtol` | float | `1e-2` | Alias of `neb:neb_ftol` |
 | `neb:check_saddle` | bool | no | Verify the saddle after convergence |
@@ -589,6 +619,46 @@ Top-level `cellweight` and `--cellweight`/`-cwt` are deprecated. Use `neb:cellwe
 
 ---
 
+## Saddle Search (`dimer:`)
+
+`calc_dimer` (alias `dimer`) reads the `[dimer]` section. Keys in the table are
+written without the prefix inside that section.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `dimer:ddr` | float | `5e-3` | Dimer separation ΔR |
+| `dimer:rot_force_min` | float | `1e-2` | Skip rotation when the rotational force is below this value |
+| `dimer:random_seed` | int | `0` | Seed for the initial direction; `-1` requests a nondeterministic seed |
+| `dimer:modecarf` | path | empty | Initial direction in dimer coordinates; empty starts from a random direction, an unreadable file is an error |
+| `dimer:vcflag` | bool | no | Variable-cell dimer |
+| `dimer:periodic_subspace` | bool | no | Periodic Gram cell with explicit periodic/open mixed coordinates for partial PBC |
+| `dimer:symm_strain` | bool | yes | Use the symmetric six-component strain |
+| `dimer:restore_F_cholesky` | bool | yes | Cholesky factorization for the strain step |
+| `dimer:recast_atomic_force` | bool | yes | Recast atomic forces with the strain step |
+| `dimer:pressure` | float | `0` | External hydrostatic pressure (GPa) |
+| `dimer:cell_factor` | float | `1` | Cell preconditioning factor |
+| `dimer:rot_driver` | str | `fire` | Rotation optimizer: `fire`, `lbfgs`, `cg` or `sgd` |
+| `dimer:rot_max_iter` | int | `50` | Iterations per rotation sub-optimization |
+| `dimer:rot_gtol` | float | `1e-3` | Rotation force tolerance |
+| `dimer:rot_max_step` | float | `0.5` | Maximum rotation step |
+| `dimer:rot_first_step` | float | `0.01` | First rotation step |
+| `dimer:trn_driver` | str | `fire` | Translation optimizer: `fire`, `lbfgs`, `cg` or `sgd` |
+| `dimer:trn_max_iter` | int | `200` | Iterations per translation sub-optimization |
+| `dimer:trn_gtol` | float | `1e-2` | Translation force tolerance |
+| `dimer:trn_max_step` | float | `0.2` | Maximum translation step |
+| `dimer:trn_first_step` | float | `0.01` | First translation step |
+| `dimer:gtol` | float | `1e-2` | Outer-loop force tolerance |
+| `dimer:maxiteration` | int | `1000` | Maximum outer iterations |
+| `dimer:min_curvature` | float | `-1e-6` | Curvature must lie below this negative threshold for saddle convergence |
+| `dimer:write_traj` | bool | no | Write the dimer trajectory |
+| `dimer:trajfile` | path | `dimer.trj` | Trajectory output file |
+| `dimer:summary` | path | `dimer.dat` | Summary output file |
+| `dimer:nblock` | int | `10` | Output interval |
+| `dimer:debug` | int | `0` | Debug output level |
+
+Distances, steps and tolerances must be finite and positive; `nblock > 0`,
+`maxiteration >= 0` and `random_seed >= -1`.
+
 ## Potential (`pot:`)
 
 Potential settings used by `PotMTP` and other potentials. These keys are
@@ -596,39 +666,153 @@ configured under the `[pot]` section of the settings file.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `pot:potfile` | path | — | Potential file to load |
+| `pot:potfile` | path | empty | Potential file to load |
 | `pot:pottype` | str | `mtp` | Potential type identifier. See @ref reference_potential_types for all 21 types and file formats: `mtp`, `mtpnn1`, `mtp_m`, `hmtp`, `shellfile`, `eamalloy`, `eamfs`, `eampoly`, `openkim`, `acelmp`, `mindist`, `lj612`, `zbl`, `mtp_les`, `descriptor_linear`, `pair_table`, `threebody_table`, `sw`, `tersoff`, `hybrid`, `hybrid_scale` |
 | `pot:radial_split` | bool | no | Use separate radial basis per species pair |
-| `pot:typemap` | str | — | Explicit element ordering for the potential |
-| `pot:kim_model` | str | — | OpenKIM model name for `pottype openkim` |
-| `pot:potlevel` | int | — | Number of sub-potentials actually used by `hmtp` |
-| `pot:radial_local_cache` | bool | — | Cache local radial values |
-| `pot:full_symmetry_reuse` | bool | — | Reuse the full symmetry expansion between evaluations |
-| `pot:cutoff` | float | — | Cutoff for `mindist` |
-| `pot:factor` | float | — | Minimum-distance penalty factor for `mindist` |
-| `pot:power` | float | — | Minimum-distance penalty power for `mindist` |
-| `pot:les_kernel` | str | — | LES kernel family |
-| `pot:les_recurrence` | — | — | LES recurrence mode |
-| `pot:les_cache` | bool | — | Cache LES intermediates |
-| `pot:sog_terms` | int | — | Number of SOG terms |
-| `pot:sog_channels` | int | — | Number of SOG channels |
-| `pot:sog_log_bandwidth_min` | float | — | Lower bound of log-bandwidth |
-| `pot:sog_log_bandwidth_max` | float | — | Upper bound of log-bandwidth |
-| `pot:lr_sigma` | float | — | Long-range smearing width |
-| `pot:les_dl` | float | — | LES finite-difference step |
-| `pot:les_taper_fraction` | float | — | LES taper fraction |
-| `pot:les_cutoff_mode` | str | — | LES cutoff mode |
-| `pot:les_init_range` | float | — | LES initialization range |
-| `pot:les_balance_initial_charges` | bool | — | Balance initial charges |
-| `pot:les_hessian_fd_nudge` | float | — | Hessian finite-difference nudge |
-| `pot:remove_self_interaction` | bool | — | Remove long-range self-interaction |
-| `pot:les_response_parity` | str | — | Response parity convention |
+| `pot:typemap` | str | `index.map` | Explicit element ordering for the potential |
+| `pot:kim_model` | str | empty | OpenKIM model name for `pottype openkim` |
+| `pot:potlevel` | int | 2 | Number of sub-potentials actually used by `hmtp` |
+| `pot:radial_local_cache` | bool | no | Cache local radial values |
+| `pot:full_symmetry_reuse` | bool | no | Reuse the full symmetry expansion between evaluations |
+| `pot:cutoff` | float | `5.0` | Cutoff for `mindist` |
+| `pot:factor` | float | `1.0` | Minimum-distance penalty factor for `mindist` |
+| `pot:power` | float | `2.0` | Minimum-distance penalty power for `mindist` |
+| `pot:les_kernel` | str | `coulomb` | LES kernel family |
+| `pot:les_recurrence` | — | yes | LES recurrence mode |
+| `pot:les_cache` | bool | yes | Cache LES intermediates |
+| `pot:sog_terms` | int | 8 | Number of SOG terms |
+| `pot:sog_channels` | int | 1 | Number of SOG channels |
+| `pot:sog_log_bandwidth_min` | float | -4.0 | Lower bound of log-bandwidth |
+| `pot:sog_log_bandwidth_max` | float | 1.0 | Upper bound of log-bandwidth |
+| `pot:lr_sigma` | float | 0.5 | Long-range smearing width |
+| `pot:les_dl` | float | 2.0 | LES finite-difference step |
+| `pot:les_taper_fraction` | float | 0.1 | LES taper fraction |
+| `pot:les_cutoff_mode` | str | `smooth` | LES cutoff mode |
+| `pot:les_init_range` | float | 0.0 | LES initialization range |
+| `pot:les_balance_initial_charges` | bool | no | Balance initial charges |
+| `pot:les_hessian_fd_nudge` | float | 1e-3 | Hessian finite-difference nudge |
+| `pot:remove_self_interaction` | bool | yes | Remove long-range self-interaction |
+| `pot:les_response_parity` | str | 1 | Response parity convention |
 
 @note `level`, `species_count`, `min_dist`, `max_dist`, `radial_basis_size`, and
 `radial_basis_type` are tags of the `.mtp` file format, not settings keys — setting
 them in an `.ini` file has no effect; they are read from the potential file itself.
 
 ---
+
+## Descriptor Settings (`behler:`, `bondorder:`)
+
+These keys configure a descriptor built from settings, for example the
+`descriptor_linear` potential reads them under
+`pot:descriptor_linear:descriptor:`.
+
+### Behler/ACSF (`behler:`)
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `behler:dispcount` | int | `0` | Number of symmetry functions; must be set |
+| `behler:dispselect` | str | empty | Symmetry-function types 1–5 in output order; empty uses types 1..`dispcount` |
+| `behler:cutoff` | float | `0` | Default cutoff radius; the effective maximum after initialization |
+| `behler:eta` | float | `0` | Default Gaussian width |
+| `behler:rshift` | float | `0` | Default Gaussian distance shift |
+| `behler:kppa` | float | `0` | Default G3 wave number |
+| `behler:zeta` | float | `1` | Default angular exponent |
+| `behler:lambda` | float | `0` | Default angular sign parameter |
+| `behler:weighted` | bool | no | Chemical weights with ordered angular pairs and shifted Gaussians |
+| `behler:rcs` | str | empty | Per-feature cutoff radii; empty inherits `cutoff` |
+| `behler:etas` | str | empty | Per-feature eta; empty inherits `eta` |
+| `behler:rshifts` | str | empty | Per-feature Gaussian shifts; empty inherits `rshift` |
+| `behler:kppas` | str | empty | Per-feature G3 wave numbers; empty inherits `kppa` |
+| `behler:zetas` | str | empty | Per-feature angular exponents; empty inherits `zeta` |
+| `behler:lambdas` | str | empty | Per-feature angular parameters; empty inherits `lambda` |
+| `behler:weights` | str | empty | Explicit internal-type chemical weights |
+| `behler:elements` | str | empty | Internal-type element symbols, which supply atomic-number weights |
+
+`dispcount` must lie between 1 and 5 when `dispselect` is omitted, and
+`weighted = true` requires `weights` or `elements`.
+
+### Bond-order (`bondorder:`)
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `bondorder:cutoff` | float | `5.0` | Neighborhood cutoff radius |
+| `bondorder:maxl` | int | `4` | Maximum angular momentum; even and at least 2 |
+| `bondorder:normalize_w_inner` | bool | no | Must be false; termwise normalization is not rotationally invariant |
+| `bondorder:normalize_w_outer` | bool | no | Legacy flag: false gives normalized Wl, true gives raw Wl |
+
+## External Shell Provider (`shellfile:`)
+
+`pottype shellfile` writes positions, runs an external program for each
+structure and reads back energies and forces. `runscript` is required at
+evaluation time.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `shellfile:runscript` | str | empty | Command executed for each structure |
+| `shellfile:prescript` | str | empty | Command run before the calculation |
+| `shellfile:postscript` | str | empty | Command run after reading the result |
+| `shellfile:index` | path | `index.map` | Species index file |
+| `shellfile:read_energy` | bool | no | Read energies from `engfile` instead of the trajectory |
+| `shellfile:engfile` | path | `eng.dat` | Energy data file used when `read_energy` is on |
+| `shellfile:write_posfile` | path | `POSCAR` | Structure file written before the run |
+| `shellfile:write_posformat` | str | `POSCAR` | Format of the written structure |
+| `shellfile:read_outfile` | path | `output.cfg` | Result file read after the run |
+| `shellfile:read_outformat` | str | `mlpcfg` | Format of the result file |
+
+## Linear Descriptor Potential (`descriptor_linear:`)
+
+These keys are written under `[pot]` with the `descriptor_linear:` prefix.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `pot:descriptor_linear:cutoff` | float | descriptor cutoff | Neighborhood cutoff; an independently set value must match the descriptor radius |
+| `pot:descriptor_linear:species_count` | int | `0` | Species count stored in the model; must be nonnegative |
+| `pot:descriptor_linear:descriptor:dtype` | str | empty | Descriptor type, for example `behler` or `biso4` |
+| `pot:descriptor_linear:descriptor:<type>:<key>` | — | empty | Type-specific parameters, as listed above |
+
+The neighbor radius comes from the descriptor, including SOAP padding. `mtm`
+uses `descriptor:mtm:potfile` as a read-only template dependency that must
+remain available when a saved model is reloaded.
+
+## Selection Inputs (`builder:`, `selector:`)
+
+`maxvol_*`, `diverse_select` (FPS/CUR) and `calc_crowding` build B-matrix rows
+from the `[builder]` section and select the active set from `[selector]`.
+
+### B-Matrix Construction (`builder:`)
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `builder:dtype` | str | `mtm` | Row source: `mtm`, `pot_efs`, `behler`, `bondorder` or `biso4` |
+| `builder:potfile` | path | `potential.mtp` | Potential template for `pot_efs` and `mtm` |
+| `builder:pottype` | str | `auto` | Potential type; `auto` detects it from `potfile` |
+| `builder:mode` | str | `nbh` | `nbh` builds one row per atom, `cfg` one row per structure |
+| `builder:all-coeffs` | bool | no | Use every potential coefficient instead of the selected basis |
+| `builder:row-scaling` | str | `uniform` | `uniform` or `mlip`-compatible row scaling |
+| `builder:w-energy` | float | `1.0` | Energy-row weight for `pot_efs` |
+| `builder:w-site` | float | `0.0` | Site-energy row weight for `pot_efs` |
+| `builder:w-force` | float | `0.0` | Force-row weight for `pot_efs` |
+| `builder:w-stress` | float | `0.0` | Stress-row weight for `pot_efs` |
+
+### Active-Set Selection (`selector:`)
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `selector:threshold` | float | `1.001` | MaxVol selection threshold |
+| `selector:weight` | float | `1.0` | B-matrix row weight |
+| `selector:pow-scale` | float | `0.5` | Atom-count scaling power: `row *= weight / natoms^pow` |
+| `selector:init-mode` | str | `auto` | Active-set initialization: `auto`, `mlip` or `data` |
+| `selector:init-value` | float | `1e-6` | Virtual identity scale for `mlip` initialization |
+| `selector:max-swaps` | int | `0` | Swap limit; `0` means unlimited |
+| `selector:verbose` | bool | no | Verbose console output |
+| `selector:select-mode` | str | `stream` | `stream`, `full`, or `online` (approximate and order-dependent) |
+| `selector:stream-mode` | str | `exact` | Stream backend: `exact`, `fast` or cached `batch` |
+| `selector:stream-chunk-size` | int | `32` | Structures per streaming chunk |
+| `selector:stream-fast-passes` | int | `2` | Pass limit in `fast` mode |
+| `selector:stream-cache-mode` | str | `auto` | Cache backend: `auto`, `memory`, `mmap` or `off` |
+| `selector:stream-memory-limit-mb` | int | `3072` | Per-process resident cache limit (MiB) |
+| `selector:stream-cache-dir` | path | empty | Directory for temporary memory-mapped cache files |
+| `selector:stream-fast-shortlist` | int | `0` | Global shortlist size in `fast` mode; `0` selects automatically |
 
 ## Moment Tensor Basis Generation
 
@@ -653,15 +837,15 @@ to `min(max_dim, max_lev / 2)`.
 | `max_mu` | int | 4 | Maximum radial index `mu` when `--moments` is not supplied |
 | `max_nv` | int | 10 | Maximum tensor rank `nu` when `--moments` is not supplied |
 | `max_poly` | int | 10000 | Maximum sum of tensor ranks in a scalar invariant |
-| `seed` | int | — | Random seed for the GA contraction search |
-| `elite_count` | int | — | Number of elite individuals kept per generation |
-| `initial_population` | int | — | Initial GA population size |
+| `seed` | int | -1 | Random seed for the GA contraction search |
+| `elite_count` | int | 0 | Number of elite individuals kept per generation |
+| `initial_population` | str | `legacy` | GA initial population policy: `legacy` or `diverse` (fresh runs only) |
 | `mu_wei` | float | 2 | Weight of `mu` in the level formula |
 | `nv_wei` | float | 1 | Weight of `nu` in the level formula |
 | `dim_wei` | float | 2 | Weight of scalar dimension in the level formula |
 | `kselect` | int | 2 | Number of low-dimension decomposition groups retained while building contraction candidates |
 | `add_new_scalar_to_pot` | bool | yes | Add newly discovered scalar intermediates to the generated moment list |
-| `sample_rates` | str | — | Whitespace-separated rates used by `--advanced-sample`; values map to dimensions 2, 3, ... |
+| `sample_rates` | str | empty | Whitespace-separated rates used by `--advanced-sample`; values map to dimensions 2, 3, ... |
 
 When `--moments`/`-mts` is supplied, the moment-pair file starts with a count and
 then lists that many `mu nu` pairs. When it is omitted, all pairs
@@ -746,12 +930,12 @@ General-purpose I/O settings. These are top-level keys (no `io:` prefix):
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `input` | path | — | Input file (format auto-detected) |
-| `output` | path | — | Output file |
-| `input-format` | str | — | Force input format |
-| `output-format` | str | — | Force output format |
+| `input` | path | command-specific | Input file (format auto-detected) |
+| `output` | path | command-specific | Output file |
+| `input-format` | str | `auto` | Force input format |
+| `output-format` | str | command-specific | Force output format |
 | `npbc_extent` | float | 5.0 | Cell padding for non-PBC structures |
-| `index` | path | — | Species index file |
+| `index` | path | command-specific | Species index file |
 
 ---
 
@@ -765,15 +949,15 @@ Two composition modes are available:
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `npot` | int | — | Number of sub-potentials to combine |
+| `npot` | int | required | Number of sub-potentials to combine |
 | `spcount` | int | inferred | Number of species; must match every sub-potential |
-| `potN:pottype` | str | — | Type of sub-potential `N` |
-| `potN:potfile` | path | — | Parameter file for sub-potential `N` |
+| `potN:pottype` | str | required | Type of sub-potential `N` |
+| `potN:potfile` | path | required | Parameter file for sub-potential `N` |
 | `feature` | str | `smooth_coordination` | `hybrid_scale` feature: `smooth_coordination` or `min_distance` |
 | `transition` | str | `smoothstep` | Quintic smooth transition |
 | `feature_r0` | float | 0 | Inner radius of the smooth-coordination feature |
 | `feature_r1` | float | combined cutoff | Outer radius of the smooth-coordination feature |
-| `boundaryN` | 2 floats | — | Increasing feature interval transitioning from potential `N` onward |
+| `boundaryN` | 2 floats | required for `N < npot` | Increasing feature interval transitioning from potential `N` onward |
 
 For three or more sub-potentials, ordered boundaries may overlap. Sequential
 stick-breaking weights keep all weights non-negative and normalized. During

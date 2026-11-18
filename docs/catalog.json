@@ -53,6 +53,11 @@
               "source": "docs/guides/active-learning.md",
               "slug": "guides/active-learning",
               "render": true
+            },
+            {
+              "source": "docs/guides/maxvol-rank-deficient.md",
+              "slug": "guides/maxvol-rank-deficient",
+              "render": true
             }
           ]
         },

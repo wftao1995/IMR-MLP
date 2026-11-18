@@ -16,6 +16,7 @@ Environment and input conventions, potential fitting, single-command calculation
 - [Training, evaluation and deployment](workflows.md)
 - [Generating, optimizing and selecting an MTP basis](basis-selection.md)
 - [Active learning and candidate selection](active-learning.md)
+- [Rank-deficient streaming MaxVol scores](maxvol-rank-deficient.md)
 
 ## Single-command calculations
 

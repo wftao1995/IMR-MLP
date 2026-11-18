@@ -281,7 +281,7 @@ fmt = guess_format("structure.cfg")
 `guess_format()` uses the filename, not file contents. For `data.lammps` or
 `input.data`, specify `format="lmpdat"` or `format="n2p2"` as appropriate.
 `trajectory.cp2k.xyz` is guessed as `extxyz`; specify `format="cp2kxyz"` for
-CP2K data. Explicit content probing is separate: `imrmlp.io.detect_format(path)`
+CP2K data. Explicit content probing is separate: `imrmlp.io.detect_format(filename)`
 reports matching format candidates, and `read(path, detect_content=True)` uses
 an unambiguous content match. The table describes file-based I/O; streaming
 sessions support a narrower set.
@@ -327,11 +327,11 @@ Behavior and limits:
 
 | API | Purpose | Notes |
 |---|---|---|
-| `iread(path, format="", *, detect_content=False, input_units=None)` | Iterate frames lazily | Formats: `extxyz`/`xyz`, `cfg`/`mlpcfg`, `bin`/`mlpbin`, `n2p2`, `cp2kxyz`, `gro`, `xdatcar`, `xdatcar6`, `outcar`, `xsf`/`axsf`. Gzip streaming decompression follows native format support; full iteration validates the compressed trailer. Errors on malformed frames raise when consumed. |
-| `write_one(path, atoms, format="")` | Write exactly one frame | Convenience wrapper around `write()`; format detection and restrictions are identical. |
-| `write_iter(path, structures, format="", *, append=False)` | Write from any iterable | Supports EXTXYZ, CFG, BIN, XDATCAR, XDATCAR6, CP2KXYZ and N2P2. All frames must share one element mapping. An empty iterable does not create or truncate the target. `append=True` currently raises `ValueError`. A late failure can leave the already written prefix. |
-| `open_reader(path, format="", *, detect_content=False, input_units=None)` | Bounded reader session | Supports EXTXYZ, CFG, BIN, N2P2, XSF, OUTCAR and XDATCAR/6. Use as an iterator or context manager; separate sessions may run concurrently. |
-| `open_writer(path, format="", *, elements=None, append=False)` | Lazy writer session | Supports EXTXYZ, CFG, BIN, N2P2 and XDATCAR/6. `elements` is the same explicit element map as `Atoms`; `None` uses atomic-number types. `append=True` supports EXTXYZ, CFG and BIN only. No file is created before the first frame. |
+| `iread(filename, format="", *, detect_content=False, input_units=None)` | Iterate frames lazily | Formats: `extxyz`/`xyz`, `cfg`/`mlpcfg`, `bin`/`mlpbin`, `n2p2`, `cp2kxyz`, `gro`, `xdatcar`, `xdatcar6`, `outcar`, `xsf`/`axsf`. Gzip streaming decompression follows native format support; full iteration validates the compressed trailer. Errors on malformed frames raise when consumed. |
+| `write_one(filename, atoms, format="")` | Write exactly one frame | Convenience wrapper around `write()`; format detection and restrictions are identical. |
+| `write_iter(filename, structures, format="", *, append=False)` | Write from any iterable | Supports EXTXYZ, CFG, BIN, XDATCAR, XDATCAR6, CP2KXYZ and N2P2. All frames must share one element mapping. An empty iterable does not create or truncate the target. `append=True` currently raises `ValueError`. A late failure can leave the already written prefix. |
+| `open_reader(filename, format="", *, detect_content=False, input_units=None)` | Bounded reader session | Supports EXTXYZ, CFG, BIN, N2P2, XSF, OUTCAR and XDATCAR/6. Use as an iterator or context manager; separate sessions may run concurrently. |
+| `open_writer(filename, format="", *, elements=None, append=False)` | Lazy writer session | Supports EXTXYZ, CFG, BIN, N2P2 and XDATCAR/6. `elements` is the same explicit element map as `Atoms`; `None` uses atomic-number types. `append=True` supports EXTXYZ, CFG and BIN only. No file is created before the first frame. |
 
 `write_iter` keeps only one frame in flight, so inputs remain unchanged and memory
 stays bounded. For small datasets, `read()` returns a list and `write()` accepts
@@ -450,8 +450,14 @@ trainer = LinearTrainer(
     energy_weight=1.0,
     force_weight=0.01,
     stress_weight=0.0001,
+    energy_pow=1.0,        # atom-count powers for energy/force/stress losses
+    force_pow=0.0,
+    stress_pow=1.0,
     reg_L2=1e-10,          # L2 regularization
     save_to="fitted.linear",
+    hvp_weight=0.0,        # fixed-cell Hessian-vector labels (disabled by default)
+    hvp_pow=0.0,
+    hvp_fd_step=1e-4,      # maximum per-atom displacement in Angstrom
 )
 
 # One-step train
@@ -472,6 +478,8 @@ result = trainer.solve()
 - `train_erms` — `float`
 - `train_frms` — `float`
 - `train_srms` — `float`
+- `train_hvp_rms` — unweighted HVP RMSE (`0.0` without HVP labels)
+- `train_hvp_loss` — weighted HVP loss per structure (`0.0` without HVP labels)
 
 ## Active Learning
 
@@ -630,6 +638,11 @@ API — it requires a `PotMTP` instance, which the binding does not pass. Use
 the C++ `DescriptorMTM` or the `maxvol_*` CLI commands instead.
 
 SO4 `inner-density` averages density coefficients before forming the fingerprint. `compute_averaged_with_gradient` returns the fixed-cell atom Jacobian; `compute_averaged_with_strain_gradient` returns the strain Jacobian. `compute_averaged_with_cell_gradient` differentiates raw cell components at fixed fractional coordinates. `compute_weighted_global_hvp` and `compute_weighted_global_hessian` provide weighted global curvature. The raw-cell and global curvature methods require `inner-density`.
+`feature_size` is the descriptor dimension and `dtype` its registered type name.
+`compute_with_gradient(atoms, center)` returns local values, sorted source-atom
+indices and a `(D, K, 3)` position Jacobian; `compute_with_strain_gradient(atoms,
+center)` returns values and a `(D, 3, 3)` raw-strain Jacobian. Both keep the other
+degrees of freedom fixed and do not average over the structure.
 
 Use `bo.compute(atoms)` for per-atom features with shape `(n_atoms, n_features)`
 and `bo.compute_averaged(atoms)` for a structure fingerprint with shape
@@ -784,14 +797,76 @@ from imrmlp import NonlinearTrainer
 trainer = NonlinearTrainer(
     energy_weight=1.0, force_weight=0.01, stress_weight=1e-4,
     max_iterations=200, trainable_groups=["radial"],
+    hvp_weight=1e-3,           # optional HVP labels
+    hessian_weight=0.0,        # optional full-Hessian loss
 )
-result = trainer.train(potential, training_set, validation_set)
+result = trainer.train(potential, training_set, validation_set, test_set=test_set)
 print(result.loss, result.valid_erms, result.test_erms)
 ```
 
-`NonlinearTrainResult` reports train/validation/test EFS errors, optional Hessian
-and HVP RMS values, the selected L2 multiplier, and the hybrid manifest path when
-a fixed core is used. Extra keyword arguments use the unprefixed `fit:` key names.
+`train()` also accepts `fixed_core`, `hybrid_output`, `properties` and
+`optimizer`; `optimizer` is `bfgs` (default), `lbfgs`, `cg`, `sgd` or `varpro`.
+Extra keyword arguments use the unprefixed `fit:` key names, including `device`,
+`curvature_method`, `hessian_pow`, `hessian_fd_step` and `hvp_fd_step`. EFS, HVP
+and Hessian weights must be finite, nonnegative and not all zero.
+
+`NonlinearTrainResult` adds to `TrainResult`:
+
+- `loss`, `iterations`
+- `train_hessian_rms`, `train_hessian_loss`, `valid_hessian_rms`, `valid_hessian_loss`
+- `valid_hvp_rms`, `valid_hvp_loss`
+- `valid_erms`, `valid_frms`, `valid_srms` (`None` without validation data)
+- `test_erms`, `test_frms`, `test_stress_gpa` — final model only; stress in GPa
+- `selected_l2_multiplier`, `regularization_candidates`
+- `hybrid_file`, `properties`, `execution`
+
+`execution` records the training device, curvature method, accounted host peak
+bytes and the property-evaluation count; GPU runs add device runtime and peak
+device bytes.
+
+### GPU training
+
+`device="cuda"` or `"hip"` runs nonlinear curvature training on the GPU. The
+binding rejects `fixed_core`, `hybrid_output`, regularization search,
+`refit_train_valid` and any `training_schedule` other than `single`. Analytic
+curvature requires CUDA, one MPI rank and an ordinary `PotMTP`; see
+[HVP training](../advanced/hvp-training.md) for model and precision limits.
+Linear fitting and property objectives remain CPU-only.
+
+### Property objectives
+
+`PropertyProblem` wraps a version-1 property specification; `fit_properties`
+and `evaluate_properties` expose the C++ property engine, and
+`NonlinearTrainer.train(..., properties=problem)` adds the same objectives to
+nonlinear training. Specifications, quantities, bounds and guards are defined
+in [training with physical properties](../advanced/property-training.md).
+
+```python
+from imrmlp import PropertyProblem, evaluate_properties, fit_properties
+from imrmlp.properties import quantity, linear_combination, ratio, force_difference_states
+
+problem = PropertyProblem.from_file("properties.json")  # relative paths use the JSON directory
+report = evaluate_properties(potential, problem)        # dict, or None when unavailable
+fitted = fit_properties(potential, problem, output="candidate.gpm")
+result = trainer.train(potential, training_set, validation_set, properties=problem)
+```
+
+- `PropertyProblem(specification, *, states=None, base_directory=".")` deep-copies
+  the specification and the supplied `Atoms` states; `to_json()` returns it.
+- `quantity(state, name, *, atom=None, component=0)`, `linear_combination(*terms)`
+  with `(coefficient, expression)` pairs, `ratio(numerator, denominator)` and
+  `force_difference_states(atoms, direction, *, prefix="hvp", step=1e-4)` build
+  expressions. The last returns `({id: Atoms}, components)` for a fixed
+  plus/minus displacement pair with eV/Å² targets.
+- `evaluate_properties()` takes fresh relaxations for every role and returns the
+  JSON report.
+- `fit_properties(..., backend="native")` fits in place and publishes `output`
+  only after an independent serialize/reload verification; a failed fit restores
+  the input coefficients and never replaces an existing file. `backend="scipy"`
+  solves the reduced subspace with SciPy while native code assembles, checks
+  feasibility and verifies the model.
+- Property objectives require CPU training. With properties, `save_to` must end
+  in `.gpm`; only the default `potential_fitted.mtp` is renamed automatically.
 
 ## Units and XSF Fields
 
@@ -825,6 +900,9 @@ atoms.total_charge, atoms.free_energy, atoms.pbc
 atoms.selective_dynamics_mask
 atoms.set_hessian(hessian); atoms.set_hvp(directions, targets)
 atoms.clear_hessian(); atoms.clear_hvp()
+atoms.hessian            # (3N, 3N) eV/Å², empty when absent
+atoms.hvp_directions     # (3N, m) dimensionless probes
+atoms.hvp_targets        # (3N, m) eV/Å²
 ```
 
 `Potential` adds species and parameter access plus Hessian/HVP evaluation:
@@ -833,18 +911,23 @@ atoms.clear_hessian(); atoms.clear_hvp()
 potential.append_species([0, 1], ["Al", "Ni"])
 potential.supports_species_append()
 potential.coefficients, potential.parameter_groups
-potential.calculate_many(structures, properties=("energy", "forces", "stress"))
-potential.hessian(atoms)
-potential.hessian_vector_product(atoms, direction)
+potential.calculate_many(structures, properties=("energy", "forces", "stress"),
+                          elements=["Al", "Ni"])
+potential.hessian(atoms, method="auto", step=1e-4)
+potential.hessian_vector_product(atoms, direction, method="auto", step=1e-4)
 potential.supports_analytical_hessian()
+potential.supports_analytical_hessian_vector_product()
 ```
 
 `hessian()` returns a Cartesian `(3*N, 3*N)` matrix;
 `hessian_vector_product()` accepts and returns a one-dimensional length-`3*N`
 vector. Both use atom-major xyz order and eV/Å² without mass weighting.
 The default `method="auto"` uses analytical derivatives when available and
-central force differences otherwise. `method="analytic"` requires model support.
-Both queries preserve the input geometry and existing results.
+central force differences otherwise. `method="analytic"` requires model support;
+`method="force_fd"` always differences forces. For force differences, `step` is
+the largest per-atom displacement in Å, a zero HVP direction returns zero, and
+no dense Hessian is formed. Both queries preserve the input geometry and
+existing results.
 
 `imrmlp.atoms` also provides `from_ase_list`, `to_ase_list`,
 `from_pymatgen_list`, and `to_pymatgen_list`; `imrmlp.has_mpi` reports whether

@@ -38,6 +38,7 @@ INPUT += ../docs/guides/conventions.md
 INPUT += ../docs/guides/faq.md
 INPUT += ../docs/guides/index.md
 INPUT += ../docs/guides/installation.md
+INPUT += ../docs/guides/maxvol-rank-deficient.md
 INPUT += ../docs/guides/neb.md
 INPUT += ../docs/guides/properties.md
 INPUT += ../docs/guides/relaxation.md

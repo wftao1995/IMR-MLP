@@ -1,5 +1,7 @@
 # Harmonic reference for LAMMPS
 
+[中文](README_zh.md)
+
 `pair_style harmonic/reference` evaluates `E0 + 1/2 u^T Phi u` and `-Phi u`
 from a version-1 `TI_HARMONIC_REFERENCE` file. It provides a fixed harmonic
 reference for thermodynamic integration. Fit and validate the target potential

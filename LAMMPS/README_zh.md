@@ -212,7 +212,7 @@ imrmlp adjustmtp legacy.mtp named.mtp --elements Al Ni
 | 模型与需求 | 接口与优势 | 限制与选择依据 |
 | --- | --- | --- |
 | 线性 MTP 短程头 + Coulomb LES v2 / SOG v3、v4，在 CPU 上运行 | [`mlip/opt-les`（英文）](USER-MLIP/opt-les/README.md)：专用 CPU/MPI 实现，不依赖 `libimrmlp` | 要求三维全周期边界；不支持非线性 MTP-M 头；restart 后需重新声明模型与 compute |
-| 受支持的 LES/SOG、旧 NNMTP 或混合模型 | [Standalone 接口](USER-MLIP/standalone/README_zh.md#gpm-部署与-observable)：CPU/OpenMP 或 CUDA/HIP，提供电荷和隐变量 compute | 需转换为受支持的自包含 GPM |
+| 受支持的 LES/SOG、旧 NNMTP 或混合模型 | [Standalone 接口](USER-MLIP/standalone/README_zh.md#runtime-options-and-supported-inputs)：CPU/OpenMP 或 CUDA/HIP，提供电荷和隐变量 compute | 需转换为受支持的自包含 GPM |
 | 其他原生模型配置 | [`mlip/native`（英文）](USER-MLIP/native/README.md)：复用原生模型及其 CPU/GPU 路径 | 链接 MPI `libimrmlp`；保存格式与模型/设备组合必须受支持；不提供 CPU 回退 |
 
 以已通过 CPU 安装脚本安装的 SOG 接口为例：

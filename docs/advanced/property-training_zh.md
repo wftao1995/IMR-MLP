@@ -1,5 +1,7 @@
 # 物理性质训练
 
+[English](property-training.md)
+
 `trainmtp` 和 `trainnlpot` 可以在能量、力、virial 等训练损失之外加入物理性质目标。通过 `fit:properties` 指定 JSON 文件，`fit:property_weight` 设置整体权重。当前性质训练使用 CPU；观测可使用固定结构的能量、力、应力或几何量及其组合，也可引用弛豫后的结构。`fit_properties` 和 `eval_properties` 提供独立的性质拟合与评估入口。
 
 例如，下列文件将两个已有结构的能量差作为一个训练目标；结构文件路径相对 JSON 文件解析：

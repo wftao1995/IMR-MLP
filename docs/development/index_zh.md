@@ -31,5 +31,5 @@ C++ 架构、API 与集成模块。
 - [MTP+LES/SOG LAMMPS interface (英文原文)](../../LAMMPS/USER-MLIP/opt-les/README.md)
 - [MTP transport interface for LAMMPS (英文原文)](../../LAMMPS/USER-MLIP/transport/README.md)
 - [Native MTP-family LAMMPS interface (英文原文)](../../LAMMPS/USER-MLIP/native/README.md)
-- [Independent MTP-M inference for LAMMPS (英文原文)](../../LAMMPS/USER-MLIP/standalone/README.md)
+- [LAMMPS 独立 MTP 家族推理](../../LAMMPS/USER-MLIP/standalone/README_zh.md)
 - [将 native 推理编入标准 LAMMPS 可执行文件](../../LAMMPS/USER-MLIP/native/lammps/README_zh.md)

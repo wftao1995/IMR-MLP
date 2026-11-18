@@ -143,7 +143,9 @@ final points are always checked when a validation set is present.
 training for ordinary MTP. See [trainmtp GPU training](trainmtp-gpu.md) for its
 batch limits, memory budgets, CUDA linear curvature support and examples.
 `trainnlpot` supports the broader model families described below, with its own
-batching settings. `train_linear` and Python training remain CPU-only.
+batching settings. `train_linear`, Python linear fitting and Python property
+objectives remain CPU-only; Python `NonlinearTrainer` reaches this GPU path
+through `device=`.
 
 Classic linear MTP now has complete FP64 GPU gradients for energy, force,
 and stress losses.  Enable it in `trainnlpot` with:

@@ -169,7 +169,7 @@ LES/SOG 使用各 rank 的 owned 原子和打包的结构因子归约。GPU 家�
 
 独立 CUDA profiling 构建设 `MTP_PROFILE_RANGES=ON`，NVTX 标出 host 几何、上传、长程、结构通信、归约/下载及原有矩/head/force。正式计时关闭这些范围。
 
-## 运行选项与输入范围
+## 运行选项与输入范围 {#runtime-options-and-supported-inputs}
 
 `pair_style` 使用空格分隔选项/值：
 
@@ -264,7 +264,10 @@ CUDA/HIP 下 `-DMTP_BUILD_GPU_TESTS=ON` 配合单独安装 Catch2 3 构建 test_
 `--oracle-plugin` 和可选 `--oracle-lmp` 将同文件全部 E/F/W 请求与 native 对照，native 也与独立公式比较。Oracle 单独需要 IMR-MLP，不进入候选链接。`tests/radial_lammps.py` 比较六 head、六专用径向、flipped configurable、mixed pair、单项及八项 PolyB。提供 --gpmain（指向 imrmlp）、--native-lmp、--native-plugin 和 --cpu-lmp，可选 omp-lmp/gpu-lmp 和新 work；modes 选输出组合。LD_LIBRARY_PATH 中导出器构建及 native MPI 构建均先于安装库。这些是 oracle 工具，不是部署依赖。
 
 
-经典 MTP 的 CPU 调参见[命令说明](experiments/CPU_ENTRY_zh.md)和[参数说明](experiments/CPU_TUNER_zh.md)。
+## CPU 调优
+
+用 `experiments/mtp_cpu.py` 检查文本 MTP 或 GPM 模型，并针对基线调优兼容的 CPU
+内核。命令见 [CPU 调优命令](experiments/CPU_ENTRY_zh.md)，搜索空间见[调优空间指南](experiments/CPU_TUNER_zh.md)。
 
 ## GPU AOT 自动调参
 
@@ -283,7 +286,7 @@ Linux HIP 插件使用 `-z nodelete` 保留模块映射到进程退出，避免 
 加相同链接选项后比较，详见调参指南。
 
 `MTP_GPU_AOT_ANGULAR=ON` 先合并共享角向单项式的径向通道，再计算空间导数；除图
-匹配外，单独精确检查基本矩索引和 ν，不新增全局 GPU 数组。
+匹配外，单独精确检查基本矩索引和 nu 值，不新增全局 GPU 数组。
 `MTP_GPU_AOT_WARP_REDUCTION=ON` 为匹配的 CUDA AOT 图启用 `8×16` 布局下的力归约，
 HIP 会拒绝此策略。`MTP_GPU_AOT_BASIC=ON` 使用生成的基本矩索引、寄存器累加和逻辑
 32-lane 归约，在 HIP wave64 中保持两组独立。上述实验开关默认关闭，其他力核布局
@@ -293,3 +296,13 @@ HIP 会拒绝此策略。`MTP_GPU_AOT_BASIC=ON` 使用生成的基本矩索引�
 ## 精度模式
 
 独立 CUDA/HIP 提供默认 fp64、mixed、mixed-aggressive、mixed-compute 和实验性短程 fp32。运算/存储边界、限制、邻居覆盖、重启及冻结验收见 [PRECISION](PRECISION_zh.md)。历史经典 MTP 结果不认证新家族。
+
+## IMR-MLP 公共源码布局
+
+本检出中共享核心位于 `runtime/mtp`，元数据与 GPM 头文件位于 `tools`。导出器在独立
+归档中保留 `mlip-core`；CMake 同时支持两种布局。GPM 保留 `GPMLMODL` magic 与
+`gpml.model` schema，这些标识属于文件格式。
+
+适配器遵循 LAMMPS GPL-2.0 许可；独立运行时与格式辅助代码保留各自的 MIT 声明。
+归档包含 GPL 文本、MIT 许可、picojson 声明和固定版本的 Eigen 声明；重新分发源码包时
+需一并保留。

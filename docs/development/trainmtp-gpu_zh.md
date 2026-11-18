@@ -31,7 +31,7 @@ LD_LIBRARY_PATH=../cuda:$LD_LIBRARY_PATH ../cuda/imrmlp-cu trainmtp gpu.ini \
 | `fit:gpu_device_loss` | `true` | 设备残差与损失；false 使用主机残差，预测和梯度仍在 GPU |
 | `fit:gpu_deterministic_reduction` | `false` | 有序归约诊断，不保证跨设备逐位一致 |
 
-MiB 为 2²⁰ 字节。预算约束受跟踪设备分配，排除驱动/上下文；不代表进程 RSS 或整卡显存上限。
+MiB 为 2^20 字节。预算约束受跟踪设备分配，排除驱动/上下文；不代表进程 RSS 或整卡显存上限。
 非线性分配超限时缩小完整构型批次，单构型仍超限则失败。SGD 使用实际打乱后的选择索引。
 
 能量、力、九分量原始 virial 的权重、缺失标签、fitness 和全局构型平均沿用专用 CPU 训练器。

@@ -1,5 +1,7 @@
 # Training with physical properties
 
+[中文](property-training_zh.md)
+
 `trainmtp` and `trainnlpot` can add physical-property objectives to their energy, force and virial losses. Set `fit:properties` to a JSON specification and `fit:property_weight` to the overall weight. Property training currently runs on CPU. The separate `fit_properties` and `eval_properties` commands fit or evaluate properties independently.
 
 A specification can, for example, fit the difference in energy between two structures. Paths are relative to the JSON file:

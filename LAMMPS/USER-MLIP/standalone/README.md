@@ -252,7 +252,7 @@ host geometry preparation, upload, long-range work, structure communication and
 output reduction/download, alongside the existing moment/head/force ranges.
 Formal timings use the default build with these ranges disabled.
 
-## Runtime options and supported inputs
+## Runtime options and supported inputs {#runtime-options-and-supported-inputs}
 
 Use space-separated option/value pairs in `pair_style`:
 

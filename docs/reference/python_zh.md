@@ -266,7 +266,7 @@ fmt = guess_format("structure.cfg")
 `guess_format()` 检查文件名，不检查内容。`data.lammps` 或 `input.data` 需按实际内容
 指定 `format="lmpdat"` 或 `format="n2p2"`；`trajectory.cp2k.xyz` 会被识别为
 `extxyz`，CP2K 数据需指定 `format="cp2kxyz"`。内容探测是独立功能：
-`imrmlp.io.detect_format(path)` 报告候选格式，`read(path, detect_content=True)`
+`imrmlp.io.detect_format(filename)` 报告候选格式，`read(path, detect_content=True)`
 使用唯一的内容匹配结果。上表描述文件读写；流会话仅支持其中一部分格式。
 
 ### 流式与增量 I/O
@@ -308,11 +308,11 @@ with open_writer("out.extxyz", append=True) as writer:
 
 | 接口 | 用途 | 说明 |
 |---|---|---|
-| `iread(path, format="", *, detect_content=False, input_units=None)` | 惰性逐帧迭代 | 支持 `extxyz`/`xyz`、`cfg`/`mlpcfg`、`bin`/`mlpbin`、`n2p2`、`cp2kxyz`、`gro`、`xdatcar`、`xdatcar6`、`outcar`、`xsf`/`axsf`。按原生格式支持 gzip 流式解压，全部读完时检查压缩尾部。读到损坏帧时抛错。 |
-| `write_one(path, atoms, format="")` | 只写一帧 | `write()` 的便捷封装，格式探测与限制完全一致。 |
-| `write_iter(path, structures, format="", *, append=False)` | 由可迭代对象写入 | 支持 EXTXYZ、CFG、BIN、XDATCAR、XDATCAR6、CP2KXYZ 与 N2P2。所有帧必须使用同一元素映射；空可迭代对象既不创建也不截断目标文件；`append=True` 当前会抛出 `ValueError`；后期失败可能留下已写入的前缀。 |
-| `open_reader(path, format="", *, detect_content=False, input_units=None)` | 有界读取会话 | 支持 EXTXYZ、CFG、BIN、N2P2、XSF、OUTCAR 与 XDATCAR/6。可作为迭代器或上下文管理器使用；不同会话可并发。 |
-| `open_writer(path, format="", *, elements=None, append=False)` | 惰性写入会话 | 支持 EXTXYZ、CFG、BIN、N2P2 与 XDATCAR/6。`elements` 与 `Atoms` 的显式元素映射相同，`None` 表示原子序数类型。仅 EXTXYZ、CFG 和 BIN 支持 `append=True`；写入首帧前不创建文件。 |
+| `iread(filename, format="", *, detect_content=False, input_units=None)` | 惰性逐帧迭代 | 支持 `extxyz`/`xyz`、`cfg`/`mlpcfg`、`bin`/`mlpbin`、`n2p2`、`cp2kxyz`、`gro`、`xdatcar`、`xdatcar6`、`outcar`、`xsf`/`axsf`。按原生格式支持 gzip 流式解压，全部读完时检查压缩尾部。读到损坏帧时抛错。 |
+| `write_one(filename, atoms, format="")` | 只写一帧 | `write()` 的便捷封装，格式探测与限制完全一致。 |
+| `write_iter(filename, structures, format="", *, append=False)` | 由可迭代对象写入 | 支持 EXTXYZ、CFG、BIN、XDATCAR、XDATCAR6、CP2KXYZ 与 N2P2。所有帧必须使用同一元素映射；空可迭代对象既不创建也不截断目标文件；`append=True` 当前会抛出 `ValueError`；后期失败可能留下已写入的前缀。 |
+| `open_reader(filename, format="", *, detect_content=False, input_units=None)` | 有界读取会话 | 支持 EXTXYZ、CFG、BIN、N2P2、XSF、OUTCAR 与 XDATCAR/6。可作为迭代器或上下文管理器使用；不同会话可并发。 |
+| `open_writer(filename, format="", *, elements=None, append=False)` | 惰性写入会话 | 支持 EXTXYZ、CFG、BIN、N2P2 与 XDATCAR/6。`elements` 与 `Atoms` 的显式元素映射相同，`None` 表示原子序数类型。仅 EXTXYZ、CFG 和 BIN 支持 `append=True`；写入首帧前不创建文件。 |
 
 `write_iter` 每次只保留一帧，输入保持不变且内存占用有界。数据规模较小时，
 `read()` 返回结构列表，`write()` 接受单结构或列表，调用更直接。需要追加帧时，
@@ -427,8 +427,14 @@ trainer = LinearTrainer(
     energy_weight=1.0,
     force_weight=0.01,
     stress_weight=0.0001,
+    energy_pow=1.0,        # 能量/力/应力损失的原子数幂次
+    force_pow=0.0,
+    stress_pow=1.0,
     reg_L2=1e-10,          # L2 正则化
     save_to="fitted.linear",
+    hvp_weight=0.0,        # 固定胞 Hessian-vector 标签（默认关闭）
+    hvp_pow=0.0,
+    hvp_fd_step=1e-4,      # 中心差分每原子最大位移，Angstrom
 )
 
 # 一步训练
@@ -449,6 +455,8 @@ result = trainer.solve()
 - `train_erms` — `float`
 - `train_frms` — `float`
 - `train_srms` — `float`
+- `train_hvp_rms` — 未加权 HVP RMSE（无 HVP 标签时为 `0.0`）
+- `train_hvp_loss` — 每个结构的加权 HVP 损失（无标签时为 `0.0`）
 
 ## 主动学习
 
@@ -598,7 +606,10 @@ so4 = Descriptor("biso4", {
 `PotMTP` 实例，而绑定不会传入。请改用 C++ 的 `DescriptorMTM` 或
 `maxvol_*` CLI 命令。
 
-SO4 的 `inner-density` 先平均密度再构造指纹。`compute_averaged_with_gradient` 返回固定晶胞的原子 Jacobian；`compute_averaged_with_strain_gradient` 返回应变 Jacobian。`compute_averaged_with_cell_gradient` 则在固定分数坐标下求原始晶胞分量导数。`compute_weighted_global_hvp` 和 `compute_weighted_global_hessian` 提供全局加权二阶导数，后二阶接口及原始晶胞接口要求 `inner-density`。
+SO4 的 `inner-density` 先平均密度再构造指纹。`compute_averaged_with_gradient` 返回固定晶胞的原子 Jacobian；`compute_averaged_with_strain_gradient` 返回应变 Jacobian。`compute_averaged_with_cell_gradient` 则在固定分数坐标下求原始晶胞分量导数。`compute_weighted_global_hvp` 和 `compute_weighted_global_hessian` 提供全局加权二阶导数，后二阶接口及原始晶胞接口要求 `inner-density`。`feature_size` 为描述符维度，
+`dtype` 为注册的类型名。`compute_with_gradient(atoms, center)` 返回局部特征、排序后的
+源原子索引及 `(D, K, 3)` 位置 Jacobian；`compute_with_strain_gradient(atoms, center)`
+返回特征值及 `(D, 3, 3)` 原始应变 Jacobian。二者固定其他自由度，且不做结构平均。
 
 用 `bo.compute(atoms)` 得到逐原子特征，形状为 `(原子数, 特征数)`；
 `bo.compute_averaged(atoms)` 得到结构特征，形状为 `(特征数,)`。
@@ -745,14 +756,68 @@ from imrmlp import NonlinearTrainer
 trainer = NonlinearTrainer(
     energy_weight=1.0, force_weight=0.01, stress_weight=1e-4,
     max_iterations=200, trainable_groups=["radial"],
+    hvp_weight=1e-3,           # 可选 HVP 标签
+    hessian_weight=0.0,        # 可选完整 Hessian 损失
 )
-result = trainer.train(potential, training_set, validation_set)
+result = trainer.train(potential, training_set, validation_set, test_set=test_set)
 print(result.loss, result.valid_erms, result.test_erms)
 ```
 
-`NonlinearTrainResult` 报告训练/验证/测试 EFS 误差、可选的 Hessian 与 HVP
-RMS、选中的 L2 乘子，以及使用固定核心时的 hybrid manifest 路径。
-额外关键字参数使用不带前缀的 `fit:` 键名。
+`train()` 还接受 `fixed_core`、`hybrid_output`、`properties` 与 `optimizer`；
+`optimizer` 可取 `bfgs`（默认）、`lbfgs`、`cg`、`sgd` 或 `varpro`。额外关键字
+参数使用不带前缀的 `fit:` 键名，例如 `device`、`curvature_method`、
+`hessian_pow`、`hessian_fd_step`、`hvp_fd_step`。EFS、HVP 与 Hessian 权重必须
+有限、非负且不能全为零。
+
+`NonlinearTrainResult` 在 `TrainResult` 之外增加：
+
+- `loss`、`iterations`
+- `train_hessian_rms`、`train_hessian_loss`、`valid_hessian_rms`、`valid_hessian_loss`
+- `valid_hvp_rms`、`valid_hvp_loss`
+- `valid_erms`、`valid_frms`、`valid_srms`（无验证数据时为 `None`）
+- `test_erms`、`test_frms`、`test_stress_gpa` — 仅最终模型；应力单位为 GPa
+- `selected_l2_multiplier`、`regularization_candidates`
+- `hybrid_file`、`properties`、`execution`
+
+`execution` 记录训练设备、曲率方法、计入的主机峰值字节与性质求值次数；GPU 运行
+还会给出设备耗时和峰值设备字节。
+
+### GPU 训练
+
+`device="cuda"` 或 `"hip"` 使用 GPU 非线性曲率训练。绑定层拒绝 `fixed_core`、
+`hybrid_output`、正则化搜索、`refit_train_valid` 以及 `single` 之外的
+`training_schedule`。解析曲率要求 CUDA、单 MPI rank 与普通 `PotMTP`；模型与精度
+限制见[HVP 训练](../advanced/hvp-training_zh.md)。线性拟合与性质目标仍仅支持 CPU。
+
+### 性质目标
+
+`PropertyProblem` 封装版本 1 的性质规范；`fit_properties` 与
+`evaluate_properties` 暴露 C++ 性质引擎，`NonlinearTrainer.train(..., properties=problem)`
+把同一目标加入非线性训练。规范、量、上下界与保护条件见
+[物理性质训练](../advanced/property-training_zh.md)。
+
+```python
+from imrmlp import PropertyProblem, evaluate_properties, fit_properties
+from imrmlp.properties import quantity, linear_combination, ratio, force_difference_states
+
+problem = PropertyProblem.from_file("properties.json")  # 相对路径按 JSON 所在目录解析
+report = evaluate_properties(potential, problem)        # 字典；不可用时为 None
+fitted = fit_properties(potential, problem, output="candidate.gpm")
+result = trainer.train(potential, training_set, validation_set, properties=problem)
+```
+
+- `PropertyProblem(specification, *, states=None, base_directory=".")` 深拷贝规范与
+  传入的 `Atoms` 状态；`to_json()` 返回规范文本。
+- `quantity(state, name, *, atom=None, component=0)`、`linear_combination(*terms)`
+  （`(系数, 表达式)` 对）、`ratio(numerator, denominator)` 与
+  `force_difference_states(atoms, direction, *, prefix="hvp", step=1e-4)` 用于构造
+  表达式。最后一个返回 `({id: Atoms}, components)`，表示固定正负位移对，目标单位为 eV/Å²。
+- `evaluate_properties()` 对每个 role 使用新的弛豫并返回 JSON 报告。
+- `fit_properties(..., backend="native")` 就地拟合，只有独立序列化/重载验证通过后才
+  发布 `output`；拟合失败会恢复输入系数，且从不覆盖已有文件。`backend="scipy"`
+  用 SciPy 求解缩减子空间，原生代码负责组装、可行性检查与模型验证。
+- 性质目标要求 CPU 训练。使用性质时 `save_to` 必须以 `.gpm` 结尾；只有默认的
+  `potential_fitted.mtp` 会自动改名。
 
 ## 单位与 XSF 场
 
@@ -786,6 +851,9 @@ atoms.total_charge, atoms.free_energy, atoms.pbc
 atoms.selective_dynamics_mask
 atoms.set_hessian(hessian); atoms.set_hvp(directions, targets)
 atoms.clear_hessian(); atoms.clear_hvp()
+atoms.hessian            # (3N, 3N) eV/Å²，缺失时为空
+atoms.hvp_directions     # (3N, m) 归一化探针
+atoms.hvp_targets        # (3N, m) eV/Å²
 ```
 
 `Potential` 增加物种与参数访问以及 Hessian/HVP 求值：
@@ -794,16 +862,20 @@ atoms.clear_hessian(); atoms.clear_hvp()
 potential.append_species([0, 1], ["Al", "Ni"])
 potential.supports_species_append()
 potential.coefficients, potential.parameter_groups
-potential.calculate_many(structures, properties=("energy", "forces", "stress"))
-potential.hessian(atoms)
-potential.hessian_vector_product(atoms, direction)
+potential.calculate_many(structures, properties=("energy", "forces", "stress"),
+                          elements=["Al", "Ni"])
+potential.hessian(atoms, method="auto", step=1e-4)
+potential.hessian_vector_product(atoms, direction, method="auto", step=1e-4)
 potential.supports_analytical_hessian()
+potential.supports_analytical_hessian_vector_product()
 ```
 
 `hessian()` 返回 `(3*N, 3*N)` 的笛卡尔 Hessian，`hessian_vector_product()`
 接受长度 `3*N` 的一维方向并返回同形状向量；顺序均为逐原子的 xyz，单位为
 eV/Å²，不做质量加权。默认 `method="auto"` 优先解析导数，否则对力做中心差分；
-`method="analytic"` 要求模型明确支持。两种查询均保留输入结构与已有结果。
+`method="analytic"` 要求模型明确支持，`method="force_fd"` 始终对力做差分。力差分
+时 `step` 为每原子最大位移（Angstrom）；零 HVP 方向返回零，且不构造稠密 Hessian。
+两种查询均保留输入结构与已有结果。
 
 `imrmlp.atoms` 还提供 `from_ase_list`、`to_ase_list`、
 `from_pymatgen_list` 与 `to_pymatgen_list`；`imrmlp.has_mpi`

@@ -2,76 +2,114 @@
 
 [English](README.md) · [LAMMPS 指南](../../README_zh.md)
 
-先准备已拟合模型和通过验证的谐波参考。以下命令均为模板，结构、力常数和模型
-需自行提供，每次运行使用独立目录。混合势示例保留仍受支持的旧数字映射；
-元素名映射见 LAMMPS 指南。
+`pair_style harmonic/reference` 从版本 1 的 `TI_HARMONIC_REFERENCE` 文件计算
+`E0 + 1/2 u^T Phi u` 和 `-Phi u`，为热力学积分提供固定简谐参考。目标势需另行拟合与
+验证。
 
-当前接口为 `pair_style harmonic/reference`，读取以下命令写出的单个带版本文件：
+## 安装与使用
+
+在仓库根目录用 [CPU 安装脚本](../install.py) 安装：
 
 ```sh
-gpmain ti_fit_fc ... --output-prefix TI_FC
+python3 LAMMPS/USER-MLIP/install.py /path/to/lammps/src
 ```
 
-通过 `hybrid/scaled` 与目标势组合：
+也可以把 `pair_harmonic_reference.cpp` 和 `.h` 复制到干净的 LAMMPS `src` 目录，再重新
+配置并编译 LAMMPS；不需要链接 `libimrmlp`。
 
-```lammps
+```text
+units metal
+# 先创建/读取模拟盒子、原子和质量。
+pair_style harmonic/reference TI_FC_LAMMPS_REFERENCE auto
+pair_coeff * *
+```
+
+要求：周期性边界、固定晶胞、与参考一致的原子 ID `1..N`、匹配的原子类型及正的每类
+质量（`atom_style atomic`）。该 style 去除质量加权的整体平移位移，不使用邻居表。
+不支持 restart 序列化；读取 restart 后需重新指定 pair style 和参考文件。
+
+与目标 MTP 做热力学积分：
+
+```text
 variable lambda equal 0.5
 variable one equal 1.0-v_lambda
-pair_style hybrid/scaled v_one \
-    harmonic/reference TI_FC_LAMMPS_REFERENCE \
-    v_lambda mlip/opt potential.mtp 0 1
+pair_style hybrid/scaled v_one harmonic/reference TI_FC_LAMMPS_REFERENCE &
+                         v_lambda mlip/opt
 pair_coeff * * harmonic/reference
-pair_coeff * * mlip/opt
+pair_coeff * * mlip/opt potential.mtp Al Ni
 ```
 
-该 pair style 要求 `units metal`、周期性固定晶胞、与导出参考对应的 1..N 原子 ID、
-匹配的原子类型及正质量。它计算 E0 + 1/2 u^T Phi u 和 -Phi u，去除整体平移自由度，
-不使用邻居表。力常数拟合与自洽系综优化仍由离线 `gpmain` 命令执行。
+存储参数可选 `auto`（默认）、`replicated` 或 `distributed`。`replicated` 在每个 MPI
+rank 保存全部 FC 行；`distributed` 按行分区并汇总力响应。`auto` 在多 rank 且估计的
+稠密 FC 块超过每 rank 256 MiB 时选择分布式模式。两种模式都在每个 rank 保存位置和位移
+缓冲。启用 OpenMP 时行内核使用 OpenMP；将 `OMP_NUM_THREADS` 设为分配的核数。
 
-参考文件名后可指定存储模式：
+单 MPI rank 使用多线程时，不要把该 rank 绑定到单个 CPU，可用 `--bind-to none` 或
+启动器的等效映射。稀疏短行可提供的线程并行度有限，应按实际力常数测量 MPI/线程配比，
+不能直接套用稠密矩阵结果。
 
-```lammps
-pair_style harmonic/reference TI_FC_LAMMPS_REFERENCE replicated
-pair_style harmonic/reference TI_FC_LAMMPS_REFERENCE distributed
-```
+## 参考文件
 
-`replicated` 在每个 MPI rank 保存全部力常数行，每次力计算进行一次 3N 位移的
-all-reduction，通常适合中小体系。`distributed` 在每个 rank 保存连续的行分区，
-将每个 rank 的 O(N²) 力常数内存约降至原来的 MPI 进程数分之一，并额外通过一次
-3N `MPI_Allgatherv` 组装力。默认 `auto` 在复制存储的力常数块超过每 rank 256 MiB
-时选择分布式模式。两种模式都复制参考位置、原子元数据和 O(N) 通信缓冲。
-版本 1 参考文件的力常数块必须严格按 `(i,j)` 递增排列，因此分布式分区可以流式读取，
-并用常量临时内存检查重复。
-
-导出文件采用块稀疏格式，只保存和计算非零 3×3 力常数块。可离线截断参考，同时
-重建声学和规则，并按需施加正频率稳定化，例如：
+用本仓库的 `imrmlp ti_fit_fc` 命令生成参考文件。已有力常数且参考结构带有限能量时：
 
 ```sh
-gpmain ti_fit_fc --workflow export --input REFERENCE.xyz \
+imrmlp ti_fit_fc --workflow export --input REFERENCE.xyz --input-format extxyz \
+  --initial-fc FORCE_CONSTANTS --index index.map \
+  --write-validation-ensemble false --output-prefix TI_FC
+```
+
+`ti_fit_fc` 的 MD 拟合与自洽系综流程见[命令参考](../../../docs/reference/commands_zh.md)，
+方法定义与验收见[简谐参考势与热力学积分](../../../docs/advanced/harmonic-ti_zh.md)。使用
+下述版本 1 格式的旧文件仍然兼容。文本格式为：
+
+```text
+TI_HARMONIC_REFERENCE 1
+units metal
+natoms 2
+energy0 -1
+cell 10 0 0 0 10 0 0 0 10
+atoms
+1 1 2 2 2
+2 1 7 2 2
+blocks 3
+1 1 2 0 0 0 2 0 0 0 2
+1 2 -2 0 0 0 -2 0 0 0 -2
+2 2 2 0 0 0 2 0 0 0 2
+end
+```
+
+晶胞向量和每个 3x3 FC 块按行主序；晶胞向量遵循 LAMMPS 的受限三斜约定。原子行包含
+`id type x y z`。块使用从 1 开始的下标 `(i,j)`，满足 `i <= j` 且严格升序；下三角块由
+转置重建。只需保存非零块。长度单位为 angstrom、能量为 eV（FC：eV/angstrom²）。参考应
+满足声学求和规则，且非平移模式稳定；适配器不拟合也不稳定化 Hessian。
+
+导出文件采用块稀疏格式，只保存和计算非零 3×3 力常数块。可离线截断参考，同时重建声学
+和规则，并按需施加正频率稳定化，例如：
+
+```sh
+imrmlp ti_fit_fc --workflow export --input REFERENCE.xyz \
     --initial-fc FORCE_CONSTANTS --index index.map \
     --lammps-fc-source initial --lammps-fc-block-threshold 0.01 \
     --lammps-fc-min-frequency-thz 0.5 \
     --write-validation-ensemble false --output-prefix TI_SPARSE
 ```
 
-距离截断使用 `--lammps-fc-cutoff`。检查 `<prefix>_REPORT.dat` 中的保留比例、
-Hessian 相对变化、稳定化前后的最低频率及 ASR 误差。即使原始力常数是局域的，
-全局投影或系综拟合也可能产生较大的长程块，此时截断 `fitted` 会明显改变参考。
-若预期使用原始局域模型，应选 `--lammps-fc-source initial`；否则在 TI 生产计算前
-定量验证拟合后截断的影响。报告的 `lammps_*` 字段和 `# lammps_mode` 表使用实际
-存入 LAMMPS 参考文件的 Hessian（包括截断和稳定化），计算解析谐波自由能时必须使用它们。
+距离截断使用 `--lammps-fc-cutoff`。检查 `<prefix>_REPORT.dat` 中的保留比例、Hessian
+相对变化、稳定化前后的最低频率及 ASR 误差。即使原始力常数是局域的，全局投影或系综拟合
+也可能产生较大的长程块，此时截断 `fitted` 会明显改变参考。若预期使用原始局域模型，应选
+`--lammps-fc-source initial`；否则在 TI 生产计算前定量验证拟合后截断的影响。报告的
+`lammps_*` 字段和 `# lammps_mode` 表使用实际存入 LAMMPS 参考文件的 Hessian（包括截断和
+稳定化），计算解析谐波自由能时必须使用它们。
 
-LAMMPS 启用 OpenMP 时，行计算内核也支持 OpenMP。设置 `OMP_NUM_THREADS`，
-混合 MPI+OpenMP 运行时为每个 rank 分配相应核数。例如 Open MPI：
+## 回归测试
+
+对包含该 style 的 LAMMPS 可执行文件运行：
 
 ```sh
-mpirun -np 2 --map-by slot:PE=2 --bind-to core \
-    env OMP_NUM_THREADS=2 OMP_PROC_BIND=close OMP_PLACES=cores lmp_mpi -in in.ti
+python3 LAMMPS/USER-MLIP/hyb-ti/tests/run_regression.py /path/to/lmp
+python3 LAMMPS/USER-MLIP/hyb-ti/tests/run_regression.py /path/to/lmp --ranks 2
 ```
 
-单 MPI rank 使用多线程时，不要把该 rank 绑定到一个 CPU；可用 `--bind-to none`
-或启动器等效映射。稀疏短行能提供的线程并行度较少，应基于实际力常数测量 MPI/线程
-配比，不能直接套用稠密矩阵结果。
-
-实现：`pair_harmonic_reference.cpp`；参考构建与 TI 流程见
-[有限温示例](../../../examples/ti-free-energy-inse/README_zh.md)。
+测试检查解析双原子弹簧的能量、力与每原子能量、周期性平移、所有存储模式、
+`hybrid/scaled` 以及非法 FC 输入。`tests/lammps_runner.cpp` 可与 pair 源码和匹配的上游
+LAMMPS 库链接，在不修改上游源码的情况下注册该 style。

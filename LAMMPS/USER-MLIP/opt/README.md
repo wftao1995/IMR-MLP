@@ -22,7 +22,7 @@ coefficients. Element-name mapping requires element metadata in the model;
 use numeric indices for older files without it.
 
 `mlip/opt` and `mlip/opt/omp` accept short-range MTP-M heads (li/q2/fs/n1/n2),
-and [GPM bundles for supported model families](../standalone/README.md#gpm-deployment-and-observables).
+and [GPM bundles for supported model families](../standalone/README.md#runtime-options-and-supported-inputs).
 Restart files store the model data and
 settings, but the original model path must remain readable and its contents must
 match. Use an absolute model path when moving restart files between run

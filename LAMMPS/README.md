@@ -247,7 +247,7 @@ compute.
 | Model and requirement | Interface and advantages | Limits and selection criteria |
 | --- | --- | --- |
 | Linear MTP short-range head + Coulomb LES v2 / SOG v3, v4 on CPU | [`mlip/opt-les`](USER-MLIP/opt-les/README.md): dedicated CPU/MPI implementation without `libimrmlp` | Requires full 3D periodicity; no nonlinear MTP-M heads; model and computes must be redeclared after restart |
-| Supported GPM models with LES/SOG, legacy NNMTP or hybrid compositions | [Standalone styles](USER-MLIP/standalone/README.md#gpm-deployment-and-observables): CPU/OpenMP or CUDA/HIP with charge and latent computes | Convert to a supported self-contained GPM bundle |
+| Supported GPM models with LES/SOG, legacy NNMTP or hybrid compositions | [Standalone styles](USER-MLIP/standalone/README.md#runtime-options-and-supported-inputs): CPU/OpenMP or CUDA/HIP with charge and latent computes | Convert to a supported self-contained GPM bundle |
 | Other native model configurations | [`mlip/native`](USER-MLIP/native/README.md): native models and their CPU/GPU evaluators | Links MPI `libimrmlp`; the saved layout and the model/device combination must be supported; no CPU fallback |
 
 Taking the SOG interface installed by the CPU copy installation as an example:

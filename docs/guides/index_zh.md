@@ -16,6 +16,7 @@
 - [训练、评估与部署](workflows_zh.md)
 - [MTP 基组的生成、优化与选择](basis-selection_zh.md)
 - [主动学习与候选选样](active-learning_zh.md)
+- [Rank-deficient streaming MaxVol scores (英文原文)](maxvol-rank-deficient.md)
 
 ## 单任务计算
 
