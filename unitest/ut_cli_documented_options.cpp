@@ -64,6 +64,25 @@ void write_input()
 }
 }
 
+TEST_CASE("property commands report option errors before opening inputs", "[cli][properties]")
+{
+    Workspace work;
+    REQUIRE(run(fit_properties, {"fit_properties", "--help"}) == 0);
+    REQUIRE(run(eval_properties, {"eval_properties", "--showhelp=100", "--help"}) == 0);
+    REQUIRE_THROWS_WITH(run(fit_properties, {"fit_properties"}),
+                        Catch::Matchers::ContainsSubstring("requires problem.json and model"));
+    REQUIRE_THROWS_WITH(
+        run(fit_properties, {"fit_properties", "problem.json", "input.gpm", "--output"}),
+        Catch::Matchers::ContainsSubstring("Missing value for option --output"));
+    REQUIRE_THROWS_WITH(run(eval_properties,
+                            {"eval_properties", "problem.json", "input.gpm", "--report", "--type"}),
+                        Catch::Matchers::ContainsSubstring("Missing value for option --report"));
+    REQUIRE_THROWS_WITH(
+        run(eval_properties, {"eval_properties", "problem.json", "input.gpm", "--output=out.gpm"}),
+        Catch::Matchers::ContainsSubstring("Unknown option --output"));
+    REQUIRE(std::filesystem::is_empty(work.path));
+}
+
 TEST_CASE("relax help succeeds without settings or generated files", "[cli][help]")
 {
     Workspace work;

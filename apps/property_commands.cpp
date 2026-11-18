@@ -3,47 +3,52 @@
 #include "train/property_execution.h"
 #include "potentials/potential_wrapper.h"
 #include "tools/gpm_container.h"
+#include "utils/cmdopts.h"
 #include "utils/temporary_directory.h"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <string_view>
 
 namespace
 {
-int property_command(int argc, char *argv[], bool fit)
+bool parse_property_options(int argc, char *argv[], CMDOption::CommandLineOptions &cmdopts)
 {
-    const char *name = fit ? "fit_properties" : "eval_properties";
-    if (argc == 2 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h"))
+    cmdopts.set_helponexit(false);
+    cmdopts.set_usage(std::string("imrmlp ") + argv[0] + " problem.json model\n");
+    for (int i = 1; i < argc; ++i)
     {
-        std::cout << "Usage: gpmain " << name
-                  << " problem.json model [--type TYPE] [--report report.json]"
-                  << (fit ? " [--output candidate.gpm]" : "") << '\n';
-        return 0;
+        const std::string_view arg = argv[i];
+        if (arg == "--help" || arg == "-h")
+        {
+            if (mpi.rank == 0)
+                cmdopts.showhelp(std::cout);
+            return false;
+        }
     }
     if (argc < 3)
-        throw std::invalid_argument(std::string(name) + " requires problem.json and model");
-    std::string output = fit ? "properties-fitted.gpm" : "", report, type;
-    for (int i = 3; i < argc; ++i)
-    {
-        const std::string key = argv[i];
-        if (++i >= argc)
-            throw std::invalid_argument("Missing property command option value");
-        if (key == "--type")
-            type = argv[i];
-        else if (key == "--report")
-            report = argv[i];
-        else if (key == "--output" && fit)
-            output = argv[i];
-        else
-            throw std::invalid_argument("Unknown property command option: " + key);
-    }
+        throw std::invalid_argument(std::string(argv[0]) + " requires problem.json and model");
+
+    // Preserve the OpenMP runtime's thread count unless the caller requested one.
+    const int threads = get_omp_max_threads();
+    cmdopts.phrase_options(argc, argv, 3);
+    if (!cmdopts.was_provided("num_threads"))
+        set_omp_num_threads(threads);
+    if (cmdopts.displayhelp && mpi.rank == 0)
+        cmdopts.showhelp(std::cout);
+    return !cmdopts.displayhelp;
+}
+
+int property_command(const char *problem, const char *model, bool fit, const std::string &type,
+                     const std::string &report, const std::string &output)
+{
     namespace fs = std::filesystem;
     std::unique_ptr<Potentials::potential_wrapper> wrapper;
     Training::Properties::Detail::property_collective(
         [&]
         {
-            wrapper = std::make_unique<Potentials::potential_wrapper>(argv[2], type);
+            wrapper = std::make_unique<Potentials::potential_wrapper>(model, type);
         });
     int status = 0;
     Training::Properties::Detail::property_parallel_run(
@@ -65,13 +70,13 @@ int property_command(int argc, char *argv[], bool fit)
             if (!report.empty())
                 report_stage =
                     std::make_unique<Utils::TemporaryDirectory>(fs::absolute(report).parent_path());
-            std::ifstream input(argv[1]);
+            std::ifstream input(problem);
             if (!input)
                 throw std::invalid_argument("Cannot read property problem");
             std::ostringstream text;
             text << input.rdbuf();
             auto p = Training::Properties::PropertyProblem::from_json(
-                text.str(), fs::absolute(argv[1]).parent_path().string());
+                text.str(), fs::absolute(problem).parent_path().string());
             std::string result;
             if (fit)
             {
@@ -122,10 +127,23 @@ int property_command(int argc, char *argv[], bool fit)
 
 int fit_properties(int argc, char *argv[])
 {
-    return property_command(argc, argv, true);
+    CMDOption::CommandLineOptions cmdopts;
+    std::string type, report, output = "properties-fitted.gpm";
+    cmdopts.addop(type, "type", "", "Input model type (detected if omitted)")
+        .addop(report, "report", "", "Write the JSON report to a new path")
+        .addop(output, "output", "", "Write the fitted model to a new .gpm path");
+    if (!parse_property_options(argc, argv, cmdopts))
+        return 0;
+    return property_command(argv[1], argv[2], true, type, report, output);
 }
 
 int eval_properties(int argc, char *argv[])
 {
-    return property_command(argc, argv, false);
+    CMDOption::CommandLineOptions cmdopts;
+    std::string type, report;
+    cmdopts.addop(type, "type", "", "Input model type (detected if omitted)")
+        .addop(report, "report", "", "Write the JSON report to a new path");
+    if (!parse_property_options(argc, argv, cmdopts))
+        return 0;
+    return property_command(argv[1], argv[2], false, type, report, {});
 }

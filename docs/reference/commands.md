@@ -582,6 +582,48 @@ imrmlp train_linear --trainset=train.cfg --validset=valid.cfg -o fitted_potentia
 (energy_weight, force_weight, stress_weight, weight_L2, etc.) and `[pot]` section
 for potential configuration. See @ref theory_linear for the mathematical background.
 
+### `fit_properties` — Fit Physical Properties
+
+Fit a model to physical-property objectives: fixed or relaxed structures,
+energies, forces, stresses, geometric quantities and their combinations. The
+JSON specification, bounds, guards and Python API are described in
+[Training with physical properties](../advanced/property-training.md); `trainmtp`
+and `trainnlpot` accept the same file through `fit:properties`.
+
+```bash
+imrmlp fit_properties problem.json potential.gpm --output candidate.gpm --report report.json
+imrmlp eval_properties problem.json potential.gpm --report report.json
+```
+
+| Option | Alias | Default | Description |
+|--------|-------|---------|-------------|
+| `--type` | | auto | Model type; overrides detection from the model file |
+| `--report` | | | New JSON report path; the report is also written to standard output |
+| `--output` | | `properties-fitted.gpm` | New `.gpm` path for the fitted model (`fit_properties` only) |
+
+`problem.json` and the model are positional arguments. Relative paths inside the
+problem file resolve against its directory. `--report` and `--output` must name
+new paths, and the report may not alias the model. `fit_properties` exits 0 only
+when the fit is verified, 2 when a bound or guard rejects the candidate (no model
+is written), and nonzero on input or evaluation errors; both files are complete
+before they are published, and a model is removed again if publishing its report
+fails. `eval_properties` only reads the model and writes the report.
+
+### `eval_properties` — Evaluate Physical Properties
+
+Evaluate the property specification against a model without fitting it. Output,
+exit status and the `--type` and `--report` options are the same as for
+`fit_properties`; there is no `--output` option and the model is never modified.
+
+```bash
+imrmlp eval_properties problem.json potential.gpm --report report.json
+```
+
+| Option | Alias | Default | Description |
+|--------|-------|---------|-------------|
+| `--type` | | auto | Model type; overrides detection from the model file |
+| `--report` | | | New JSON report path; the report is also written to standard output |
+
 ### `nnmtp` — Create NN-MTP Template
 
 Create a neural-network MTP potential template from an MTP template. This is a

@@ -530,6 +530,43 @@ imrmlp train_linear --trainset=train.cfg --validset=valid.cfg -o fitted_potentia
 （energy_weight、force_weight、stress_weight、weight_L2 等），
 `[pot]` 部分配置势函数。参见 @ref theory_linear 了解数学背景。
 
+### `fit_properties` — 拟合物理性质
+
+按物理性质目标拟合模型：固定或弛豫结构、能量、力、应力、几何量及其组合。JSON
+规范、上下界、保护条件与 Python API 见[物理性质训练](../advanced/property-training_zh.md)；
+`trainmtp` 与 `trainnlpot` 通过 `fit:properties` 接受同一文件。
+
+```bash
+imrmlp fit_properties problem.json potential.gpm --output candidate.gpm --report report.json
+imrmlp eval_properties problem.json potential.gpm --report report.json
+```
+
+| 选项 | 别名 | 默认值 | 描述 |
+|--------|-------|---------|-------------|
+| `--type` | | 自动 | 模型类型；覆盖从模型文件检测的类型 |
+| `--report` | | | 新的 JSON 报告路径；报告同时写入标准输出 |
+| `--output` | | `properties-fitted.gpm` | 拟合模型的新 `.gpm` 路径（仅 `fit_properties`） |
+
+`problem.json` 与模型为位置参数；问题文件中的相对路径相对其所在目录解析。
+`--report` 与 `--output` 必须是尚不存在的路径，且报告不能与模型指向同一文件。
+`fit_properties` 仅在拟合通过验证时以 0 退出；若上下界或保护条件拒绝候选，则以 2
+退出且不写模型；输入或评估错误时以非零退出。两个文件都完整生成后才发布；报告发布
+失败时会删除刚发布的模型。`eval_properties` 只读取模型并写出报告。
+
+### `eval_properties` — 评估物理性质
+
+用模型评估性质规范，不做拟合。输出、退出状态以及 `--type`、`--report` 选项与
+`fit_properties` 相同；没有 `--output` 选项，也不会修改模型。
+
+```bash
+imrmlp eval_properties problem.json potential.gpm --report report.json
+```
+
+| 选项 | 别名 | 默认值 | 描述 |
+|--------|-------|---------|-------------|
+| `--type` | | 自动 | 模型类型；覆盖从模型文件检测的类型 |
+| `--report` | | | 新的 JSON 报告路径；报告同时写入标准输出 |
+
 ### `nnmtp` — 创建 NN-MTP 模板
 
 从 MTP 模板创建神经网络 MTP 势模板。这是在使用 `nnmtp` 势类型的
