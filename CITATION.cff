@@ -2,6 +2,7 @@ cff-version: 1.2.0
 message: "If you use IMR-MLP in your research, please cite the papers listed below."
 title: "IMR-MLP: a C++ framework for machine-learning interatomic potentials"
 type: software
+version: "1.3.0"
 repository-code: "https://github.com/wftao1995/IMR-MLP"
 license: MIT
 keywords:
