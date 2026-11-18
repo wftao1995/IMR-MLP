@@ -26,7 +26,6 @@ INPUT                  = ../runtime/mtp/gpu-direct/README.md \
                          ../mtmbasis \
                          ../maxvol \
                          ../LAMMPS \
-                         ../mma \
                          ../active_learn \
                          ../basis_analysis \
                          ../CONTRIBUTING.md \

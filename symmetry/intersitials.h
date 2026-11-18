@@ -53,6 +53,7 @@ void get_intersitial_sites_nonperiodic(Atoms &atom, std::vector<Eigen::RowVector
  * @param volprec     Minimum Voronoi cell volume (default: 1.0)
  * @param edgeprec    Minimum edge length (default: 0.1)
  * @param faceprec    Minimum face area (default: 0.1)
+ * @param nkd_external Optional prebuilt KD-tree; nullptr builds one from the structure
  */
 void get_intersitial_sites_near(Atoms &atom, const Eigen::RowVector3d &query_pos,
                                 std::vector<Eigen::RowVector3d> &intpos,

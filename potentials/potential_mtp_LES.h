@@ -200,6 +200,7 @@ class PotMTP_LES : public PotMTP
     /// Recomputes charges independently; no preceding energy evaluation needed.
     /// This preserves the dephased finite-k definition, not a conservative
     /// uniform-field energy or a cell-representation-independent k=0 limit.
+    /// @param atom           Input structure
     /// @param remove_mean    Center charges (subtract mean) before computing BEC
     /// @param epsilon_factor High-frequency dielectric constant scaling (√ε_∞)
     void compute_bec(Atoms &atom, bool remove_mean = true, double epsilon_factor = 1.0);
@@ -220,6 +221,7 @@ class PotMTP_LES : public PotMTP
     /// les_moment_coeffs and training structures with computed descriptors.
     /// Called only when les_balance_initial_charges is explicitly enabled.
     /// @param atoms Training structures with descriptor info accessible
+    /// @param targets Optional target total charge per structure
     void balance_les_charges(const std::vector<Atoms> &atoms,
                              const std::vector<double> &targets = {});
     bool initialize_zero_les_coeffs(const std::vector<Atoms> &atoms,

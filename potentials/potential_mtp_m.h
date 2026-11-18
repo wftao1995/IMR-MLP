@@ -1329,7 +1329,7 @@ struct m_model_nn2
  * coeffs_layout: radical_coeffs - species_coeffs - moment_coeffs - model_coeffs
  *
  * E = E_species + F(q1, q2, ..., qn)
- * qi = bias_species + \sum_a c_a * B_a
+ * \f$ q_i = bias_{species} + \sum_a c_a B_a \f$
  * TODO: remove SPL_CUTOFF flag
  * TODO: add_species()
  */
@@ -3022,8 +3022,8 @@ template <class T> class PotMTP_M : public PotMTP
             for (int i = 0; i < nbh.nbhcount_; ++i)
             {
                 /**
-                dE/dxj = \sum_{i!=j}dVi/d(xj-xi) - \sum_{i}dVj/d(xi-xj)
-                F = -dE/dxj
+                \f$ dE/dx_j = \sum_{i \neq j} dV_i/d(x_j-x_i) - \sum_i dV_j/d(x_i-x_j) \f$
+                and \f$ F = -dE/dx_j \f$.
                 **/
                 // later term
                 atom.forces_[ii](0) += buff_site_energy_ders(i, 0);

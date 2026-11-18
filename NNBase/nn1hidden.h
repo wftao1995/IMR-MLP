@@ -196,6 +196,7 @@ class NN1lay
          * @param input {Q} array
          * @param output E
          * @param outder dE/dQ array
+         * @param tag flag center type, unused in this class
          * @param ibuffer buffer id for multi-thread
          */
     void propagate(const Vector &input, Scalar &output, Vector &outder, int &tag, int ibuffer);
@@ -206,6 +207,7 @@ class NN1lay
          * @param output
          * @param outder
          * @param d2edqdq
+         * @param tag flag center type, unused in this class
          * @param ibuffer
          */
     void propagate(const Vector &input, Scalar &output, Vector &outder, Matrix &d2edqdq, int &tag,
@@ -218,8 +220,8 @@ class NN1lay
          * @param dedq dE/dQ array
          * @param dedt dE/dt array
          * @param d2edqdt d2E/dQdt array
+         * @param tag flag center type, unused in this class
          * @param ibuffer thread-id
-         * @return * void
          */
     void backpropgate(const Vector &input, Scalar &output, Vector &dedq, Vector &dedt,
                       Matrix &d2edqdt, int &tag, int ibuffer);

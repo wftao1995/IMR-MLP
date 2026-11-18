@@ -6,24 +6,25 @@
  * @brief EAM potential, using chebyshev polymonials
  * For EAM/FS(HE) type:
  * Assume i has type a, j loops over neighbor of i and has type b
- * U_i = E0_a + 1/2 \sum_{j!=i} V_{ab}(r_ij) + F_a(\sum_j \phi_{ab}(r_ij))
+ * \f$ U_i = E0_a + 1/2 \sum_{j!=i} V_{ab}(r_{ij}) + F_a(\sum_j \phi_{ab}(r_{ij})) \f$
  *       constant       pair-wise                embedding
  * Q_k is Chebyshev polynomial of order k
- * V(r) = (1 - r/rc)^2 * (\sum_k c_k Q_k(r')) = \sum_k c_k Q'_k(r')
- * \phi(r) = (1 - r/rd)^2 * (\sum_k d_k Q_k(r')) = \sum_k d_k Q'_K(r')
+ * \f$ V(r) = (1 - r/r_c)^2 (\sum_k c_k Q_k(r')) = \sum_k c_k Q'_k(r') \f$
+ * \f$ \phi(r) = (1 - r/r_d)^2 (\sum_k d_k Q_k(r')) = \sum_k d_k Q'_k(r') \f$
  * c_k, d_k are fitting coeffs; rc, rd are cutoff radius
  * r' = 2 * (r - rmin) / (rmax - rmin) - 1
  * for F_a, we can simply choose sqrt, or any other functional form, i.e polynominal. Here we use
- * F(p) =  \sum_k l_k * p^k
+ * \f$ F(p) = \sum_k l_k p^k \f$
  *
- * V is symmetric, i.e V_{ab} = V_{ba}, but \phi is not symmetric, i.e \phi_{ab} != \phi_{ba}
+ * V is symmetric (\f$ V_{ab} = V_{ba} \f$), but \f$ \phi \f$ is not
+ * (\f$ \phi_{ab} \neq \phi_{ba} \f$).
  *
  * For EAM/ALLOY type:
- * U_i = E0_a + 1/2 \sum_{j!=i} V_{ab}(r_ij) + F(\sum_j \phi_{a}(r_ij))
+ * \f$ U_i = E0_a + 1/2 \sum_{j!=i} V_{ab}(r_{ij}) + F(\sum_j \phi_a(r_{ij})) \f$
  *
  * Since only pair-wise interactions are considered directly, rotational invariance is kept.
  *
- * TODO: try constraint \sum_j \rho(r_ij) between 0 and rho_max, or at least positive
+ * TODO: try the constraint \f$ \sum_j \rho(r_{ij}) \f$ between 0 and rho_max, or at least positive
  */
 #include "potential_eam_any.h"
 #include <Eigen/Dense>

@@ -593,9 +593,14 @@ class AnyPotential : public ConnectSettings
     // ── Numerical gradient helper ────────────────────────────────────
     /// Central-difference numerical gradient for potentials without
     /// analytical derivatives. Used by SW and Tersoff fitting.
-    /// \param set_param  callback: set_param(idx, value) sets coeff idx to value
-    /// \param coeffs     current coefficient values (updated in-place as side effect of set_param)
+    /// \param atom       input structure
+    /// \param nbhs       neighborhoods for the structure
+    /// \param dLdE       derivative of the loss with respect to energy
+    /// \param dLdF       derivative of the loss with respect to forces
+    /// \param dLdS       derivative of the loss with respect to the stress matrix
+    /// \param out_gard_accumulator accumulated parameter gradient
     /// \param n_params   number of trainable parameters
+    /// \param set_param  callback: set_param(idx, value) sets coeff idx to value
     void numerical_gradient_efs(Atoms &atom, AnyNeighborhoods &nbhs, double dLdE,
                                 Eigen::Matrix<double, -1, 3> &dLdF, Eigen::Matrix3d &dLdS,
                                 double *out_gard_accumulator, int n_params,

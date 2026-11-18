@@ -22,12 +22,14 @@ class ALPotential;
 /// end of eval(), avoiding ownership conflicts with free_modifiers().
 ///
 /// Usage in app code:
-///   auto al = AL::ALPotential::create(sett.ExtractSubSettings("al"));
-///   AL::ALModifier al_mod(al.get());     // stack-allocated bridge
-///   relaxdrv.al_modifier_ = &al_mod;
-///   relaxdrv.init(pot, at, &constraints);
-///   relaxdrv.run();
-///   al->finalize();
+/// @code
+/// auto al = AL::ALPotential::create(sett.ExtractSubSettings("al"));
+/// AL::ALModifier al_mod(al.get());     // stack-allocated bridge
+/// relaxdrv.al_modifier_ = &al_mod;
+/// relaxdrv.init(pot, at, &constraints);
+/// relaxdrv.run();
+/// al->finalize();
+/// @endcode
 class ALModifier : public AnyModifier
 {
   public:

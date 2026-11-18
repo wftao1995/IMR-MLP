@@ -183,8 +183,8 @@ class NN2lay
          * @param dedq dE/dQ array
          * @param dedt dE/dt array
          * @param d2edqdt d2E/dQdt array
+         * @param tag Species tag (atom type)
          * @param ibuffer thread-id
-         * @return * void
          */
     void backpropgate(const Vector &input, Scalar &output, Vector &dedq, Vector &dedt,
                       Matrix &d2edqdt, int &tag, int ibuffer);
