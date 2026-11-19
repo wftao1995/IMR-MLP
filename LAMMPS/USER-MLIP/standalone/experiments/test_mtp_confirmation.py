@@ -38,6 +38,25 @@ def report(allocation):
 
 
 class ConfirmationTests(unittest.TestCase):
+    def test_terminal_folding_and_energy_cadence_are_part_of_confirmation(self):
+        a, b = report("a"), report("b")
+        for d in (a, b):
+            d["args"]["mode"] = "energy-20"
+            d["matrix"]["configs"][-1]["fold_terminal_energy"] = True
+        with self.assertRaisesRegex(ValueError, "force-only probe"):
+            verify([a, b])
+        for d in (a, b):
+            row = d["cases"]["frame"]["new"]
+            row.update(force_probe="no-energy-compute-v1", force_errors=dict.fromkeys(FIELDS, 0))
+        verify([a, b])
+        b["args"]["mode"] = "energy-1"
+        with self.assertRaisesRegex(ValueError, "modes"):
+            verify([a, b])
+        b["args"]["mode"] = a["args"]["mode"]
+        b["matrix"]["configs"][-1]["fold_terminal_energy"] = False
+        with self.assertRaisesRegex(ValueError, "settings"):
+            verify([a, b])
+
     def test_forward_mixed_study_and_cross_precision_gate(self):
         a, b = report("a"), report("b")
         for d in (a, b):

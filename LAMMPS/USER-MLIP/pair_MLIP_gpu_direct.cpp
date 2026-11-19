@@ -433,6 +433,7 @@ void PairMLIPGpuDirect::settings(int narg, char **arg)
                     options.precision = gpu_precision;
                     options.memory_budget_bytes = memory_budget_bytes;
                     options.specialize_model = specialize_model;
+                    options.lammps_single_head = true;
                     if (!p_gpu->initialize_from_mlip(*p_mlip, options, &gpu_error))
                         throw std::runtime_error(gpu_error);
                 });
@@ -450,6 +451,19 @@ void PairMLIPGpuDirect::settings(int narg, char **arg)
                 fprintf(screen, "mlip/gpudirect precision=%s %s\n", mode, policy);
             if (logfile)
                 fprintf(logfile, "mlip/gpudirect precision=%s %s\n", mode, policy);
+            if (p_mlip && p_mlip->site_model != MLIPCore::mlip::MODEL_LINEAR)
+            {
+                MLIPCore::GpuDirect::MTPGpuDeviceInfo info;
+                std::string query_error;
+                if (MLIPCore::GpuDirect::MTPGpuDirect::device_info(selected_gpu_id, &info,
+                                                                   &query_error))
+                {
+                    std::ostringstream message;
+                    message << "MTP-M device " << info.architecture << " identity " << info.identity
+                            << " name " << info.name << "\n";
+                    utils::logmesg(lmp, message.str());
+                }
+            }
         }
         if (comm->me == 0 && !family_)
         {
@@ -742,8 +756,41 @@ try
                         << runtime.aot_basic_launches << ", transposed "
                         << runtime.aot_transpose_launches << ", overlay "
                         << runtime.aot_overlay_launches << "\n";
+                if (runtime.mtpm_graph_calls)
+                {
+                    constexpr const char *heads[] = {"linear", "q2", "fs", "n1", "n2", "li"};
+                    constexpr const char *li_paths[] = {"generic", "li_aot", "li_fused",
+                                                        "li_compact"};
+                    const char *executor =
+                        runtime.mtpm_classic_li &&
+                                gpu_precision == MLIPCore::GpuDirect::MTPGpuPrecision::Mixed
+                            ? "classic_mixed"
+                            : (runtime.mtpm_reduced ? "reduced" : "fp64");
+                    message << "MTP-M head " << heads[runtime.mtpm_head_type] << " executor "
+                            << executor << " graph " << runtime.mtpm_graph_calls << " projection "
+                            << runtime.mtpm_projection_calls << " head_calls "
+                            << runtime.mtpm_head_calls << " specialized "
+                            << runtime.mtpm_specialized_calls << " strategy "
+                            << (runtime.mtpm_classic_li          ? li_paths[runtime.mtpm_classic_li]
+                                : runtime.mtpm_network_calls     ? "network_fused"
+                                : runtime.mtpm_fused_calls       ? "fused"
+                                : runtime.mtpm_specialized_calls ? "materialized"
+                                                                 : "generic")
+                            << "\n";
+                }
                 utils::logmesg(lmp, message.str());
             }
+        }
+        if (p_mlip && p_mlip->site_model != MLIPCore::mlip::MODEL_LINEAR && comm->me == 0 &&
+            update->whichflag == 1 && !update->setupflag && update->ntimestep == update->laststep)
+        {
+            const auto stats = p_gpu->runtime_stats();
+            std::ostringstream message;
+            message << "MTP-M run-end step " << update->ntimestep << " graph "
+                    << stats.mtpm_graph_calls << " projection " << stats.mtpm_projection_calls
+                    << " head_calls " << stats.mtpm_head_calls << " specialized "
+                    << stats.mtpm_specialized_calls << "\n";
+            utils::logmesg(lmp, message.str());
         }
     }
 

@@ -152,6 +152,8 @@ struct MTPGpuInitializationOptions
     // Opt-in classic-linear FP64 inference schedule with terminal adjoints
     // folded into model coefficients. Training/ordered requests keep the full graph.
     bool specialize_model = false;
+    // Single-head pair-style owner. Enables algebraic LI lowering for deployment only.
+    bool lammps_single_head = false;
 };
 
 struct MTPGpuSOGView
@@ -663,6 +665,12 @@ struct MTPGpuRuntimeStats
     std::uint64_t moment_reuses = 0;
     std::uint64_t terminal_pruned_launches = 0;
     std::uint64_t specialized_reverse_launches = 0;
+    // Counts propagation batches. Generic propagation includes projection and the head.
+    int mtpm_head_type = 0;
+    bool mtpm_reduced = false;
+    int mtpm_classic_li = 0;
+    std::uint64_t mtpm_graph_calls = 0, mtpm_projection_calls = 0, mtpm_head_calls = 0;
+    std::uint64_t mtpm_specialized_calls = 0, mtpm_fused_calls = 0, mtpm_network_calls = 0;
     std::uint64_t aot_graph_launches = 0;
     std::uint64_t radial_cache_launches = 0;
     std::uint64_t radial_direct_launches = 0;

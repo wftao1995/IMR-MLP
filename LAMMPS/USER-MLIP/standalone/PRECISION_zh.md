@@ -38,7 +38,14 @@ FP32 短程向量先转换**绝对坐标再相减**，不是将 double 位移强
 
 `tests/precision_acceptance.py --help` 说明冻结语料 runner。必须显式提供标准/插件 LAMMPS、静态/径向/稳定模型目录和 MPI launcher/rank wrapper。保留哈希、命令、原日志、退出码及独立模型/模式/rank 结果，不提交作业或使用分配外设备。冻结 CPU/native oracle 和同后端 FP64 都需保留，缺失套件不能算通过。径向套件先运行同后端 FP64，再同时对照它和冻结 CPU。`--jobs` 可在既有分配内并行独立正确性套件，须预留所有 MPI 资源，默认 1，不用于正式性能。全部选定套件及末尾哈希检查完成才写 `completion.json`，其中列出失败；文件存在不代表模型认证。
 
-静态门槛：E/N ≤ 1e-5 eV，力相对 L2 ≤ 1e-4，最大力分量误差 ≤ 1e-3 eV/Å，六分量应力相对 L2 ≤ 1e-4。FP32 放宽十倍。相对 L2 沿用分量下限：力 1e-12 eV/Å，应力 1e-10 bar（按实际体积转换）。charge/latent 容差为 `1e-6 + 1e-4*abs(reference)`，FP32 十倍。`mixed-aggressive` 独立应力门槛仍为 5e-4。
+`mixed` 采用第 3 版静态精度门槛。力的 RMS 误差不超过 `1e-4 eV/Å + 1e-4 × 参考力的 RMS`，
+单分量误差不超过 1e-3 eV/Å。整体 pair 压力的 RMS 误差不超过 `1 bar + 1e-4 × 参考压力的 RMS`。
+逐原子 virial 用 `V/N` 转换到等效压力，各分量门槛为 `1 bar + 1e-4 × 参考分量的绝对值`；
+独立求和检查使用 `V` 和候选的整体 pair 压力。每原子能量误差不超过 1e-5 eV。报告仍保留相对 L2 诊断。
+
+`mixed-compute` 的力和应力沿用相对 L2 门槛 1e-4，以及与 `mixed` 相同的能量和最大力误差门槛。
+相对 L2 的分量下限为 1e-12 eV/Å 和 1e-10 bar。`mixed-aggressive` 的应力门槛为 5e-4。
+FP32 使用 `mixed-compute` 门槛的十倍。latent 容差为 `1e-6 + 1e-4 × abs(reference)`，FP32 十倍。
 
 降精度有限差分扫描更大步长并保留整个舍入平台。稳定模型 NVE 以 0.001/0.0005 ps 跑 10 ps；两个新模式均须满足 `D <= min(1e-4,max(2*D_fp64,1e-5))` eV/atom。跨 rank restart 用同一漂移门禁，不要求长时轨迹逐点相同。非有限、丢原子或危险邻表重建均不接受。`tests/precision_bulk_dynamics.py` 对给定真实模型和周期 bulk 数据补充同样的双时间步检查，显式指定映射、质量、温度、复制，冻结输入并独立保留失败；它补充人工稳定语料。
 

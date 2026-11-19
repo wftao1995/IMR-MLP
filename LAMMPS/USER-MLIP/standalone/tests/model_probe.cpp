@@ -41,7 +41,7 @@ GPM::Object fixed_reverse_coverage(const MLIPCore::mlip &m)
             {"nonterminal_rules", GPM::Value(double(internal_rules))}};
 }
 
-void inspect(const char *path)
+void inspect(const char *path, bool gpu_graph)
 {
     using namespace MLIPCore;
     using GPM::Value;
@@ -55,7 +55,7 @@ void inspect(const char *path)
                        {"root_type", Value(root.type)}};
     if (root.kind != Family::Kind::MTP || !root.mtp ||
         root.long_range.kernel != Family::LongRange::Kernel::None)
-        throw std::runtime_error("CPU tuner supports a single short-range MTP/MTP-M root; "
+        throw std::runtime_error("Standalone tuner supports a single short-range MTP/MTP-M root; "
                                  "composite and long-range GPM models must remain intact");
     const auto &m = *root.mtp;
     std::string head;
@@ -110,17 +110,40 @@ void inspect(const char *path)
     }
     result["elements"] = Value(elements);
     result["basic_indices"] = Value(basic);
+    if (gpu_graph)
+    {
+        GPM::Array rules, mapping, radial;
+        for (int i = 0; i < m.alpha_index_times_count; ++i)
+        {
+            const auto &r = m.alpha_index_times[i];
+            rules.emplace_back(GPM::Array{Value(double(r.l1)), Value(double(r.l2)),
+                                          Value(double(r.c)), Value(double(r.id))});
+        }
+        for (int i = 0; i < m.alpha_scalar_moments; ++i)
+            mapping.emplace_back(double(m.alpha_moment_mapping[i]));
+        for (int i = 0; i < m.pair_radial_basis_count; ++i)
+            radial.emplace_back(double(m.pair_radial_bases[i].rb));
+        result["rules"] = Value(rules);
+        result["mapping"] = Value(mapping);
+        result["hidden1"] = Value(double(m.model_hidden1));
+        result["hidden2"] = Value(double(m.model_hidden2));
+        result["activation"] = Value(double(m.model_activation));
+        result["radial_type"] = Value(double(m.rb));
+        result["radial_size"] = Value(double(m.rb_size));
+        result["pair_radial_types"] = Value(radial);
+    }
     std::cout << Value(result).serialize() << '\n';
 }
 }
 
 int main(int argc, char **argv)
 {
-    if (argc == 3 && std::string(argv[1]) == "--tuner-json")
+    if (argc == 3 &&
+        (std::string(argv[1]) == "--tuner-json" || std::string(argv[1]) == "--gpu-tuner-json"))
     {
         try
         {
-            inspect(argv[2]);
+            inspect(argv[2], std::string(argv[1]) == "--gpu-tuner-json");
             return 0;
         }
         catch (const std::exception &error)

@@ -862,6 +862,9 @@ def build_plugins(args, configs, output: Path, headers: dict, env: dict) -> None
         )
         flags = {key: "OFF" for key in switches}
         flags.update(
+            MTP_FOLD_TERMINAL_ENERGY="ON"
+            if config.get("fold_terminal_energy", config["precision"] == "fp64")
+            else "OFF",
             MTP_LAB_PROFILE_STAGES="ON" if config.get("profile_stages") else "OFF",
             MTP_ZSTD="ON" if getattr(args, "zstd", False) else "OFF",
             MTP_LAB_BATCH_WIDTH=str(config["width"]),
@@ -1014,6 +1017,7 @@ def build_metadata(output: Path) -> dict:
         STANDALONE.parent / "opt/pair_MLIP_opt.cpp",
         STANDALONE.parent / "opt/pair_MLIP_opt_batch.inc",
         STANDALONE.parent / "opt/mtp_graph_cpu.h",
+        STANDALONE.parent / "opt/mtp_terminal_energy.h",
         EXPERIMENTS / "generate_mtp_basic.py",
     ):
         if path.is_file():

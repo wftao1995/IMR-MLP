@@ -51,6 +51,7 @@ def verify(reports):
                         "radial_kernel",
                         "forward_accumulation",
                         "terminal_weights",
+                        "fold_terminal_energy",
                         "reverse_plan",
                         "reverse_block",
                         "angular_mode",
@@ -120,7 +121,7 @@ def verify(reports):
             clean = {}
             for name, row in rows.items():
                 if (
-                    d["args"].get("mode") == "force"
+                    d["args"].get("mode") in ("force", "energy-0")
                     and row.get("force_timing_flags") != "eflag0-vflag0-v1"
                 ):
                     raise ValueError("force-only timing flags are not verified")
@@ -166,6 +167,7 @@ def verify(reports):
                     configs[name].get(k)
                     for k in (
                         "terminal_weights",
+                        "fold_terminal_energy",
                         "radial_kernel",
                         "forward_accumulation",
                         "terminal_projection",

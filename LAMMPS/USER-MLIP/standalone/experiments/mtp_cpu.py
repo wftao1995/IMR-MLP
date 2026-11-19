@@ -14,7 +14,14 @@ import subprocess
 import sys
 from pathlib import Path
 
-from mtp_model_inspect import build_probe, inspect_model, model_candidates, rss_limit
+from mtp_model_inspect import (
+    TERMINAL_ENERGY_POLICIES,
+    build_probe,
+    inspect_model,
+    model_candidates,
+    rss_limit,
+)
+from run_mtp_ablation import MODE_HELP, performance_mode
 from tune_mtp_cpu import FIELDS, positive_int, within_limits
 from tune_mtp_suite import build, read_spec, screen, write_json
 
@@ -29,6 +36,12 @@ DELEGATES = {
     "verify": ("verify_mtp_confirmation.py", []),
     "audit": ("tune_mtp_suite.py", ["audit"]),
 }
+
+
+def precision_override(choice):
+    if choice == "auto":
+        return {}
+    return {"precisions": ["fp64"] if choice == "fp64" else ["fp64", "fp32"]}
 
 
 def prepare_spec(args):
@@ -69,12 +82,12 @@ def prepare_spec(args):
         "zstd",
         "model_probe",
         "portfolio",
+        "terminal_energy",
     ):
         value = getattr(args, key)
         if value is not None:
             spec[key] = str(value.resolve(strict=True)) if isinstance(value, Path) else value
-    if args.precision != "auto":
-        spec["precisions"] = ["fp64"] if args.precision == "fp64" else ["fp64", "fp32"]
+    spec.update(precision_override(args.precision))
     for key in ("widths", "neighbor_widths", "forward_widths", "angular_modes"):
         if getattr(args, key) is not None:
             spec[key] = getattr(args, key)
@@ -99,14 +112,25 @@ def main(argv=None):
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     sub = parser.add_subparsers(dest="command", required=True)
-    p = sub.add_parser("inspect", help="inspect .mtp/.gpm using the deployment reader")
+    model_options = argparse.ArgumentParser(add_help=False)
+    model_options.add_argument(
+        "--precision",
+        choices=("auto", "fp64", "both"),
+        default="auto",
+        help="auto: linear FP64+mixed graph, nonlinear FP64 only",
+    )
+    p = sub.add_parser(
+        "inspect", parents=[model_options], help="inspect .mtp/.gpm using the deployment reader"
+    )
     p.add_argument("--model", type=Path, required=True)
     p.add_argument(
         "--output", type=Path, required=True, help="new directory for metadata and reader build"
     )
     p.add_argument("--model-probe", type=Path, help="optional prebuilt mtp_model_probe")
     p.add_argument("--portfolio", choices=("full", "compact", "fp64-reverse"), default="full")
-    p.add_argument("--build-jobs", type=positive_int, default=4)
+    terminal_energy_help = "classic FP64 MTP: on (default), off, or paired off/on builds"
+    p.add_argument("--terminal-energy", choices=TERMINAL_ENERGY_POLICIES, help=terminal_energy_help)
+    p.add_argument("--build-jobs", "--jobs", type=positive_int, default=4)
     p.add_argument("--compiler")
     p.add_argument(
         "--zstd", action="store_true", help="enable compressed GPM support; requires libzstd"
@@ -114,6 +138,7 @@ def main(argv=None):
     for command in ("build", "tune"):
         p = sub.add_parser(
             command,
+            parents=[model_options],
             help="build compatible candidates" + (" and measure" if command == "tune" else ""),
         )
         p.add_argument(
@@ -122,30 +147,30 @@ def main(argv=None):
         p.add_argument("--model", type=Path)
         p.add_argument("--data", type=Path)
         p.add_argument(
-            "--mapping", nargs="+", help="one model index or element symbol per LAMMPS atom type"
+            "--mapping",
+            "--elements",
+            nargs="+",
+            help="one model index or element symbol per LAMMPS atom type",
         )
         p.add_argument("--name", default="model")
         p.add_argument("--replicate", nargs=3, type=positive_int, default=[1, 1, 1])
-        p.add_argument("--timestep", type=float, default=0.001)
-        p.add_argument("--lmp", type=Path)
-        p.add_argument("--lammps-src", type=Path)
+        p.add_argument("--timestep", "--md-timestep", type=float, default=0.001)
+        p.add_argument("--lmp", "--lammps", type=Path)
+        p.add_argument("--lammps-src", "--lammps-source", type=Path)
         p.add_argument("--output", type=Path, required=True)
         p.add_argument("--compiler")
         p.add_argument(
             "--arch-flags", help="default: -march=native; use --arch-flags=... for leading '-' "
         )
         p.add_argument("--build-cache", type=Path)
-        p.add_argument("--build-jobs", type=positive_int, default=4)
+        p.add_argument("--build-jobs", "--jobs", type=positive_int, default=4)
         p.add_argument("--portfolio", choices=("full", "compact", "fp64-reverse"))
+        p.add_argument(
+            "--terminal-energy", choices=TERMINAL_ENERGY_POLICIES, help=terminal_energy_help
+        )
         p.add_argument("--model-jobs", type=positive_int, default=1)
         p.add_argument("--model-probe", type=Path)
         p.add_argument("--zstd", action="store_true", default=None)
-        p.add_argument(
-            "--precision",
-            choices=("auto", "fp64", "both"),
-            default="auto",
-            help="auto: linear FP64+mixed graph, nonlinear FP64 only",
-        )
         p.add_argument("--widths", nargs="+", type=int)
         p.add_argument("--neighbor-widths", nargs="+", type=int)
         p.add_argument("--forward-widths", nargs="+", type=int)
@@ -160,7 +185,8 @@ def main(argv=None):
             p.add_argument(
                 "--modes",
                 nargs="+",
-                choices=("standard", "md", "force", "energy", "rebuild"),
+                type=performance_mode,
+                help=MODE_HELP,
                 default=["md", "force"],
             )
             p.add_argument("--steps", type=positive_int, default=1000)
@@ -185,7 +211,14 @@ def main(argv=None):
             )
             info = inspect_model(args.model, probe)
             write_json(out / "model-info.json", info)
-            candidates = model_candidates(info, {"portfolio": args.portfolio})
+            candidates = model_candidates(
+                info,
+                {
+                    "portfolio": args.portfolio,
+                    "terminal_energy": args.terminal_energy,
+                    **precision_override(args.precision),
+                },
+            )
             write_json(out / "candidates.json", candidates)
             print(json.dumps({k: v for k, v in info.items() if k != "basic_indices"}, indent=2))
             return 0

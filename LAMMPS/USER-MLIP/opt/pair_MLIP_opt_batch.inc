@@ -1,7 +1,7 @@
 // Each batch holds a few central atoms and
 // evaluates the same contraction rule across lanes. The direct-contraction
 // option caches radial values instead of per-neighbor Jacobians.
-template <bool Nonlinear> void PairMLIPOPT::compute_batched()
+template <bool Nonlinear, bool FoldEnergy> void PairMLIPOPT::compute_batched()
 {
 #ifdef MTP_OPT_LAB_PROFILE_STAGES
     using ProfileClock = std::chrono::steady_clock;
@@ -39,6 +39,11 @@ template <bool Nonlinear> void PairMLIPOPT::compute_batched()
         graph_zero_count = static_cast<int>(lab_force_graph_.zero_ids.size());
     }
 #endif
+    if constexpr (FoldEnergy)
+    {
+        graph_moments = terminal_energy_.active_count();
+        graph_zero_count = 0;
+    }
     double en = 0.0;
     double *p_site_en = eflag_atom ? &eatom[0] : nullptr;
     double **p_site_virial = vflag_atom ? vatom : nullptr;
@@ -63,6 +68,14 @@ template <bool Nonlinear> void PairMLIPOPT::compute_batched()
 #else
     using LabGraphReal = double;
     using LabAdjointReal = double;
+    if constexpr (FoldEnergy)
+    {
+        // Preserve the full energy graph's buffer capacity for subsequent force batches.
+        // Only the compact rows take part in initialization and evaluation.
+        const auto capacity = static_cast<size_t>(alpha_moments_count) * width;
+        lab_moments_.reserve(capacity);
+        lab_adjoints_.reserve(capacity);
+    }
     lab_moments_.resize(static_cast<size_t>(graph_moments) * width);
     lab_adjoints_.resize(static_cast<size_t>(graph_moments) * width);
     double *__restrict__ batch = lab_moments_.data();
@@ -420,8 +433,18 @@ template <bool Nonlinear> void PairMLIPOPT::compute_batched()
         };
 #endif
         int graph_begin = 0;
+#ifdef MTP_FOLD_TERMINAL_ENERGY
+        if constexpr (FoldEnergy)
+        {
+            if (active < width)
+                for (int i = 0; i < basic_count; ++i)
+                    std::fill(batch + i * width + active, batch + (i + 1) * width, 0.0);
+            terminal_energy_.forward<width>(batch);
+            graph_begin = alpha_times_group_count;
+        }
+#endif
 #ifdef MTP_OPT_LAB_GRAPH_AOT
-        if (lab_generated_graph_)
+        if (!FoldEnergy && lab_generated_graph_)
         {
             MLIPOptGraphLab::forward_prefix<LabGraphReal, width>(batch);
             graph_begin = MLIPOptGraphLab::prefix_groups;
@@ -429,7 +452,7 @@ template <bool Nonlinear> void PairMLIPOPT::compute_batched()
 #endif
 #ifdef MTP_OPT_LAB_GRAPH_VECTOR
 #ifdef MTP_OPT_LAB_GRAPH_LEAF_COMPACT
-        if (compact_force_graph)
+        if (!FoldEnergy && compact_force_graph)
         {
             MLIPOptGraphCPU::forward<LabGraphReal, width>(
                 lab_force_graph_.rules.data(), lab_force_graph_.groups.data(),
@@ -438,7 +461,7 @@ template <bool Nonlinear> void PairMLIPOPT::compute_batched()
         }
         else
 #endif
-        if (lab_runtime_graph_)
+            if (!FoldEnergy && lab_runtime_graph_)
         {
 #ifdef MTP_OPT_LAB_GRAPH_LEAF_SKIP
             const auto *terminal = Nonlinear || need_energy ? nullptr : lab_graph_terminal_.data();
@@ -541,10 +564,20 @@ template <bool Nonlinear> void PairMLIPOPT::compute_batched()
 #ifdef MTP_OPT_LAB_FP32_GRAPH
         std::fill(lab_adjoints_f32_.begin(), lab_adjoints_f32_.end(), 0.0f);
 #else
-        std::fill(lab_adjoints_.begin(), lab_adjoints_.end(), 0.0);
+        if constexpr (!FoldEnergy)
+            std::fill(lab_adjoints_.begin(), lab_adjoints_.end(), 0.0);
 #endif
         alignas(64) double energy[width] = {};
-        if constexpr (Nonlinear)
+#ifdef MTP_FOLD_TERMINAL_ENERGY
+        if constexpr (FoldEnergy)
+        {
+            for (int lane = 0; lane < active; ++lane)
+                energy[lane] = specie_coeffs[lab_sites_[lane].central_type];
+            terminal_energy_.energy_and_seed<width>(batch, grad, energy);
+        }
+        else
+#endif
+            if constexpr (Nonlinear)
         {
 #ifdef MTP_OPT_LAB_PROFILE_STAGES
             auto head_stage_start = ProfileClock::now();
@@ -770,8 +803,15 @@ template <bool Nonlinear> void PairMLIPOPT::compute_batched()
         const auto *reverse_batch = batch;
 #endif
         int graph_reverse_begin = alpha_index_times_count - 1;
+#ifdef MTP_FOLD_TERMINAL_ENERGY
+        if constexpr (FoldEnergy)
+        {
+            terminal_energy_.backward<width>(batch, grad);
+            graph_reverse_begin = -1;
+        }
+#endif
 #ifdef MTP_OPT_LAB_GRAPH_AOT
-        if (lab_generated_graph_)
+        if (!FoldEnergy && lab_generated_graph_)
         {
             MLIPOptGraphLab::reverse_suffix<LabGraphReal, width>(batch, grad);
             graph_reverse_begin -= MLIPOptGraphLab::reverse_terms;
@@ -779,7 +819,7 @@ template <bool Nonlinear> void PairMLIPOPT::compute_batched()
 #endif
 #ifdef MTP_OPT_LAB_GRAPH_VECTOR
 #ifdef MTP_OPT_LAB_GRAPH_LEAF_COMPACT
-        if (compact_force_graph)
+        if (!FoldEnergy && compact_force_graph)
         {
 #ifdef MTP_OPT_LAB_GRAPH_REVERSE_PLAN
 #ifdef MTP_OPT_LAB_GRAPH_TERMINAL_WEIGHTS
@@ -805,7 +845,7 @@ template <bool Nonlinear> void PairMLIPOPT::compute_batched()
         }
         else
 #endif
-        if (lab_runtime_graph_)
+            if (!FoldEnergy && lab_runtime_graph_)
         {
 #ifdef MTP_OPT_LAB_GRAPH_REVERSE_PLAN
             MLIPOptGraphCPU::reverse_planned<LabAdjointReal, width, 0, ReverseMomentReal>(

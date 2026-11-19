@@ -35,6 +35,7 @@ PairStyle(mlip/opt, PairMLIPOPT)
 #include "radial_basis_opt.h"
 #include "mtp_graph_cpu.h"
 #include "mtp_graph_reverse_plan.h"
+#include "mtp_terminal_energy.h"
 #if __has_include("mlip_restart.h")
 #include "mlip_restart.h"
 #else
@@ -106,9 +107,12 @@ class PairMLIPOPT : public Pair
     MTPMetadata::PairArguments metadata_arguments_;
     std::unique_ptr<MLIPCore::Family::Adapter> family_;
     void compute_family();
+    template <bool FoldEnergy> void compute_scalar();
     bool load_batched_head(const MLIPCore::mlip &);
     void load_classic(const MLIPCore::mlip &);
-    void prepare_classic();
+    void prepare_classic(bool classic_linear = true);
+    MLIPOptGraphCPU::TerminalEnergyPlan terminal_energy_;
+    bool terminal_energy_pending_ = false;
     MLIPCore::Family::Options family_options_;
     MLIPCore::Cpu::Model mtp_model_;
     std::unique_ptr<MLIPCore::Cpu::Executor> mtp_executor_;
@@ -154,7 +158,7 @@ class PairMLIPOPT : public Pair
 
     LabWorkspaceCounters lab_workspace_counters(int active, int graph_moments, int width,
                                                 std::size_t graph_real_bytes) const noexcept;
-    template <bool Nonlinear> void compute_batched();
+    template <bool Nonlinear, bool FoldEnergy = false> void compute_batched();
     MLIPCore::RestartState restart_state_;
     std::string pending_restart_model_text_;
     bool inited;

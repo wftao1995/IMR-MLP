@@ -422,7 +422,8 @@ void LongRangeGpu::channel_structure(double *output)
         else
             channel_structure_kernel<8><<<s.nk, threads>>>(s.channel_view(), s.channels, s.sf.data);
         completed();
-        s.sf.download(output, 2ull * s.nk * s.channels);
+        if (output)
+            s.sf.download(output, 2ull * s.nk * s.channels);
     }
 }
 
@@ -430,7 +431,8 @@ void LongRangeGpu::channel_reciprocal(const double *global, double prefactor)
 {
     auto &s = *state_;
     s.activate();
-    s.sf.upload(global, 2ull * s.nk * s.channels);
+    if (global)
+        s.sf.upload(global, 2ull * s.nk * s.channels);
     if (s.n)
     {
         if (s.force_only)

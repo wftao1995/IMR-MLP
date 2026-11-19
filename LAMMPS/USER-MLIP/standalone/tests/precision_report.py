@@ -17,6 +17,32 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def record_worst_frame(summary, source, accuracy, row):
+    if accuracy.get('policy_version') not in (2, 3):
+        return
+    summary['policy_version'] = accuracy['policy_version']
+    worst = summary.setdefault('worst_frames', {}).setdefault(source, {})
+    context = {key: row[key] for key in ('name', 'geometry', 'ranks', 'step') if key in row}
+    context['volume_angstrom3'] = accuracy['volume_angstrom3']
+    for label in ('force', 'pressure'):
+        values = {
+            key: accuracy[f'{label}_rms_{key}']
+            for key in ('reference', 'error', 'allowed', 'ratio')
+        }
+        if label not in worst or values['ratio'] > worst[label]['ratio']:
+            worst[label] = {**context, **values}
+    for label in (
+        'worst_site_energy',
+        'worst_site_virial',
+        'worst_site_pressure',
+        'worst_sum_pressure',
+    ):
+        if label in accuracy and (
+            label not in worst or accuracy[label]['ratio'] > worst[label]['ratio']
+        ):
+            worst[label] = {**context, **accuracy[label]}
+
+
 def profile_tables(path, backend):
     tables = {}
     if backend == 'cuda':
@@ -136,10 +162,21 @@ def main():
                 )
                 model['completed_cases'] += 1
                 if accuracy:
+                    for target in (model, summary):
+                        record_worst_frame(target, 'reference', accuracy, row)
+                        record_worst_frame(
+                            target, 'backend_fp64', accuracy.get('backend_fp64', {}), row
+                        )
                     for key in [
                         'energy_per_atom',
                         'force_relative_l2',
                         'force_max_absolute',
+                        'force_rms_error',
+                        'force_rms_ratio',
+                        'pressure_rms_error',
+                        'pressure_rms_ratio',
+                        'site_pressure_max_ratio',
+                        'sum_pressure_max_ratio',
                         'virial_relative_l2',
                     ]:
                         if key in accuracy:

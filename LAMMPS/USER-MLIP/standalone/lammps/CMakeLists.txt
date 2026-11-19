@@ -90,6 +90,10 @@ foreach(_pair IN LISTS _pairs)
     set_property(SOURCE "${_pair}.cpp" TARGET_DIRECTORY lammps APPEND
       PROPERTY COMPILE_OPTIONS -fopenmp-simd)
   endif()
+  if(MTP_FOLD_TERMINAL_ENERGY AND NOT MTP_LAB_FP32_GRAPH AND NOT MTP_LAB_FORWARD_GRAPH_FP32 AND NOT MTP_LAB_FP32_NEIGHBOR)
+    set_property(SOURCE "${_pair}.cpp" TARGET_DIRECTORY lammps APPEND
+      PROPERTY COMPILE_DEFINITIONS MTP_FOLD_TERMINAL_ENERGY=1)
+  endif()
   if(MTP_ARCH_FLAGS)
     separate_arguments(_arch NATIVE_COMMAND "${MTP_ARCH_FLAGS}")
     set_property(SOURCE "${_pair}.cpp" TARGET_DIRECTORY lammps APPEND

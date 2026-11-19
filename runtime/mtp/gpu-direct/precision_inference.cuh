@@ -1386,6 +1386,12 @@ struct Workspace
         bool reuse = r.device_moments.values_fp32 && (!own_moments || complete);
         complete = false;
         const bool deriv = r.compute_forces || r.site_virial || r.global_virial;
+        bool specialized = false;
+#ifdef MTP_GPU_HEAD_AOT
+        if constexpr (std::is_same_v<C, double> && std::is_same_v<A, double> &&
+                      std::is_same_v<D, double> && !FloatGeometry)
+            specialized = p.head_aot_matched && deriv && !reuse && HeadAot::eligible(r);
+#endif
         const std::size_t nf = r.compute_forces ? 3ull * r.ntotal : 0,
                           ns = r.compute_site_energy ? r.nlocal : 0,
                           nw = r.site_virial ? 6ull * r.ntotal : 0;
@@ -1492,7 +1498,33 @@ struct Workspace
             }
             {
                 NvtxRange range("precision/propagate");
-                if (!r.deterministic_reduction && p.model_type == int(MTPGpuModel::Linear))
+                if (p.model_type != int(MTPGpuModel::Linear))
+                {
+                    stats.mtpm_head_type = p.model_type;
+                    stats.mtpm_reduced = true;
+                    ++stats.mtpm_graph_calls;
+                    if (!specialized || p.model_type != int(MTPGpuModel::MTPMLinear) || ns ||
+                        r.compute_global_energy)
+                    {
+                        ++stats.mtpm_projection_calls;
+                        ++stats.mtpm_head_calls;
+                    }
+                }
+#ifdef MTP_GPU_HEAD_AOT
+                if (specialized)
+                {
+                    HeadAot::launch(
+                        p, in.centers + first, in.type, moments.get<float>(),
+                        adjoints.get<double>(), count, ns ? site.get<double>() : nullptr, nullptr,
+                        r.compute_global_energy ? energy.get<double>() + first : nullptr,
+                        status.get<int>(), cache.get<double>());
+                    ++stats.mtpm_specialized_calls;
+                    stats.mtpm_fused_calls += HeadAot::fused;
+                    stats.mtpm_network_calls += HeadAot::network_fused;
+                }
+                else
+#endif
+                    if (!r.deterministic_reduction && p.model_type == int(MTPGpuModel::Linear))
                     propagate<C, A, D, true><<<count, r.propagate_threads>>>(
                         p, in, first, moments.get<float>(), deriv ? adjoints.get<D>() : nullptr,
                         cache.get<C>(), ns ? site.get<A>() : nullptr,
@@ -1582,7 +1614,7 @@ struct Workspace
             checked(gpuGetLastError());
         }
         verify();
-        complete = chunk == r.inum && r.inum > 0;
+        complete = !specialized && chunk == r.inum && r.inum > 0;
         last_chunk = chunk;
         stats.last_centers_per_chunk = chunk;
         stats.last_chunk_count = chunk ? (r.inum - 1) / chunk + 1 : 0;

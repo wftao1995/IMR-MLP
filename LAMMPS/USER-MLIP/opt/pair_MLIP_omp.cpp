@@ -628,10 +628,10 @@ void PairMLIPOMP::load_classic(const MLIPCore::mlip &model)
     if (model.site_model == MLIPCore::mlip::MODEL_MTPM_LI)
         for (int s = 0; s < species_count; ++s)
             specie_coeffs[s] += model.descriptor_species_coeffs[s];
-    prepare_classic();
+    prepare_classic(model.site_model == MLIPCore::mlip::MODEL_LINEAR);
 }
 
-void PairMLIPOMP::prepare_classic()
+void PairMLIPOMP::prepare_classic([[maybe_unused]] bool classic_linear)
 {
     // The short-range fused kernel can use the existing thread-local f.r
     // reduction for global virials, just like classic text models. The family
@@ -694,6 +694,10 @@ void PairMLIPOMP::prepare_classic()
     memory->create(alpha_times_groups, alpha_times_group_count, "pair::alpha_times_groups");
     for (int i = 0; i < alpha_times_group_count; ++i)
         alpha_times_groups[i] = times_groups[i];
+#ifdef MTP_FOLD_TERMINAL_ENERGY
+    terminal_energy_ = {};
+    terminal_energy_pending_ = classic_linear;
+#endif
 
     for (int i = 0; i < alpha_moments_count; ++i)
         moment_zero_count += moment_needs_zero[i] != 0;
@@ -830,6 +834,30 @@ void PairMLIPOMP::compute(int eflag, int vflag)
         return;
     }
 
+#ifdef MTP_FOLD_TERMINAL_ENERGY
+    if (terminal_energy_pending_ && (eflag_global || eflag_atom))
+    {
+        terminal_energy_.build(alpha_index_times, alpha_index_times_count, alpha_times_groups,
+                               alpha_times_group_count, alpha_index_basic_count,
+                               alpha_moments_count, alpha_moment_mapping, moment_coeffs,
+                               alpha_scalar_moments);
+        terminal_energy_pending_ = false;
+        if (getenv("MTP_OPT_LAB_TRACE"))
+            fprintf(stderr, "MTP_FOLD_TERMINAL_ENERGY=%s active=%d\n",
+                    terminal_energy_.ready() ? "ready" : "fallback",
+                    terminal_energy_.active_count());
+    }
+#endif
+#ifdef MTP_FOLD_TERMINAL_ENERGY
+    if ((eflag_global || eflag_atom) && terminal_energy_.ready())
+        compute_scalar<true>(eflag, vflag);
+    else
+#endif
+        compute_scalar<false>(eflag, vflag);
+}
+
+template <bool FoldEnergy> [[gnu::noinline]] void PairMLIPOMP::compute_scalar(int eflag, int vflag)
+{
     const int inum = list->inum;
     const int nall = atom->nlocal + atom->nghost;
     const int nthreads = comm->nthreads;
@@ -956,55 +984,65 @@ void PairMLIPOMP::compute(int eflag, int vflag)
                 ++jnum_true;
             }
 
-            for (int g = 0; g < alpha_times_group_count; ++g)
-            {
-                const alpha_times_group_t &group = alpha_times_groups[g];
-                if (group.assign)
-                {
-                    const alpha_times_t &first = alpha_index_times[group.begin];
-                    double value =
-                        first.c * buffer.moment_vals[first.l1] * buffer.moment_vals[first.l2];
-                    for (int i = group.begin + 1; i < group.end; ++i)
-                    {
-                        const alpha_times_t &term = alpha_index_times[i];
-                        value += term.c * buffer.moment_vals[term.l1] * buffer.moment_vals[term.l2];
-                    }
-                    buffer.moment_vals[group.id] = value;
-                }
-                else
-                {
-                    for (int i = group.begin; i < group.end; ++i)
-                    {
-                        const alpha_times_t &term = alpha_index_times[i];
-                        buffer.moment_vals[group.id] +=
-                            term.c * buffer.moment_vals[term.l1] * buffer.moment_vals[term.l2];
-                    }
-                }
-            }
-
-            memset(buffer.site_energy_ders_wrt_moments_, 0,
-                   alpha_moments_count * sizeof(buffer.site_energy_ders_wrt_moments_[0]));
             double site_energy = 0.0;
-            if (need_energy)
+            if constexpr (FoldEnergy)
+                site_energy = terminal_energy_.evaluate_site(buffer.moment_vals,
+                                                             buffer.site_energy_ders_wrt_moments_,
+                                                             specie_coeffs[type_central]);
+            else
             {
-                site_energy = specie_coeffs[type_central];
+                for (int g = 0; g < alpha_times_group_count; ++g)
+                {
+                    const alpha_times_group_t &group = alpha_times_groups[g];
+                    if (group.assign)
+                    {
+                        const alpha_times_t &first = alpha_index_times[group.begin];
+                        double value =
+                            first.c * buffer.moment_vals[first.l1] * buffer.moment_vals[first.l2];
+                        for (int i = group.begin + 1; i < group.end; ++i)
+                        {
+                            const alpha_times_t &term = alpha_index_times[i];
+                            value +=
+                                term.c * buffer.moment_vals[term.l1] * buffer.moment_vals[term.l2];
+                        }
+                        buffer.moment_vals[group.id] = value;
+                    }
+                    else
+                    {
+                        for (int i = group.begin; i < group.end; ++i)
+                        {
+                            const alpha_times_t &term = alpha_index_times[i];
+                            buffer.moment_vals[group.id] +=
+                                term.c * buffer.moment_vals[term.l1] * buffer.moment_vals[term.l2];
+                        }
+                    }
+                }
+
+                memset(buffer.site_energy_ders_wrt_moments_, 0,
+                       alpha_moments_count * sizeof(buffer.site_energy_ders_wrt_moments_[0]));
+                if (need_energy)
+                {
+                    site_energy = specie_coeffs[type_central];
+#pragma ivdep
+                    for (int i = 0; i < alpha_scalar_moments; ++i)
+                        site_energy +=
+                            moment_coeffs[i] * buffer.moment_vals[alpha_moment_mapping[i]];
+                }
 #pragma ivdep
                 for (int i = 0; i < alpha_scalar_moments; ++i)
-                    site_energy += moment_coeffs[i] * buffer.moment_vals[alpha_moment_mapping[i]];
-            }
-#pragma ivdep
-            for (int i = 0; i < alpha_scalar_moments; ++i)
-                buffer.site_energy_ders_wrt_moments_[alpha_moment_mapping[i]] = moment_coeffs[i];
+                    buffer.site_energy_ders_wrt_moments_[alpha_moment_mapping[i]] =
+                        moment_coeffs[i];
 
-            for (int i = alpha_index_times_count - 1; i >= 0; --i)
-            {
-                const alpha_times_t &term = alpha_index_times[i];
-                buffer.site_energy_ders_wrt_moments_[term.l2] +=
-                    buffer.site_energy_ders_wrt_moments_[term.id] * term.c *
-                    buffer.moment_vals[term.l1];
-                buffer.site_energy_ders_wrt_moments_[term.l1] +=
-                    buffer.site_energy_ders_wrt_moments_[term.id] * term.c *
-                    buffer.moment_vals[term.l2];
+                for (int i = alpha_index_times_count - 1; i >= 0; --i)
+                {
+                    const alpha_times_t &term = alpha_index_times[i];
+                    buffer.site_energy_ders_wrt_moments_[term.l2] +=
+                        buffer.site_energy_ders_wrt_moments_[term.id] * term.c *
+                        buffer.moment_vals[term.l1];
+                    buffer.site_energy_ders_wrt_moments_[term.l1] +=
+                        buffer.site_energy_ders_wrt_moments_[term.id] * term.c *
+                        buffer.moment_vals[term.l2];
+                }
             }
 
             if (need_energy)

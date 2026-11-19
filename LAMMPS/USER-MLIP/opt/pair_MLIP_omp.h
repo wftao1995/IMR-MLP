@@ -35,6 +35,7 @@ PairStyle(mlip/opt/omp, PairMLIPOMP)
 #include "../mlip_pair_metadata.h"
 #endif
 #include "radial_basis_opt.h"
+#include "mtp_terminal_energy.h"
 #if __has_include("mlip_restart.h")
 #include "mlip_restart.h"
 #else
@@ -105,8 +106,11 @@ class PairMLIPOMP : public Pair, public ThrOMP
     MTPMetadata::PairArguments metadata_arguments_;
     std::unique_ptr<MLIPCore::Family::Adapter> family_;
     void compute_family();
+    template <bool FoldEnergy> void compute_scalar(int eflag, int vflag);
     void load_classic(const MLIPCore::mlip &);
-    void prepare_classic();
+    void prepare_classic(bool classic_linear = true);
+    MLIPOptGraphCPU::TerminalEnergyPlan terminal_energy_;
+    bool terminal_energy_pending_ = false;
     MLIPCore::Family::Options family_options_;
     MLIPCore::Cpu::Model mtp_model_;
     std::unique_ptr<MLIPCore::Cpu::Executor> mtp_executor_;

@@ -25,6 +25,86 @@ def deep_fixture():
 
 
 class GpuAotTests(unittest.TestCase):
+    def test_split_reverse_kernel_launches_cover_each_tile_once(self):
+        rules = [(0, 1, 1, 3), (1, 2, 1, 4)]
+        rules += [(3, 0, 1, 5)] * 4 + [(4, 2, 1, 6)]
+        rules += [(5, 1, 1, 7)] * 5 + [(6, 2, 1, 8)]
+        graph = (3, 9, rules, [7, 8])
+        base, info = generate(*graph, "fixture")
+        code, split = generate(*graph, "fixture", reverse_split_row_terms=2)
+        for level in (2, 3):
+            for index, suffix in enumerate(("short", "long")):
+                kernel = f"reverse_level_{level}_{suffix}"
+                self.assertEqual(split["reverse_split_tiles"][kernel], 1)
+                body = code.split(f"void {kernel}(", 1)[1].split("\n}", 1)[0]
+                self.assertIn(f"case 0: reverse_{level}_{index}(", body)
+                self.assertEqual(code.count(f"{kernel}<<<"), 1)
+        only_three, selected = generate(
+            *graph, "fixture", reverse_split_row_terms=2, reverse_split_levels=[3]
+        )
+        self.assertIn("reverse_level_2<<<", only_three)
+        self.assertEqual(
+            set(selected["reverse_split_tiles"]), {"reverse_level_3_short", "reverse_level_3_long"}
+        )
+        self.assertIn("reverse_level_1<<<", code)
+        self.assertEqual(
+            info["mixed_workspace_bytes_per_center"], split["mixed_workspace_bytes_per_center"]
+        )
+        self.assertEqual(base, generate(*graph, "fixture", reverse_split_row_terms=1000)[0])
+
+    def test_terminal_partial_preserves_rounding_and_duplicate_coefficients(self):
+        graph = test_fixture()
+        base = generate(*graph, "fixture", mixed_overlay=True)[1]
+        code, result = generate(*graph, "fixture", mixed_overlay=True, fuse_terminal_energy=True)
+        self.assertEqual(result["fused_scalar_entries"], 2)
+        self.assertGreater(result["fused_terminal_tiles"], 0)
+        self.assertIn("static_cast<MomentReal>(sum)", code)
+        self.assertIn("tile_energy += c[4] * rounded;", code)
+        self.assertIn("tile_energy += c[7] * rounded;", code)
+        self.assertLessEqual(
+            result["mixed_workspace_bytes_per_center"], base["mixed_workspace_bytes_per_center"]
+        )
+
+    def test_compact_fp64_fusion_covers_tile_partials_and_fallback(self):
+        rules = [(0, 1, 1, dst) for dst in range(2, 66)]
+        graph = (2, 66, rules, list(range(2, 66)), "fixture")
+        for limit, expected in ((16, 6), (256, 4)):
+            opts = dict(limit=limit, mixed_overlay=True, fuse_terminal_energy=True)
+            base, full = generate(*graph, **opts)
+            compact, info = generate(*graph, **opts, compact_fused_fp64=True)
+            self.assertEqual(info["moment_workspace"], expected)
+            self.assertEqual(
+                info["mixed_moment_floats_per_center"], full["mixed_moment_floats_per_center"]
+            )
+            self.assertEqual(
+                base.replace("int moment_workspace = 66;", f"int moment_workspace = {expected};"),
+                compact,
+            )
+        # A tile per long row exhausts the mixed fusion overlay. Both precisions
+        # must keep the full layout when the generator falls back.
+        long_rows = [rule for rule in rules for _ in range(16)]
+        _, fallback = generate(
+            2,
+            66,
+            long_rows,
+            list(range(2, 66)),
+            "fixture",
+            limit=16,
+            fuse_terminal_energy=True,
+            compact_fused_fp64=True,
+        )
+        self.assertFalse(fallback["compact_fused_fp64"])
+        self.assertEqual(fallback["moment_workspace"], 66)
+        with self.assertRaisesRegex(ValueError, "requires terminal energy fusion"):
+            generate(*graph, compact_fused_fp64=True)
+
+    def test_only_source_adjoints_on_second_reverse_level_are_shared(self):
+        graph = (2, 6, [(0, 1, 1, 2), (0, 0, 1, 3), (2, 3, 1, 4), (4, 3, 1, 5)], [5])
+        code, result = generate(*graph, "fixture", reverse_adjoint_cache=2)
+        self.assertEqual(result["reused_adjoint_count"], 1)
+        self.assertEqual(code.count("const double adj_4 ="), 1)
+        self.assertEqual(code.count("(adj_4 * 1.0)"), 2)
+
     def test_cross_row_operands_are_shared_only_inside_selected_reverse_tile(self):
         # Destinations 0 and 1 both read m[2] on the first reverse level.
         graph = (3, 6, [(0, 2, 1, 3), (1, 2, 2, 4), (3, 4, 1, 5)], [5])

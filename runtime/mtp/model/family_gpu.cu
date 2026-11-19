@@ -498,14 +498,6 @@ struct Plan
         return total;
     }
 
-    int head_count() const
-    {
-        int count = head ? 1 : 0;
-        for (const auto &c : children)
-            count += c->head_count();
-        return count;
-    }
-
     int minimum_chunk() const
     {
         int minimum = head ? head->runtime_stats().last_centers_per_chunk : INT32_MAX;
@@ -514,30 +506,98 @@ struct Plan
         return minimum;
     }
 
-    void distribute_budget(std::size_t extra, int maximum)
+    void distribute_budget(std::size_t available, int maximum, int owned)
     {
-        if (head)
+        // First evaluation has already reserved geometry and minimum buffers.
+        // A complete moment view can be reused across matching heads or phases.
+        std::vector<Plan *> all;
+        leaves(all);
+        if (all.empty())
+            return;
+
+        struct Demand
         {
-            const auto memory = head->memory_stats();
+            Plan *leaf;
+            std::size_t resident, reusable, per_center, missing, extra;
+            double weight, reuse_value;
+        };
+
+        std::vector<Demand> demand;
+        for (auto *leaf : all)
+        {
+            const auto &m = *leaf->model.mtp;
+            const auto memory = leaf->head->memory_stats();
+            const auto policy = leaf->head->potential_stats();
             const auto reusable = memory.moment_workspace_bytes + memory.adjoint_workspace_bytes +
                                   memory.neural_cache_bytes;
-            budget_bytes = memory.tracked_device_bytes + extra;
-            // Plan for forward AND reverse, even if the first call only
-            // requested energy. A fixed chunk prevents alternating latent
-            // forward/reverse phases from resizing their moment buffers.
-            const auto &m = *model.mtp;
-            const auto policy = head->potential_stats();
             const std::size_t per_center =
                 std::size_t(policy.moment_element_bytes + policy.adjoint_element_bytes) *
                     m.alpha_moments_count +
                 (fp32_compute(policy.precision) ? sizeof(float) : sizeof(double)) *
                     (2ull * m.descriptor_count + 3ull * m.model_hidden1 + 2ull * m.model_hidden2 +
                      8);
-            budget_centers = static_cast<int>(std::max<std::size_t>(
-                1, std::min<std::size_t>(maximum, (reusable + extra) / per_center)));
+            const auto target = maximum * per_center;
+            const auto missing = target - std::min(target, reusable);
+            double weight = 1., reuse_value = 0.;
+#ifdef MTP_GPU_FAMILY_RECOMPUTE_BUDGET
+            const double work = double(m.alpha_index_times_count) + m.alpha_index_basic_count + 1.;
+            weight = std::sqrt(work * per_center);
+            const auto shared = std::count_if(all.begin(), all.end(),
+                                              [&](const Plan *other)
+                                              {
+                                                  return leaf->graph && other != leaf &&
+                                                         other->graph == leaf->graph;
+                                              });
+            if (maximum == owned && missing)
+                reuse_value = work * (shared + (leaf->model.long_range.channels > 0)) / missing;
+#endif
+            demand.push_back({leaf, memory.tracked_device_bytes, reusable, per_center, missing, 0,
+                              weight, reuse_value});
         }
-        for (auto &c : children)
-            c->distribute_budget(extra, maximum);
+#ifdef MTP_GPU_FAMILY_RECOMPUTE_BUDGET
+        std::stable_sort(demand.begin(), demand.end(),
+                         [](const Demand &a, const Demand &b)
+                         {
+                             return a.reuse_value > b.reuse_value;
+                         });
+        for (auto &d : demand)
+            if (d.reuse_value > 0. && d.missing <= available)
+            {
+                d.extra = d.missing;
+                available -= d.missing;
+            }
+        // Split the residual by estimated work and bytes/center, saturating
+        // small heads first so their unused share remains available to others.
+        std::stable_sort(demand.begin(), demand.end(),
+                         [](const Demand &a, const Demand &b)
+                         {
+                             return (a.missing - a.extra) / a.weight <
+                                    (b.missing - b.extra) / b.weight;
+                         });
+        long double remaining_weight = 0.;
+        for (const auto &d : demand)
+            remaining_weight += d.weight;
+        for (auto &d : demand)
+        {
+            const auto share =
+                std::min<std::size_t>(available, remaining_weight <= d.weight
+                                                     ? available
+                                                     : available * (d.weight / remaining_weight));
+            const auto increment = std::min(share, d.missing - d.extra);
+            d.extra += increment;
+            available -= increment;
+            remaining_weight -= d.weight;
+        }
+#else
+        for (auto &d : demand)
+            d.extra = available / all.size();
+#endif
+        for (const auto &d : demand)
+        {
+            d.leaf->budget_bytes = d.resident + d.extra;
+            d.leaf->budget_centers = static_cast<int>(std::max<std::size_t>(
+                1, std::min<std::size_t>(maximum, (d.reusable + d.extra) / d.per_center)));
+        }
     }
 
     void initialize(int device, const DeviceBudget *budget, MTPGpuPrecision precision)
@@ -758,13 +818,16 @@ struct GpuExecutor::Impl
                                                  packed_waves.data(), packed_kernels.data(),
                                                  self.data());
                 }
-                long_range_gpu.channel_structure(long_range.structure.data());
+                long_range_gpu.channel_structure(calls.sum ? long_range.structure.data()
+                                                                : nullptr);
             });
-        reduce_structure(calls);
+        if (calls.sum)
+            reduce_structure(calls);
         calls.stage(
             [&]
             {
-                long_range_gpu.channel_reciprocal(long_range.structure.data(),
+                long_range_gpu.channel_reciprocal(calls.sum ? long_range.structure.data()
+                                                                 : nullptr,
                                                   .5 / cell_volume(f));
             });
         auto lr = long_range_gpu.device_outputs();
@@ -1188,15 +1251,14 @@ const Result &GpuExecutor::evaluate(const Frame &f, const Request &req, const Co
                     // The conservative first pass materializes all child and
                     // long-range buffers. Divide only the remaining aggregate budget,
                     // rather than letting the first head consume later heads' storage.
-                    const int heads = s.plan.head_count();
                     const auto used = s.bytes();
-                    if (heads && used <= s.budget.limit)
+                    if (used <= s.budget.limit)
                     {
                         const int maximum = s.options.centers_per_chunk > 0
                                                 ? std::min(f.owned, s.options.centers_per_chunk)
                                                 : f.owned;
-                        s.plan.distribute_budget((s.budget.limit - used) / heads,
-                                                 std::max(1, maximum));
+                        s.plan.distribute_budget(s.budget.limit - used, std::max(1, maximum),
+                                                 f.owned);
                     }
                     s.budget_distributed = true;
                 }

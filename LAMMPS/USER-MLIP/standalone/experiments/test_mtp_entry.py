@@ -14,7 +14,13 @@ import test_mtp_suite
 from mtp_cpu import main
 from mtp_model_inspect import inspect_model, mapping_indices, model_candidates, rss_limit
 from mtp_tuner_candidates import candidate, validate_markers
-from run_mtp_ablation import force_timing_flags, performance_task
+from run_mtp_ablation import (
+    force_timing_flags,
+    performance_mode,
+    performance_task,
+    scheduled_energy_requests,
+    snapshot_terminal_energy,
+)
 from test_batch_lammps import write_model
 from test_mtp_confirmation import report
 from tune_mtp_suite import read_spec, shortlist
@@ -56,6 +62,73 @@ def nonlinear_markers(head="n1"):
 
 
 class EntryTests(unittest.TestCase):
+    def test_terminal_energy_default_and_matched_fp64_pairs(self):
+        for head in ("linear", "li", "q2", "fs", "n1", "n2"):
+            model = info(head)
+            usual = model_candidates(model, {})
+            self.assertEqual(usual, model_candidates(model, {"terminal_energy": "on"}))
+            off = model_candidates(model, {"terminal_energy": "off"})
+            self.assertEqual([c["name"] for c in off], [c["name"] for c in usual])
+            self.assertFalse(any(c["fold_terminal_energy"] for c in off))
+            pairs = model_candidates(model, {"terminal_energy": "compare"})
+            expected = []
+            for c in usual:
+                eligible = head == "linear" and c["precision"] == "fp64"
+                self.assertEqual(c["fold_terminal_energy"], eligible)
+                if eligible:
+                    expected += [
+                        dict(c, fold_terminal_energy=False, comparison_role="baseline"),
+                        dict(c, name=c["name"] + "_fold_on", comparison_role="candidate"),
+                    ]
+                else:
+                    expected.append(c)
+            self.assertEqual(pairs, expected)
+        model = dict(info(), optimization_supported=False)
+        scalar = model_candidates(model, {"terminal_energy": "compare"})
+        self.assertEqual(
+            [(c["width"], c["fold_terminal_energy"]) for c in scalar], [(0, False), (0, True)]
+        )
+        with self.assertRaisesRegex(ValueError, "terminal_energy"):
+            model_candidates(model, {"terminal_energy": "false"})
+
+    def test_terminal_energy_snapshot_evidence(self):
+        ready = "MTP_FOLD_TERMINAL_ENERGY=ready active=8\n"
+        fallback = "MTP_FOLD_TERMINAL_ENERGY=fallback active=0\n"
+        self.assertEqual(snapshot_terminal_energy(True, ready * 2, 2), "ready")
+        self.assertEqual(snapshot_terminal_energy(True, fallback * 2, 2), "fallback")
+        self.assertEqual(snapshot_terminal_energy(True, "", 2), "inactive")
+        self.assertEqual(snapshot_terminal_energy(False, "", 2), "off")
+        for enabled, text in ((False, ready * 2), (True, ready), (True, ready + fallback)):
+            with self.assertRaises(ValueError):
+                snapshot_terminal_energy(enabled, text, 2)
+
+    def test_energy_frequency_modes_keep_nve_and_thermo_fixed(self):
+        for every in (0, 1, 20, 1000):
+            mode = performance_mode(f"energy-{every}")
+            lines = performance_task(mode, 200, 2000).splitlines()
+            self.assertNotIn("unfix mtptune_integrator", lines)
+            self.assertIn("thermo_style custom step atoms", lines)
+            self.assertIn("variable mtptune_after equal step+2001", lines)
+            self.assertIn("thermo v_mtptune_after", lines)
+            self.assertIn("uncompute thermo_pe", lines)
+            self.assertIn("uncompute thermo_press", lines)
+            self.assertEqual(lines[-2:], ["run 200 post no", "run 2000"])
+            self.assertEqual("compute mtptune_pe all pe" in lines, bool(every))
+            self.assertEqual(
+                [line for line in lines if line.startswith("fix ")],
+                [f"fix sample_energy all ave/time {every} 1 {every} c_mtptune_pe"] if every else [],
+            )
+        self.assertEqual(scheduled_energy_requests("energy-20", 19, 22), 2)
+        self.assertEqual(scheduled_energy_requests("energy-1000", 200, 24), 0)
+        self.assertEqual(scheduled_energy_requests("energy-0", 0, 2000), 0)
+        self.assertIsNone(scheduled_energy_requests("md", 0, 2000))
+        for bad in ("energy--1", "energy-01", "energy-1.5", "energy-2147483648", "unrecognized"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                performance_mode(bad)
+        self.assertIn(
+            "fix sample_energy all ave/time 1 1 1 c_thermo_pe", performance_task("energy", 2, 8)
+        )
+
     def test_fp64_reverse_pairs_and_coverage(self):
         spec = {"portfolio": "fp64-reverse"}
         for head in ("n1", "n2", "linear", "li"):
@@ -289,7 +362,13 @@ class EntryTests(unittest.TestCase):
             "MTP_OPT_STEP rank=0 step=1 eflag=0 vflag=0\nMTP_OPT_STEP rank=1 step=1 eflag=0 vflag=0"
         )
         self.assertEqual(force_timing_flags(text, 2), "eflag0-vflag0-v1")
-        for bad in (text.replace("vflag=0", "vflag=1"), text.splitlines()[0], text + "\n" + text):
+        for bad in (
+            text.replace("vflag=0", "vflag=1"),
+            text.splitlines()[0],
+            text + "\n" + text,
+            text + " folded_energy=1",
+            text + "\nMTP_FOLD_TERMINAL_ENERGY=ready active=8",
+        ):
             with self.assertRaises(ValueError):
                 force_timing_flags(bad, 2)
         self.assertIn("uncompute thermo_press", performance_task("force", 200, 2000))
@@ -337,6 +416,72 @@ class EntryTests(unittest.TestCase):
             self.assertNotEqual(run.returncode, 0)
             self.assertIn("no cases/candidates", run.stderr)
             self.assertFalse((root / "output").exists())
+
+    def test_cpu_and_gpu_inspect_cli_contract(self):
+        if PROBE is None:
+            self.skipTest("provide --probe to exercise both deployment entries")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            model = root / "model.mtp"
+            write_model(model, False, 8)
+            models = []
+            for entry in ("mtp_cpu.py", "mtp_gpu.py"):
+                out = root / entry
+                command = [
+                    sys.executable,
+                    Path(__file__).with_name(entry),
+                    "inspect",
+                    "--precision",
+                    "fp64",
+                    "--model",
+                    model,
+                    "--model-probe",
+                    PROBE,
+                    "--output",
+                    out,
+                ]
+                result = subprocess.run(command, capture_output=True, text=True, check=True)
+                info = json.loads((out / "model-info.json").read_text())
+                self.assertEqual(json.loads(result.stdout)["sha256"], info["sha256"])
+                models.append(info)
+                candidates = json.loads((out / "candidates.json").read_text())
+                self.assertTrue(candidates)
+                if entry == "mtp_cpu.py":
+                    self.assertEqual({c["precision"] for c in candidates}, {"fp64"})
+            for key in (
+                "head",
+                "format",
+                "path",
+                "sha256",
+                "moments",
+                "products",
+                "scalars",
+                "basic_indices",
+                "basic_count",
+                "nu_max",
+            ):
+                self.assertEqual(models[0][key], models[1][key], key)
+            dest = root / "plan"
+            subprocess.run(
+                [
+                    sys.executable,
+                    Path(__file__).with_name("mtp_gpu.py"),
+                    "tune",
+                    "--plan-only",
+                    "--model",
+                    model,
+                    "--model-probe",
+                    PROBE,
+                    "--output",
+                    dest,
+                ],
+                capture_output=True,
+                check=True,
+            )
+            self.assertEqual(
+                json.loads((root / "mtp_gpu.py/candidates.json").read_text()),
+                json.loads((dest / "plan.json").read_text())["configs"],
+            )
 
     def test_actual_reader_and_rejected_gpm(self):
         if PROBE is None:

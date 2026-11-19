@@ -1974,6 +1974,10 @@
       "destination": "opt/mtp_graph_cpu.h"
     },
     {
+      "source": "LAMMPS/USER-MLIP/opt/mtp_terminal_energy.h",
+      "destination": "opt/mtp_terminal_energy.h"
+    },
+    {
       "source": "runtime/mtp/model/family_cpu.cpp",
       "destination": "mlip-core/model/family_cpu.cpp"
     },
@@ -2072,6 +2076,10 @@
     {
       "source": "runtime/mtp/gpu-direct/precision_inference.cuh",
       "destination": "mlip-core/gpu-direct/precision_inference.cuh"
+    },
+    {
+      "source": "runtime/mtp/gpu-direct/mtp_head_kernels.cuh",
+      "destination": "mlip-core/gpu-direct/mtp_head_kernels.cuh"
     },
     {
       "source": "runtime/mtp/model/family_precision.cuh",
@@ -2260,6 +2268,10 @@
     {
       "source": "LAMMPS/USER-MLIP/standalone/experiments/generate_mtp_gpu_aot.py",
       "destination": "standalone/experiments/generate_mtp_gpu_aot.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/mtp_gpu_head.py",
+      "destination": "standalone/experiments/mtp_gpu_head.py"
     },
     {
       "source": "LAMMPS/USER-MLIP/standalone/experiments/test_generate_mtp_gpu_aot.py",

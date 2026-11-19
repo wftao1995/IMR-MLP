@@ -37,6 +37,7 @@ class LongRangeGpu
     // tiles share phases when the device cache can hold the working set.
     void channel_waves(int count, int channels, const double *wave_vectors, const double *kernels,
                        const double *self);
+    // Null pointers keep single-rank structure factors on the device.
     void channel_structure(double *real_imag);
     void channel_reciprocal(const double *global_real_imag, double prefactor);
 

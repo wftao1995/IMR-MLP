@@ -164,6 +164,7 @@ struct DevicePotential
     int pair_cache_neighbors = 0;
     bool direct_chebyshev = false;
     bool aot_angular = false;
+    bool head_aot_matched = false;
     bool reuse_moments = false;
     int species_count = 0;
     int max_type = 0;
@@ -3403,6 +3404,10 @@ __global__ void propagate_kernel(DevicePotential pot, const int *centers, const 
 #ifdef MTP_GPU_GRAPH_AOT
 #include "mtp_gpu_aot.h"
 #endif
+#ifdef MTP_GPU_HEAD_AOT
+#include "mtp_gpu_head_aot.h"
+#include "mtp_head_kernels.cuh"
+#endif
 
 // Forward-only composite propagation for inference that does not request
 // forces or virials.  It deliberately avoids allocating or constructing the
@@ -3744,10 +3749,9 @@ __global__ void total_energy_ordered_kernel(int inum, const int *centers, const 
     *total_energy = sum;
 }
 
-// The optimized launch is restricted to 8 neighbor x 16 basic lanes. Each
-// logical warp contains four basic lanes for each neighbor, so only its first
-// eight lanes need to publish partials. All 128 threads execute both shuffles
-// and the barrier, including invalid neighbor lanes at the end of a list.
+// CUDA 8x16 combines four basic lanes for each neighbor. HIP wave64 32x4
+// combines two basic lanes for each neighbor. Tail lanes take part in the
+// shuffles and the barrier with zero partials.
 template <bool WarpReduction>
 __device__ inline void store_force_partials(double *partial, double fx, double fy, double fz)
 {
@@ -3755,6 +3759,15 @@ __device__ inline void store_force_partials(double *partial, double fx, double f
     const int ty = threadIdx.y;
     if constexpr (WarpReduction)
     {
+#if defined(IMRMLP_HIP) && defined(MTP_GPU_FORCE_WAVE64)
+        // In the 32x4 layout each pair of basic rows occupies one wave64.
+        fx += __shfl_down(fx, 32, 64);
+        fy += __shfl_down(fy, 32, 64);
+        fz += __shfl_down(fz, 32, 64);
+        if ((ty & 1) == 0)
+        {
+            const int index = ((ty / 2) * 32 + tx) * 3;
+#else
         fx += shuffle_down_32(fx, 16);
         fy += shuffle_down_32(fy, 16);
         fz += shuffle_down_32(fz, 16);
@@ -3764,11 +3777,13 @@ __device__ inline void store_force_partials(double *partial, double fx, double f
         if ((ty & 3) == 0)
         {
             const int index = ((ty / 4) * 8 + tx) * 3;
+#endif
             partial[index] = fx;
             partial[index + 1] = fy;
             partial[index + 2] = fz;
         }
     }
+
     else
     {
         const int index = (ty * blockDim.x + tx) * 3;
@@ -3777,6 +3792,15 @@ __device__ inline void store_force_partials(double *partial, double fx, double f
         partial[index + 2] = fz;
     }
     __syncthreads();
+}
+
+template <bool WarpReduction> __device__ inline int force_partial_rows(int basic_lanes)
+{
+#if defined(IMRMLP_HIP) && defined(MTP_GPU_FORCE_WAVE64)
+    return WarpReduction ? 2 : basic_lanes;
+#else
+    return WarpReduction ? 4 : basic_lanes;
+#endif
 }
 
 // Read-only AOT parameters can stay in CUDA kernel parameter storage instead
@@ -3919,7 +3943,7 @@ direct_force_kernel(MTP_GPU_AOT_PARAMETER pot, const int *centers, const int *of
             double sx = 0.0;
             double sy = 0.0;
             double sz = 0.0;
-            const int partial_lanes = WarpReduction ? 4 : blane;
+            const int partial_lanes = force_partial_rows<WarpReduction>(blane);
             for (int y = 0; y < partial_lanes; ++y)
             {
                 const int idx = (y * nlane + tx) * 3;
@@ -4169,7 +4193,7 @@ __global__ void center_neighbors_force_kernel(MTP_GPU_AOT_PARAMETER pot, const i
             double sx = 0.0;
             double sy = 0.0;
             double sz = 0.0;
-            const int partial_lanes = WarpReduction ? 4 : blane;
+            const int partial_lanes = force_partial_rows<WarpReduction>(blane);
             for (int y = 0; y < partial_lanes; ++y)
             {
                 const int idx = (y * nlane + tx) * 3;
@@ -6360,6 +6384,7 @@ struct MTPGpuDirect::State
     int folded_reverse_entries = 0;
     bool specialized_reverse_valid = false;
     bool aot_graph_matched = false;
+    bool linearized_li = false;
     bool aot_angular_matched = false;
     bool aot_basic_matched = false;
     bool initialized = false;
@@ -6376,6 +6401,7 @@ struct MTPGpuDirect::State
     size_t configured_radial_atomic_shmem = 0;
     size_t configured_radial_shmem = 0;
     bool topology_valid = false;
+    std::vector<int> lammps_types;
     int topology_inum = 0;
     int topology_ntotal = 0;
     int topology_neighbors = 0;
@@ -6543,6 +6569,7 @@ struct MTPGpuDirect::State
         folded_reverse_entries = 0;
         specialized_reverse_valid = false;
         aot_graph_matched = false;
+        linearized_li = false;
         aot_angular_matched = false;
         aot_basic_matched = false;
         potential_bytes = 0;
@@ -7161,6 +7188,10 @@ bool MTPGpuDirect::initialize(const MTPGpuPotentialView &potential,
         return false;
     }
 
+#ifdef MTP_GPU_HEAD_AOT
+    pot.head_aot_matched = options.specialize_model && HeadAot::matches(potential) &&
+                           pot.alpha_moments_count == HeadAot::stride;
+#endif
     state_->pot = pot;
     state_->precision = options.precision;
     state_->declared_moment_slots = potential.alpha_moments_count;
@@ -7350,6 +7381,30 @@ bool MTPGpuDirect::initialize_from_mlip(const mlip &potential,
     view.alpha_moment_mapping = potential.alpha_moment_mapping;
     view.nu_arr_list = potential.nu_arr_list;
 
+#ifdef MTP_GPU_LINEARIZED_LI
+    if (options.lammps_single_head && options.specialize_model &&
+        (options.precision == MTPGpuPrecision::FP64 ||
+         options.precision == MTPGpuPrecision::Mixed) &&
+        view.model == MTPGpuModel::MTPMLinear && !view.scalar_gather &&
+        view.descriptor_count == 1 && view.descriptor_moment_coeffs &&
+        view.descriptor_species_coeffs && GraphAot::matches(view))
+    {
+        std::vector<double> bias(view.species_count);
+        for (int t = 0; t < view.species_count; ++t)
+            bias[t] = view.species_coeffs[t] + view.descriptor_species_coeffs[t];
+        view.model = MTPGpuModel::Linear;
+        view.species_coeffs = bias.data();
+        view.moment_coeffs = view.descriptor_moment_coeffs;
+        view.model_coeffs = nullptr; // A zero-length native LI array may have a non-null address.
+        view.descriptor_count = 0;
+        view.descriptor_moment_coeffs = nullptr;
+        view.descriptor_species_coeffs = nullptr;
+        if (!initialize(view, options, error))
+            return false;
+        state_->linearized_li = true;
+        return true;
+    }
+#endif
     return initialize(view, options, error);
 }
 
@@ -7382,6 +7437,22 @@ bool MTPGpuDirect::update_coefficients(const double *radial_coeffs, const double
         return false;
     }
     const bool linear = state_->pot.model_type == static_cast<int>(MTPGpuModel::Linear);
+#ifdef MTP_GPU_LINEARIZED_LI
+    std::vector<double> bias;
+    if (state_->linearized_li)
+    {
+        if (!species_coeffs || !descriptor_species_coeffs || !descriptor_moment_coeffs)
+        {
+            set_error(error, "LI update requires species biases and descriptor coefficients");
+            return false;
+        }
+        bias.resize(state_->pot.species_count);
+        for (int t = 0; t < state_->pot.species_count; ++t)
+            bias[t] = species_coeffs[t] + descriptor_species_coeffs[t];
+        species_coeffs = bias.data();
+        moment_coeffs = descriptor_moment_coeffs;
+    }
+#endif
     if (radial_coeffs == nullptr || species_coeffs == nullptr ||
         (linear && moment_coeffs == nullptr) ||
         (!linear && (descriptor_species_coeffs == nullptr || descriptor_moment_coeffs == nullptr ||
@@ -9593,6 +9664,9 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
     std::vector<int> centers, offsets, neighbors;
     State::CallGuard guard{*state_};
     const auto initial_allocations = state_->runtime_stats.buffer_reallocations;
+    const bool cache_lammps_types = !batch && !request.device_input;
+    if (!cache_lammps_types)
+        state_->lammps_types.clear();
     const bool own_moments =
         request.device_moments.values && request.device_moments.values == state_->d_moment_vals;
     state_->inference_moments_valid = false;
@@ -9759,6 +9833,11 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
     // caller gives up reusable views, including energy steps.
     const bool use_aot_graph =
         specialize_reverse && state_->aot_graph_matched && request.discard_terminal_moments;
+    bool head_specialized = false;
+#ifdef MTP_GPU_HEAD_AOT
+    head_specialized = state_->pot.head_aot_matched && !state_->sog && !hvp && need_derivatives &&
+                       HeadAot::eligible(request) && state_->precision == MTPGpuPrecision::FP64;
+#endif
     size_t moment_stride = state_->pot.alpha_moments_count;
     size_t adjoint_stride = moment_stride;
 #ifdef MTP_GPU_GRAPH_AOT
@@ -10008,9 +10087,13 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
         }
         state_->labels_token = {};
     }
+    bool same_lammps_types = cache_lammps_types && !rebuild_topology &&
+                             state_->lammps_types.size() == static_cast<size_t>(request.ntotal);
     for (int i = 0; i < request.ntotal; ++i)
     {
         const int atom_type = request.type[i];
+        if (same_lammps_types && atom_type != state_->lammps_types[i])
+            same_lammps_types = false;
         if (atom_type < 0 || atom_type >= state_->pot.max_type)
         {
             set_error(error, "atom type is outside the species-map range");
@@ -10445,7 +10528,7 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
             const bool reuse_types = batch && batch->topology_includes_types &&
                                      topology_token.valid() &&
                                      topology_token == state_->topology_token;
-            if (!reuse_types)
+            if (!reuse_types && !same_lammps_types)
             {
                 MTP_GPU_CHECK(gpuMemcpy(state_->d_type, request.type, request.ntotal * sizeof(int),
                                         gpuMemcpyHostToDevice));
@@ -11252,8 +11335,52 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
                 {
                     NvtxRange model_forward_seed_range("model_forward_seed");
                     NvtxRange moment_reverse_range("moment_reverse");
+#ifdef MTP_GPU_LINEARIZED_LI
+                    if (state_->linearized_li)
+                    {
+                        auto &stats = state_->runtime_stats;
+                        stats.mtpm_head_type = int(MTPGpuModel::MTPMLinear);
+                        ++stats.mtpm_graph_calls;
+                        if (use_aot_graph)
+                        {
+                            stats.mtpm_classic_li = MTP_GPU_LINEARIZED_LI;
+                            ++stats.mtpm_specialized_calls;
+                        }
+                        if (device_site_energy || device_total_energy)
+                        {
+                            ++stats.mtpm_projection_calls;
+                            ++stats.mtpm_head_calls;
+                        }
+                    }
+#endif
+                    if (state_->pot.model_type != int(MTPGpuModel::Linear))
+                    {
+                        auto &stats = state_->runtime_stats;
+                        stats.mtpm_head_type = state_->pot.model_type;
+                        ++stats.mtpm_graph_calls;
+                        if (!head_specialized ||
+                            state_->pot.model_type != int(MTPGpuModel::MTPMLinear) ||
+                            device_site_energy || device_total_energy)
+                        {
+                            ++stats.mtpm_projection_calls;
+                            ++stats.mtpm_head_calls;
+                        }
+                    }
+#ifdef MTP_GPU_HEAD_AOT
+                    if (head_specialized)
+                    {
+                        HeadAot::launch(state_->pot, chunk_center_ids, state_->d_type,
+                                        state_->d_moment_vals, state_->d_dmom, active_centers,
+                                        device_site_energy, device_total_energy, nullptr, nullptr,
+                                        state_->d_neural_cache);
+                        ++state_->runtime_stats.mtpm_specialized_calls;
+                        state_->runtime_stats.mtpm_fused_calls += HeadAot::fused;
+                        state_->runtime_stats.mtpm_network_calls += HeadAot::network_fused;
+                    }
+                    else
+#endif
 #ifdef MTP_GPU_AOT_MIXED
-                    if (use_aot_graph && fp32_moments)
+                        if (use_aot_graph && fp32_moments)
                     {
                         GraphAot::launch(state_->pot, chunk_center_ids, state_->d_type,
                                          state_->d_moment_vals_mixed, state_->d_dmom,
@@ -11418,8 +11545,11 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
 #endif
                      ) &&
                     request.neighbor_lanes == 8 && request.basic_lanes == 16;
+#elif defined(IMRMLP_HIP) && defined(MTP_GPU_FORCE_WAVE64)
+                const bool use_warp_reduction =
+                    use_aot_graph && !fp32_adjoint && props.warpSize == 64 &&
+                    request.neighbor_lanes == 32 && request.basic_lanes == 4;
 #else
-                // Keep HIP on its existing reduction until separately profiled.
                 constexpr bool use_warp_reduction = false;
 #endif
                 if (pair_pot.aot_angular)
@@ -11663,6 +11793,8 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
         ++state_->runtime_stats.input_reuses;
     state_->topology_token = topology_token;
     state_->input_token = input_token;
+    if (cache_lammps_types && !same_lammps_types && request.ntotal)
+        state_->lammps_types.assign(request.type, request.type + request.ntotal);
     state_->input_has_vectors = request.neighbor_vectors != nullptr;
     guard.success = true;
     // Training loss consumes the resident force buffer. A virial-only call has
@@ -11671,8 +11803,9 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
     state_->forward_site_energy_valid = state_->forward_valid && needs_site_energy_buffer;
     state_->forward_site_virial_valid = state_->forward_valid && need_site_virial;
     state_->inference_moments_valid = !hvp && !prune_terminal_moments && !use_aot_graph &&
-                                      request.inference_only &&
-                                      (state_->precision == MTPGpuPrecision::FP64 || use_reduced) &&
+                                      request.inference_only && !head_specialized &&
+                                      (state_->precision == MTPGpuPrecision::FP64 ||
+                                       (use_reduced && state_->reduced->complete)) &&
                                       chunk_centers == request.inum && request.inum > 0;
     state_->forward_inum = request.inum;
     state_->forward_ntotal = request.ntotal;

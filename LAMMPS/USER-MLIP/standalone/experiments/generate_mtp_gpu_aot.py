@@ -15,14 +15,11 @@ import json
 import re
 from pathlib import Path
 
-from generate_mtp_basic import basic_indices, integer_field
-from reorder_mtp_graph import graph_arrays
-
 
 def test_fixture():
     rules = [(0, 1, 1, 3)] * 33 + [(0, 0, 2, 4)]
     rules += [(3, 4, -1, 7)] * 513 + [(7, 7, 1, 9)]
-    return 3, 10, rules, [0, 3, 3, 7, 9, 2, 2]
+    return 3, 10, rules, [0, 3, 3, 7, 9, 2, 2, 9]
 
 
 def schedule(basic, moments, rules, mapping):
@@ -402,6 +399,17 @@ def normalize_reverse_levels(
     return {key: result[key] for key in sorted(result, key=int)}
 
 
+def normalize_reverse_split_levels(levels):
+    if (
+        not isinstance(levels, (tuple, list))
+        or not levels
+        or any(type(i) is not int or i not in (2, 3) for i in levels)
+        or len(set(levels)) != len(levels)
+    ):
+        raise ValueError("Expected distinct reverse split levels from 2 and 3")
+    return sorted(levels)
+
+
 def generate(
     basic,
     moments,
@@ -427,7 +435,15 @@ def generate(
     parameter_mode="value",
     reverse_reuse_level=0,
     force_radial_transpose=False,
+    reverse_adjoint_cache=0,
+    force_wave64=False,
+    fuse_terminal_energy=False,
+    reverse_split_row_terms=0,
+    reverse_split_levels=(2, 3),
+    compact_fused_fp64=False,
 ):
+    if compact_fused_fp64 and not fuse_terminal_energy:
+        raise ValueError("Compact fused FP64 workspace requires terminal energy fusion")
     if parameter_mode not in ("value", "const", "grid-constant"):
         raise ValueError("Invalid parameter mode")
     if parameter_mode != "value" and basic_radial == "shared":
@@ -454,6 +470,11 @@ def generate(
         raise ValueError("Invalid reverse reuse level")
     if type(force_radial_transpose) is not bool:
         raise ValueError("force_radial_transpose must be boolean")
+    if type(reverse_split_row_terms) is not int or reverse_split_row_terms < 0:
+        raise ValueError("Reverse row split threshold must be a nonnegative integer")
+    reverse_split_levels = normalize_reverse_split_levels(reverse_split_levels)
+    if type(reverse_adjoint_cache) is not int or reverse_adjoint_cache not in (0, 2, 4):
+        raise ValueError("Level 2 adjoint cache must be 0, 2 or 4")
     default_reverse = {
         "tile_terms": limit,
         "threads": threads,
@@ -483,7 +504,6 @@ def generate(
         for destination, _ in rows:
             first_reverse[destination] = level
     energy_tile_size = max(32, (len(mapping) + active - 1) // active)
-    energy_tiles = (len(mapping) + energy_tile_size - 1) // energy_tile_size
     # Retain operands first. Terminal forward values are dead after energy;
     # their storage is then reused by reverse adjoints. Only basic pair data and
     # energy partials need a separate buffer, with disjoint ranges through finish.
@@ -491,13 +511,33 @@ def generate(
     moment_order = sorted(adjoint_map) + sorted(set(range(active)) - set(adjoint_map))
     moment_map = {old: new for new, old in enumerate(moment_order)}
     moment_workspace = max(active, 2 * adjoint_count)
-    adjoint_workspace = basic + energy_tiles
     # Each center reserves an even number of float operands, so double adjoints
     # stay aligned for odd chunk sizes too. Terminal values die before seed/reverse.
     mixed_adjoint_offset = (adjoint_count + 1) // 2 * 2
     mixed_moment_workspace = (
         max(active, mixed_adjoint_offset + 2 * adjoint_count) if mixed_overlay else active
     )
+    # Forward tiles write one double per center into retired terminal storage.
+    # The energy kernel consumes it before seed/reverse can overwrite it.
+    fused_tiles = {}
+    if fuse_terminal_energy:
+        for level, rows in enumerate(forward, 1):
+            for tile, block in enumerate(tiles(rows, limit)):
+                if any(dst not in used and seeds[dst] for dst, _ in block):
+                    fused_tiles[level, tile] = len(fused_tiles)
+        if (
+            mixed_adjoint_offset + 2 * len(fused_tiles) > mixed_moment_workspace
+            or adjoint_count + len(fused_tiles) > moment_workspace
+        ):
+            fused_tiles.clear()
+    if compact_fused_fp64 and fused_tiles:
+        # Fused tiles store only retained moments. The next range holds tile
+        # partials through energy reduction, then holds the reverse adjoints.
+        moment_workspace = adjoint_count + max(adjoint_count, len(fused_tiles))
+    retained = [i for i, old in enumerate(mapping) if remap[old] in adjoint_map]
+    energy_entries = len(retained) + len(fused_tiles) if fused_tiles else len(mapping)
+    energy_tiles = (energy_entries + energy_tile_size - 1) // energy_tile_size
+    adjoint_workspace = basic + energy_tiles
     mixed_adjoint_workspace = (
         adjoint_workspace if mixed_overlay else adjoint_count + adjoint_workspace
     )
@@ -523,6 +563,7 @@ def generate(
             ]
         ),
         *(["#define MTP_GPU_FORCE_RADIAL_TRANSPOSE 1"] if force_radial_transpose else []),
+        *(["#define MTP_GPU_FORCE_WAVE64 1"] if force_wave64 else []),
         "namespace GraphAot {",
         f"constexpr bool radial_shape_supported = {str(radial_supported).lower()};",
         f"constexpr int radial_size = {radial_size if radial_supported else 1};",
@@ -537,6 +578,15 @@ def generate(
         "__device__ const int scalar_moments[] = {"
         + ",".join(str(moment_map[remap[m]]) for m in mapping or [0])
         + "};",
+        *(
+            [
+                "__device__ const int retained_scalars[] = {"
+                + ",".join(map(str, retained or [0]))
+                + "};"
+            ]
+            if fused_tiles
+            else []
+        ),
         "inline bool matches(const MTPGpuPotentialView &view) {",
         f"  if (view.alpha_index_basic_count != {basic} || view.alpha_moments_count != {moments} ||",
         f"      view.alpha_index_times_count != {len(rules)} || view.alpha_scalar_moments != {len(mapping)}) return false;",
@@ -566,17 +616,21 @@ def generate(
             "#endif",
         ]
 
-    def reverse_sum(entries, policy, initial="0.0", shared_operands=()):
+    def reverse_sum(entries, policy, initial="0.0", shared_operands=(), shared_adjoints=()):
         accumulators = min(policy["accumulators"], len(entries))
         result = [
             f"    double sum{i} = {initial if i == 0 else '0.0'};" for i in range(accumulators)
         ]
         for index, (source, other, coefficient, pos) in enumerate(entries):
-            weight = (
-                f"w[{pos}].weight"
-                if source not in used
-                else f"(a[{adjoint_map[source]} * n] * {coefficient}.0)"
-            )
+            if source in used:
+                adjoint = (
+                    f"adj_{source}"
+                    if source in shared_adjoints
+                    else f"a[{adjoint_map[source]} * n]"
+                )
+                weight = f"({adjoint} * {coefficient}.0)"
+            else:
+                weight = f"w[{pos}].weight"
             operand = (
                 f"cached_{other}" if other in shared_operands else f"m[{moment_map[other]} * n]"
             )
@@ -586,9 +640,11 @@ def generate(
         )
         return result
 
+    reverse_kernels = {}
     counts = {}
     reverse_helpers = 0
     reused_operand_count = 0
+    reused_adjoint_count = 0
     for direction, levels in (("forward", forward), ("reverse", reverse)):
         counts[direction] = []
         for level, rows in enumerate(levels, 1):
@@ -597,7 +653,23 @@ def generate(
             if direction == "reverse" and reverse_row_order == "length":
                 # Reorder independent destinations only; never reorder terms.
                 rows = sorted(rows, key=lambda row: (len(row[1]), row[0]))
-            blocks = tiles(rows, policy["tile_terms"])
+            split = (
+                direction == "reverse" and level in reverse_split_levels and reverse_split_row_terms
+            )
+            partitions = [("", rows)]
+            if split:
+                short = [row for row in rows if len(row[1]) <= reverse_split_row_terms]
+                long = [row for row in rows if len(row[1]) > reverse_split_row_terms]
+                if short and long:
+                    partitions = [("_short", short), ("_long", long)]
+            blocks = []
+            kernels = []
+            for suffix, partition in partitions:
+                group = tiles(partition, policy["tile_terms"])
+                kernels.append((f"{direction}_level_{level}{suffix}", len(blocks), len(group)))
+                blocks.extend(group)
+            if direction == "reverse":
+                reverse_kernels[level] = kernels
             counts[direction].append(len(blocks))
             for tile, block in enumerate(blocks):
                 name = f"{direction}_{level}_{tile}"
@@ -625,24 +697,44 @@ def generate(
                     f"template <typename MomentReal> __device__ __noinline__ void {name}(MomentReal *m, double *a, const SpecializedReverseTerm *w, const double *c, size_t n, bool prune) {{"
                 ]
                 shared_operands = ()
+                shared_adjoints = ()
+                fused_slot = fused_tiles.get((level, tile)) if direction == "forward" else None
+                if fused_slot is not None:
+                    lines.append("  double tile_energy = 0.0;")
                 for row_index, (destination, entries) in enumerate(block):
-                    reuse_pair = direction == "reverse" and level == reverse_reuse_level
+                    reuse_pair = direction == "reverse" and (
+                        level == reverse_reuse_level or (level == 2 and reverse_adjoint_cache)
+                    )
                     if reuse_pair and row_index % 2 == 0:
                         lines.append("  {")
                         shared_operands = ()
+                        shared_adjoints = ()
                         if row_index + 1 < len(block):
                             next_dest, next_entries = block[row_index + 1]
                             if destination not in helpers and next_dest not in helpers:
                                 # Only live forward operands are shared. Adjoint writes cannot
                                 # overwrite them, even with the mixed workspace overlay.
                                 common = {e[1] for e in entries} & {e[1] for e in next_entries}
-                                shared_operands = sorted(common)[:4]
+                                if level == reverse_reuse_level:
+                                    shared_operands = sorted(common)[:4]
+                                if level == 2 and reverse_adjoint_cache:
+                                    sources = {e[0] for e in entries} & {e[0] for e in next_entries}
+                                    shared_adjoints = sorted(
+                                        (sources & used) - {destination, next_dest}
+                                    )[:reverse_adjoint_cache]
+                                    for src in shared_adjoints:
+                                        lines.append(
+                                            f"  const double adj_{src} = a[{adjoint_map[src]} * n];"
+                                        )
+                                    reused_adjoint_count += len(shared_adjoints)
                                 for other in shared_operands:
                                     lines.append(
                                         f"  const MomentReal cached_{other} = m[{moment_map[other]} * n];"
                                     )
                                 reused_operand_count += len(shared_operands)
                     terminal = direction == "forward" and destination not in used
+                    if terminal and fused_tiles and not seeds[destination]:
+                        continue
                     lines.append("  if (!prune) {" if terminal else "  {")
                     if direction == "forward":
                         lines.append("    double sum = 0.0;")
@@ -650,7 +742,15 @@ def generate(
                             lines.append(
                                 f"    sum += {coefficient}.0 * m[{moment_map[left]} * n] * m[{moment_map[right]} * n];"
                             )
-                        lines.append(f"    m[{moment_map[destination]} * n] = sum;")
+                        if terminal and fused_tiles:
+                            lines.append(
+                                "    const MomentReal rounded = static_cast<MomentReal>(sum);"
+                            )
+                            lines.extend(
+                                f"    tile_energy += c[{s}] * rounded;" for s in seeds[destination]
+                            )
+                        else:
+                            lines.append(f"    m[{moment_map[destination]} * n] = sum;")
                     else:
                         if destination in helpers:
                             lines.append("    double sum = 0.0;")
@@ -660,7 +760,12 @@ def generate(
                             )
                         else:
                             lines.extend(
-                                reverse_sum(entries, policy, shared_operands=shared_operands)
+                                reverse_sum(
+                                    entries,
+                                    policy,
+                                    shared_operands=shared_operands,
+                                    shared_adjoints=shared_adjoints,
+                                )
                             )
                         slot = adjoint_map[destination]
                         if level == first_reverse[destination]:
@@ -674,19 +779,22 @@ def generate(
                     lines.append("  }")
                     if reuse_pair and (row_index % 2 or row_index + 1 == len(block)):
                         lines.append("  }")
+                if fused_slot is not None:
+                    lines.append(f"  if (!prune) a[{fused_slot} * n] = tile_energy;")
                 lines.append("}")
-            lines += [
-                f"template <typename MomentReal> __global__ void {direction}_level_{level}(MomentReal *m, double *a, const SpecializedReverseTerm *w, const double *c, int n, bool prune) {{",
-                "  const int center = blockIdx.x * blockDim.x + threadIdx.x;",
-                "  if (center >= n) return;",
-                "  switch (blockIdx.y) {",
-                *[
-                    f"    case {tile}: {direction}_{level}_{tile}(m + center, a + center, w, c, n, prune); break;"
-                    for tile in range(len(blocks))
-                ],
-                "  }",
-                "}",
-            ]
+            for kernel, first, count in kernels:
+                lines += [
+                    f"template <typename MomentReal> __global__ void {kernel}(MomentReal *m, double *a, const SpecializedReverseTerm *w, const double *c, int n, bool prune) {{",
+                    "  const int center = blockIdx.x * blockDim.x + threadIdx.x;",
+                    "  if (center >= n) return;",
+                    "  switch (blockIdx.y) {",
+                    *[
+                        f"    case {tile}: {direction}_{level}_{first + tile}(m + center, a + center, w, c, n, prune); break;"
+                        for tile in range(count)
+                    ],
+                    "  }",
+                    "}",
+                ]
     # Basic moments not used by any product have no reverse row. Their direct
     # scalar coefficient still contributes a force, including duplicate mappings.
     seed_tiles = tiles([(m, seeds[m]) for m in range(basic) if m not in used], limit)
@@ -725,8 +833,23 @@ def generate(
         "  if (center >= n) return;",
         "  double energy = 0.0;",
         f"  const int begin = blockIdx.y * {energy_tile_size};",
-        f"  for (int s = begin; s < begin + {energy_tile_size} && s < pot.alpha_scalar_moments; ++s)",
-        "    energy += pot.moment_coeffs[s] * m[size_t(scalar_moments[s]) * n + center];",
+        *(
+            [
+                f"  const size_t offset = std::is_same_v<MomentReal, float> ? {mixed_adjoint_offset} : {adjoint_count};",
+                "  const double *terminal = reinterpret_cast<const double *>(m + offset * n);",
+                f"  for (int i = begin; i < begin + {energy_tile_size} && i < {energy_entries}; ++i) {{",
+                f"    if (i < {len(retained)}) {{",
+                "      const int s = retained_scalars[i];",
+                "      energy += pot.moment_coeffs[s] * m[size_t(scalar_moments[s]) * n + center];",
+                f"    }} else energy += terminal[size_t(i - {len(retained)}) * n + center];",
+                "  }",
+            ]
+            if fused_tiles
+            else [
+                f"  for (int s = begin; s < begin + {energy_tile_size} && s < pot.alpha_scalar_moments; ++s)",
+                "    energy += pot.moment_coeffs[s] * m[size_t(scalar_moments[s]) * n + center];",
+            ]
+        ),
         "  partials[size_t(blockIdx.y) * n + center] = energy;",
         "}",
         "__global__ void finish(DevicePotential pot, const int *centers, const int *type, const double *a, double *output, const double *partials, int n, double *sites, double *total) {",
@@ -755,12 +878,19 @@ def generate(
         ),
         "  double *partials = scratch + size_t(basic_count) * n;",
     ]
+    forward_output = "a"
+    if fused_tiles:
+        lines.append(
+            f"  const size_t offset = std::is_same_v<MomentReal, float> ? {mixed_adjoint_offset} : {adjoint_count};"
+        )
+        lines.append("  double *terminal = reinterpret_cast<double *>(m + offset * n);")
+        forward_output = "terminal"
     for level, rows in enumerate(forward, 1):
         if rows:
             if not any(destination in used for destination, _ in rows):
                 lines.append("  if (!prune)")
             lines.append(
-                f"  forward_level_{level}<<<dim3((n + {threads - 1}) / {threads}, {counts['forward'][level - 1]}), {threads}>>>(m, a, pot.specialized_reverse_entries, pot.moment_coeffs, n, prune);"
+                f"  forward_level_{level}<<<dim3((n + {threads - 1}) / {threads}, {counts['forward'][level - 1]}), {threads}>>>(m, {forward_output}, pot.specialized_reverse_entries, pot.moment_coeffs, n, prune);"
             )
     if energy_tiles:
         lines += [
@@ -774,9 +904,10 @@ def generate(
     for level in range(len(reverse), 0, -1):
         if reverse[level - 1]:
             rt = reverse_policies[level]["threads"]
-            lines.append(
-                f"  reverse_level_{level}<<<dim3((n + {rt - 1}) / {rt}, {counts['reverse'][level - 1]}), {rt}>>>(m, a, pot.specialized_reverse_entries, pot.moment_coeffs, n, prune);"
-            )
+            for kernel, _, count in reverse_kernels[level]:
+                lines.append(
+                    f"  {kernel}<<<dim3((n + {rt - 1}) / {rt}, {count}), {rt}>>>(m, a, pot.specialized_reverse_entries, pot.moment_coeffs, n, prune);"
+                )
     lines += [
         "  finish<<<(size_t(n) * basic_count + 255) / 256, 256>>>(pot, centers, type, a, scratch, partials, n, sites, total);",
         "}",
@@ -819,6 +950,11 @@ def generate(
         "parameter_mode": parameter_mode,
         "reverse_reuse_level": reverse_reuse_level,
         "reused_operand_count": reused_operand_count,
+        "reverse_adjoint_cache": reverse_adjoint_cache,
+        "reused_adjoint_count": reused_adjoint_count,
+        "force_wave64": force_wave64,
+        "fused_terminal_tiles": len(fused_tiles),
+        "fused_scalar_entries": len(mapping) - len(retained) if fused_tiles else 0,
         "force_radial_transpose": force_radial_transpose,
         "basic_warps": basic_warps,
         "basic_balance": basic_balance,
@@ -834,6 +970,17 @@ def generate(
         "seed_tiles": len(seed_tiles),
         "energy_tiles": energy_tiles,
     }
+    if compact_fused_fp64:
+        report["compact_fused_fp64"] = bool(fused_tiles)
+    if reverse_split_row_terms:
+        report["reverse_split_row_terms"] = reverse_split_row_terms
+        report["reverse_split_levels"] = reverse_split_levels
+        report["reverse_split_tiles"] = {
+            name: count
+            for kernels in reverse_kernels.values()
+            if len(kernels) > 1
+            for name, _, count in kernels
+        }
     return "\n".join(lines), report
 
 
@@ -842,6 +989,11 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--model", type=Path)
     source.add_argument("--test-fixture", action="store_true")
+    parser.add_argument("--model-probe", type=Path, help="Standalone deployment inspector")
+    parser.add_argument(
+        "--head-strategy",
+        choices=("materialized", "fused", "network_fused", "li_aot", "li_fused", "li_compact"),
+    )
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--tile-terms", type=int, default=256)
     parser.add_argument("--threads", type=int, choices=(64, 128, 256), default=128)
@@ -854,7 +1006,24 @@ def main():
         "--parameter-mode", choices=("value", "const", "grid-constant"), default="value"
     )
     parser.add_argument("--reverse-reuse-level", type=int, default=0)
+    parser.add_argument(
+        "--reverse-split-row-terms",
+        type=int,
+        default=0,
+        help="Split reverse levels 2 and 3 into kernels for short and long rows (0 disables)",
+    )
+    parser.add_argument(
+        "--reverse-split-levels", type=int, nargs="+", choices=(2, 3), default=(2, 3)
+    )
     parser.add_argument("--force-radial-transpose", action="store_true")
+    parser.add_argument("--reverse-adjoint-cache", type=int, choices=(0, 2, 4), default=0)
+    parser.add_argument("--force-wave64", action="store_true")
+    parser.add_argument("--fuse-terminal-energy", action="store_true")
+    parser.add_argument(
+        "--compact-fused-fp64",
+        action="store_true",
+        help="Size the FP64 fused workspace for live operands and the larger of tile partials or adjoints",
+    )
     parser.add_argument("--basic-warps", type=int, choices=(2, 4, 8), default=4)
     parser.add_argument("--basic-balance", action="store_true")
     parser.add_argument("--angular-grouped", action="store_true")
@@ -874,13 +1043,21 @@ def main():
         angular_rows = [(0, 1, 1, 0), (1, 1, 1, 0), (0, 0, 0, 2)]
     else:
         data = args.model.read_bytes()
-        model_text = data.decode("latin-1")
-        graph = graph_arrays(model_text)[:4]
-        angular_rows = basic_indices(model_text)
-        radial_shape = (
-            integer_field(model_text, "radial_basis_size"),
-            integer_field(model_text, "radial_funcs_count"),
-        )
+        from mtp_gpu_head import generate_head, graph_of, inspect_gpu_model
+
+        info = inspect_gpu_model(args.model, args.model_probe)
+        if info["head"] != "linear":
+            code, report = generate_head(info, args.head_strategy or "materialized")
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(code)
+            args.output.with_suffix(".json").write_text(json.dumps(report, indent=2) + "\n")
+            print(json.dumps(report))
+            return
+        if args.head_strategy:
+            parser.error("--head-strategy requires an MTP-M model")
+        graph = graph_of(info)
+        angular_rows = info["basic_indices"]
+        radial_shape = (info["radial_size"], info["radial_channels"])
     code, report = generate(
         *graph,
         hashlib.sha256(data).hexdigest(),
@@ -903,6 +1080,12 @@ def main():
         args.parameter_mode,
         args.reverse_reuse_level,
         args.force_radial_transpose,
+        args.reverse_adjoint_cache,
+        args.force_wave64,
+        args.fuse_terminal_energy,
+        args.reverse_split_row_terms,
+        args.reverse_split_levels,
+        args.compact_fused_fp64,
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(code)

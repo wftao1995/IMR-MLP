@@ -14,6 +14,11 @@ Adapter::Adapter(LAMMPS_NS::LAMMPS *lmp, const std::string &bytes) : Adapter(lmp
 
 Adapter::Adapter(LAMMPS_NS::LAMMPS *lmp, Model &&model) : lmp_(lmp), model_(std::move(model))
 {
+    int ranks = 1;
+    MPI_Comm_size(lmp_->world, &ranks);
+    if (ranks == 1)
+        return;
+
     calls_.sum = [this](double *v, std::size_t n)
     {
         for (std::size_t start = 0; start < n;)

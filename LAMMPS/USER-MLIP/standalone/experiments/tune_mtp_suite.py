@@ -29,7 +29,7 @@ from mtp_model_inspect import (
     model_candidates,
     rss_limit,
 )
-from run_mtp_ablation import allocated_cores
+from run_mtp_ablation import MODE_HELP, allocated_cores, performance_mode, scheduled_energy_requests
 from tune_mtp_cpu import (
     FIELDS,
     build_identity,
@@ -160,6 +160,7 @@ def build(spec, out, jobs, cache, model_jobs=1):
         "configs": configs,
         "build_identity_sha256": sha256(out / "build-environment.json"),
         "max_rss_growth": rss_limit(spec),
+        "terminal_energy": spec.get("terminal_energy", "on"),
         "model_info": models,
         "model_probe_sha256": sha256(probe),
         "model_probe_cache": probe_cache,
@@ -214,6 +215,7 @@ def build(spec, out, jobs, cache, model_jobs=1):
             "width": 0,
             "basic": "generic",
             "v512": False,
+            "fold_terminal_energy": False,
         }
         build_plugins(
             args,
@@ -275,7 +277,7 @@ def rank_rows(report, case, mixed_limits=None):
         elif row.get("force_probe") != "no-energy-compute-v1":
             reason = "force-only numerical probe is absent"
         elif (
-            report["args"].get("mode") == "force"
+            report["args"].get("mode") in ("force", "energy-0")
             and row.get("force_timing_flags") != "eflag0-vflag0-v1"
         ):
             reason = "force-only timing flags are not verified"
@@ -319,6 +321,7 @@ def rank_rows(report, case, mixed_limits=None):
                 ),
                 "median_rank_rss_MiB": statistics.median(s["peak_rss_median_MiB"] for s in samples),
                 "comparison_role": config.get("comparison_role", "candidate"),
+                "terminal_energy": row.get("terminal_energy"),
                 "errors": row["errors"],
                 "force_errors": row["force_errors"],
             }
@@ -465,16 +468,23 @@ def timing_quality(report, selections, spread_threshold=2.0):
 
 
 def suite_report(summary):
+    workload = f"Measured workload `{summary.get('mode', 'standard')}`."
+    if summary.get("scheduled_energy_requests") is not None:
+        workload += (
+            f" The sampler requests PE on {summary['scheduled_energy_requests']}"
+            f" of the {summary['steps']} timed NVE steps."
+        )
     lines = [
         "# MTP CPU suite screening",
         "",
+        workload,
         "Fresh measurements of this portfolio only. Independent confirmation is required for adoption.",
         "Mixed precision without explicit error limits is measured, not recommended for production.",
         f"Frozen RSS growth gate: {rss_limit(summary):.1%}; whole-step gain gate: 3%.",
         "",
         "Timing warnings retain all samples and do not alter the frozen confirmation matrix.",
-        "| Ranks | Case | Precision | Fastest measured | ms/step | RSS MiB/rank | Confirmation finalist | Timing quality |",
-        "|---|---|---|---|---:|---:|---|---|",
+        "| Ranks | Case | Precision | Fastest measured | Terminal fold (energy snapshot) | ms/step | RSS MiB/rank | Confirmation finalist | Timing quality |",
+        "|---|---|---|---|---|---:|---:|---|---|",
     ]
     for ranks, result in summary["selections"].items():
         for case, selection in result.get("cases", {}).items():
@@ -492,7 +502,7 @@ def suite_report(summary):
                     .get("status", "not assessed")
                 )
                 lines.append(
-                    f"| {ranks} | {case} | {row['precision']} | {name} | {1000 * row['median_seconds_per_step']:.6f} | {row['median_rank_rss_MiB']:.3f} | {selection.get(key + '_finalist') or '—'} | {quality} |"
+                    f"| {ranks} | {case} | {row['precision']} | {name} | {row.get('terminal_energy') or '—'} | {1000 * row['median_seconds_per_step']:.6f} | {row['median_rank_rss_MiB']:.3f} | {selection.get(key + '_finalist') or '—'} | {quality} |"
                 )
     lines += [
         "",
@@ -526,6 +536,8 @@ def screen(
         "selections": {},
         "status": "running",
         "mode": mode,
+        "steps": steps,
+        "scheduled_energy_requests": scheduled_energy_requests(mode, warmup, steps),
         "max_rss_growth": rss_limit(source),
     }
     for n in ranks:
@@ -567,6 +579,7 @@ def screen(
         else:
             report = json.loads(result_path.read_text())
             selections, confirmation = shortlist(report, mixed_limits)
+            confirmation["screen_mode"] = mode
             write_json(out / f"confirmation-r{n}.json", confirmation)
             summary["selections"][str(n)] = {
                 "cases": selections,
@@ -610,9 +623,7 @@ def main():
     p.add_argument("--warmup", type=positive_int, default=200)
     p.add_argument("--scratch-root", type=Path)
     p.add_argument("--repeats", type=positive_int, default=3)
-    p.add_argument(
-        "--mode", choices=("standard", "md", "force", "energy", "rebuild"), default="standard"
-    )
+    p.add_argument("--mode", type=performance_mode, default="standard", help=MODE_HELP)
     p.add_argument(
         "--mixed-limits",
         type=Path,

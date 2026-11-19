@@ -14,6 +14,7 @@ from mtp_tuner_candidates import latest_candidates
 
 HERE = Path(__file__).resolve().parent
 NONLINEAR = {"q2", "fs", "n1", "n2"}
+TERMINAL_ENERGY_POLICIES = ("on", "off", "compare")
 
 
 def rss_limit(matrix):
@@ -162,6 +163,32 @@ def mapping_indices(mapping, info):
     return result
 
 
+def terminal_energy_candidates(configs, head, policy):
+    if policy is not None and policy not in TERMINAL_ENERGY_POLICIES:
+        raise ValueError("terminal_energy must be on, off or compare")
+    result = []
+    for c in configs:
+        eligible = head == "linear" and c["precision"] == "fp64" and not c.get("forward_graph_fp32")
+        enabled = c.get("fold_terminal_energy", eligible)
+        if type(enabled) is not bool or (enabled and not eligible):
+            raise ValueError("fold_terminal_energy requires a boolean and a classic FP64 MTP")
+        if policy == "compare" and eligible:
+            result.append(dict(c, fold_terminal_energy=False, comparison_role="baseline"))
+            result.append(
+                dict(
+                    c,
+                    name=c["name"] + "_fold_on",
+                    fold_terminal_energy=True,
+                    comparison_role="candidate",
+                )
+            )
+        else:
+            if policy is not None:
+                enabled = eligible and policy == "on"
+            result.append(dict(c, fold_terminal_energy=enabled))
+    return result
+
+
 def model_candidates(info, spec):
     nonlinear = info["head"] in NONLINEAR
     explicit = spec.get("variants") is not None
@@ -189,7 +216,7 @@ def model_candidates(info, spec):
                 "explicit variants cannot override model capability: "
                 + "; ".join(info["fallback_reasons"])
             )
-        return [generic]
+        return terminal_energy_candidates([generic], info["head"], spec.get("terminal_energy"))
     spec = copy.deepcopy(spec)
     if spec.get("portfolio", "full") not in ("full", "compact", "fp64-reverse"):
         raise ValueError("portfolio must be full, compact or fp64-reverse")
@@ -267,4 +294,4 @@ def model_candidates(info, spec):
     # samples are optional when selecting among existing optimized variants.
     if spec.get("include_generic", nonlinear and spec.get("portfolio", "full") == "full"):
         planned.insert(0, generic)
-    return planned
+    return terminal_energy_candidates(planned, info["head"], spec.get("terminal_energy"))

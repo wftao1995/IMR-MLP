@@ -471,13 +471,20 @@ Use `experiments/mtp_cpu.py` to inspect text MTP or GPM models and tune compatib
 CPU kernels against a baseline. See the [CPU tuning commands](experiments/CPU_ENTRY_zh.md)
 and [search-space guide](experiments/CPU_TUNER_zh.md).
 
+Classic linear FP64 MTP folds terminal moments on energy steps in `mlip/opt`
+and `mlip/opt/omp`. Force-only and virial-only steps keep their existing kernels.
+Use `-DMTP_FOLD_TERMINAL_ENERGY=OFF` to build an unfolded reference or
+`mtp_cpu.py tune --terminal-energy paired` to compare both builds.
+
 ## GPU AOT strategy tuning
 
-Use `experiments/mtp_gpu.py` for GPU tooling, with `tune`, `generate`, or
-`compare` followed by the subcommand's options. Each subcommand forwards
-arguments and the exit code to its corresponding script.
+Use `experiments/mtp_gpu.py inspect --model MODEL --output NEW_DIRECTORY` to see
+available strategies without an accelerator. `build` compiles candidates, and
+`tune` checks accuracy and confirms timings. Use `generate` to produce an AOT
+header and `compare` to check two existing plugins. Classic MTP and supported
+single-head MTP-M models can be tuned in FP64 or mixed precision on CUDA and HIP.
 
-`experiments/tune_mtp_gpu.py` builds and scans model-specific CUDA/HIP FP64 strategies,
+For classic FP64 MTP, `experiments/tune_mtp_gpu.py` builds and scans model-specific CUDA/HIP strategies,
 gates each candidate on full-energy and mixed-frequency E/F/virial comparisons,
 then alternates timings against a fixed current plugin. The default scan has
 16 CUDA or 14 HIP candidates, including basic-moment specialization and reverse

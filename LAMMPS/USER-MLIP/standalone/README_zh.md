@@ -269,12 +269,18 @@ CUDA/HIP 下 `-DMTP_BUILD_GPU_TESTS=ON` 配合单独安装 Catch2 3 构建 test_
 用 `experiments/mtp_cpu.py` 检查文本 MTP 或 GPM 模型，并针对基线调优兼容的 CPU
 内核。命令见 [CPU 调优命令](experiments/CPU_ENTRY_zh.md)，搜索空间见[调优空间指南](experiments/CPU_TUNER_zh.md)。
 
+`mlip/opt` 和 `mlip/opt/omp` 默认在经典线性 FP64 MTP 的能量步折叠终端矩。仅计算力或
+virial 时仍使用原有计算路径。构建时可用 `-DMTP_FOLD_TERMINAL_ENERGY=OFF` 关闭，也可用
+`mtp_cpu.py` 子命令的 `--terminal-energy paired` 成对比较。
+
 ## GPU AOT 自动调参
 
-统一入口为 `experiments/mtp_gpu.py`，支持 `tune`、`generate` 和 `compare`。
-各子命令将参数和退出码传给对应脚本。
+用 `experiments/mtp_gpu.py inspect --model MODEL --output NEW_DIRECTORY` 查看可用策略，
+这一步无需 GPU。`build` 编译候选插件，`tune` 验证精度并复测耗时，`generate` 生成 AOT
+头文件，`compare` 比较已有插件。经典 MTP 和受支持的单头 MTP-M 模型可在 CUDA/HIP 上调优
+FP64 或混合精度。
 
-`experiments/tune_mtp_gpu.py` 自动生成/编译 CUDA/HIP FP64 候选，先检查完整能量和混合频率
+对经典 FP64 MTP，`experiments/tune_mtp_gpu.py` 自动生成并编译 CUDA/HIP 候选，先检查完整能量和混合频率
 E/F/virial，再与固定当前插件交替计时。默认扫描角向分组、warp 归约和线程布局的
 策略，以及基本矩特化、径向基复用和反向归约：CUDA 16 组、HIP 14 组。
 也支持 JSON 扫描图 tile 大小、图线程数和径向策略。胜者单独复测，不自动

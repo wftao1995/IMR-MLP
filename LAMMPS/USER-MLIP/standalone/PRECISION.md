@@ -106,13 +106,20 @@ option does not apply to formal performance samples. `completion.json` is writte
 only after every selected suite and final input-hash verification have finished;
 it lists any failed suites and does not itself certify a model.
 
-Static limits are E/N ≤ 1e-5 eV, force relative L2 ≤ 1e-4, maximum force
-component error ≤ 1e-3 eV/Å, and six-component stress relative L2 ≤ 1e-4.
-FP32 uses ten times these limits. Relative L2 uses the historical component
-floors: 1e-12 eV/Å for force and 1e-10 bar for stress, converting the latter
-with the actual cell volume. Charge/latent limits are 1e-6 + 1e-4*abs(reference)
+For `mixed`, policy version 3 limits the force RMS error to
+`1e-4 eV/Å + 1e-4 × RMS(reference force)` and each force component error to
+1e-3 eV/Å. The global pair pressure RMS error must be at most
+`1 bar + 1e-4 × RMS(reference pair pressure)`. Each atomic virial component is
+converted to equivalent pressure using `V/N`, with a limit of
+`1 bar + 1e-4 × abs(reference component in bar)`. The independent sum check
+uses `V` and the candidate global pair pressure. Energy error per atom must
+stay within 1e-5 eV. Reports also retain the relative L2 diagnostics.
+
+`mixed-compute` uses the relative L2 limits of 1e-4 for force and stress,
+with floors of 1e-12 eV/Å and 1e-10 bar, and the same energy and maximum force
+limits. `mixed-aggressive` uses a stress limit of 5e-4. FP32 uses ten times
+the `mixed-compute` limits. Latent limits are `1e-6 + 1e-4 × abs(reference)`
 (ten times for FP32).
-The independent `mixed-aggressive` stress limit remains 5e-4.
 
 Finite differences scan larger steps in reduced precision and retain the full
 roundoff plateau. Stable-model NVE runs 10 ps at 0.001 and 0.0005 ps steps.

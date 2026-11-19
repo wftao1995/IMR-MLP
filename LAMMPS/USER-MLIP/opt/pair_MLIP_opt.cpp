@@ -765,7 +765,7 @@ void PairMLIPOPT::load_classic(const MLIPCore::mlip &model)
     if (model.site_model == MLIPCore::mlip::MODEL_MTPM_LI)
         for (int s = 0; s < species_count; ++s)
             specie_coeffs[s] += model.descriptor_species_coeffs[s];
-    prepare_classic();
+    prepare_classic(model.site_model == MLIPCore::mlip::MODEL_LINEAR);
 }
 
 // Keep optional memory accounting out of the batch executor: even a disabled
@@ -831,7 +831,7 @@ PairMLIPOPT::lab_workspace_counters(int active, int graph_moments, int width,
     return result;
 }
 
-void PairMLIPOPT::prepare_classic()
+void PairMLIPOPT::prepare_classic([[maybe_unused]] bool classic_linear)
 {
 #ifdef MTP_OPT_LAB_PROFILE_STAGES
     if (getenv("MTP_OPT_LAB_TRACE"))
@@ -1051,6 +1051,10 @@ void PairMLIPOPT::prepare_classic()
     memory->create(alpha_times_groups, alpha_times_group_count, "pair::alpha_times_groups");
     for (int i = 0; i < alpha_times_group_count; ++i)
         alpha_times_groups[i] = times_groups[i];
+#ifdef MTP_FOLD_TERMINAL_ENERGY
+    terminal_energy_ = {};
+    terminal_energy_pending_ = classic_linear;
+#endif
 
     for (int i = 0; i < alpha_moments_count; ++i)
         moment_zero_count += moment_needs_zero[i] != 0;
@@ -1284,12 +1288,29 @@ PairMLIPOPT::~PairMLIPOPT()
 void PairMLIPOPT::compute(int eflag, int vflag)
 {
     ev_init(eflag, vflag);
+#ifdef MTP_FOLD_TERMINAL_ENERGY
+    if (terminal_energy_pending_ && (eflag_global || eflag_atom) && !family_ && !mtp_executor_)
+    {
+        terminal_energy_.build(alpha_index_times, alpha_index_times_count, alpha_times_groups,
+                               alpha_times_group_count, alpha_index_basic_count,
+                               alpha_moments_count, alpha_moment_mapping, moment_coeffs,
+                               alpha_scalar_moments);
+        terminal_energy_pending_ = false;
+        if (getenv("MTP_OPT_LAB_TRACE"))
+            fprintf(stderr, "MTP_FOLD_TERMINAL_ENERGY=%s active=%d\n",
+                    terminal_energy_.ready() ? "ready" : "fallback",
+                    terminal_energy_.active_count());
+    }
+#endif
     if (report_step_ && !update->setupflag)
     {
-        fprintf(stderr,
-                "MTP_OPT_STEP rank=%d step=%lld eflag=%d vflag=%d batched_q2=%d batched_head=%d\n",
-                comm->me, static_cast<long long>(update->ntimestep), eflag, vflag,
-                int(batched_head_ == MLIPCore::mlip::MODEL_MTPM_Q2), int(batched_head_));
+        fprintf(
+            stderr,
+            "MTP_OPT_STEP rank=%d step=%lld eflag=%d vflag=%d batched_q2=%d batched_head=%d folded_energy=%d\n",
+            comm->me, static_cast<long long>(update->ntimestep), eflag, vflag,
+            int(batched_head_ == MLIPCore::mlip::MODEL_MTPM_Q2), int(batched_head_),
+            int(!family_ && !mtp_executor_ && (eflag_global || eflag_atom) &&
+                terminal_energy_.ready()));
         report_step_ = false;
     }
     if (family_)
@@ -1311,10 +1332,26 @@ void PairMLIPOPT::compute(int eflag, int vflag)
         return;
     }
 #endif
-    compute_batched<false>();
-    return;
+#ifdef MTP_FOLD_TERMINAL_ENERGY
+    if ((eflag_global || eflag_atom) && terminal_energy_.ready())
+    {
+        compute_batched<false, true>();
+        return;
+    }
 #endif
+    compute_batched<false>();
+#else
+#ifdef MTP_FOLD_TERMINAL_ENERGY
+    if ((eflag_global || eflag_atom) && terminal_energy_.ready())
+        compute_scalar<true>();
+    else
+#endif
+        compute_scalar<false>();
+#endif
+}
 
+template <bool FoldEnergy> [[gnu::noinline]] void PairMLIPOPT::compute_scalar()
+{
     const bool need_energy = eflag_global || eflag_atom;
     double en = 0.0;
     double *p_site_en = NULL;
@@ -1454,63 +1491,70 @@ void PairMLIPOPT::compute(int eflag, int vflag)
             }
         }
 
-        // Non-elementary moments.  Assignment groups avoid clearing and then
-        // repeatedly loading/storing newly produced moments.  Additive groups
-        // retain the original operation order for unusual potential graphs.
-        for (int g = 0; g < alpha_times_group_count; ++g)
-        {
-            const alpha_times_group_t &group = alpha_times_groups[g];
-            if (group.assign)
-            {
-                const alpha_times_t &first = alpha_index_times[group.begin];
-                double value = first.c * moment_vals[first.l1] * moment_vals[first.l2];
-                for (int i = group.begin + 1; i < group.end; ++i)
-                {
-                    const alpha_times_t &term = alpha_index_times[i];
-                    value += term.c * moment_vals[term.l1] * moment_vals[term.l2];
-                }
-                moment_vals[group.id] = value;
-            }
-            else
-            {
-                for (int i = group.begin; i < group.end; ++i)
-                {
-                    const alpha_times_t &term = alpha_index_times[i];
-                    moment_vals[group.id] += term.c * moment_vals[term.l1] * moment_vals[term.l2];
-                }
-            }
-        }
-
-        // convolving with coefficients && Backpropagation step 1: site energy derivative is the corresponding linear combination
-        memset(&site_energy_ders_wrt_moments_[0], 0,
-               alpha_moments_count * sizeof(site_energy_ders_wrt_moments_[0]));
         double buff_site_energy = 0.0;
-        if (need_energy)
+        if constexpr (FoldEnergy)
+            buff_site_energy = terminal_energy_.evaluate_site(
+                moment_vals, site_energy_ders_wrt_moments_, specie_coeffs[type_central]);
+        else
         {
-            buff_site_energy = specie_coeffs[type_central];
-#pragma ivdep
-            for (int i = 0; i < alpha_scalar_moments; i++)
-                buff_site_energy += moment_coeffs[i] * moment_vals[alpha_moment_mapping[i]];
-        }
-#pragma ivdep
-        for (int i = 0; i < alpha_scalar_moments; ++i)
-        {
-            site_energy_ders_wrt_moments_[alpha_moment_mapping[i]] = moment_coeffs[i];
-        }
+            // Non-elementary moments.  Assignment groups avoid clearing and then
+            // repeatedly loading/storing newly produced moments.  Additive groups
+            // retain the original operation order for unusual potential graphs.
+            for (int g = 0; g < alpha_times_group_count; ++g)
+            {
+                const alpha_times_group_t &group = alpha_times_groups[g];
+                if (group.assign)
+                {
+                    const alpha_times_t &first = alpha_index_times[group.begin];
+                    double value = first.c * moment_vals[first.l1] * moment_vals[first.l2];
+                    for (int i = group.begin + 1; i < group.end; ++i)
+                    {
+                        const alpha_times_t &term = alpha_index_times[i];
+                        value += term.c * moment_vals[term.l1] * moment_vals[term.l2];
+                    }
+                    moment_vals[group.id] = value;
+                }
+                else
+                {
+                    for (int i = group.begin; i < group.end; ++i)
+                    {
+                        const alpha_times_t &term = alpha_index_times[i];
+                        moment_vals[group.id] +=
+                            term.c * moment_vals[term.l1] * moment_vals[term.l2];
+                    }
+                }
+            }
 
-        // Backpropagation step 2: expressing through basic moments:
-        // TODO: how to make this parallel??
-        // Parallel: parallel at level, and do reduction after
-        for (int i = alpha_index_times_count - 1; i >= 0; i--)
-        {
-            double val0 = moment_vals[alpha_index_times[i].l1];
-            double val1 = moment_vals[alpha_index_times[i].l2];
-            int mulc = alpha_index_times[i].c;
+            // convolving with coefficients && Backpropagation step 1: site energy derivative is the corresponding linear combination
+            memset(&site_energy_ders_wrt_moments_[0], 0,
+                   alpha_moments_count * sizeof(site_energy_ders_wrt_moments_[0]));
+            if (need_energy)
+            {
+                buff_site_energy = specie_coeffs[type_central];
+#pragma ivdep
+                for (int i = 0; i < alpha_scalar_moments; i++)
+                    buff_site_energy += moment_coeffs[i] * moment_vals[alpha_moment_mapping[i]];
+            }
+#pragma ivdep
+            for (int i = 0; i < alpha_scalar_moments; ++i)
+            {
+                site_energy_ders_wrt_moments_[alpha_moment_mapping[i]] = moment_coeffs[i];
+            }
 
-            site_energy_ders_wrt_moments_[alpha_index_times[i].l2] +=
-                site_energy_ders_wrt_moments_[alpha_index_times[i].id] * mulc * val0;
-            site_energy_ders_wrt_moments_[alpha_index_times[i].l1] +=
-                site_energy_ders_wrt_moments_[alpha_index_times[i].id] * mulc * val1;
+            // Backpropagation step 2: expressing through basic moments:
+            // TODO: how to make this parallel??
+            // Parallel: parallel at level, and do reduction after
+            for (int i = alpha_index_times_count - 1; i >= 0; i--)
+            {
+                double val0 = moment_vals[alpha_index_times[i].l1];
+                double val1 = moment_vals[alpha_index_times[i].l2];
+                int mulc = alpha_index_times[i].c;
+
+                site_energy_ders_wrt_moments_[alpha_index_times[i].l2] +=
+                    site_energy_ders_wrt_moments_[alpha_index_times[i].id] * mulc * val0;
+                site_energy_ders_wrt_moments_[alpha_index_times[i].l1] +=
+                    site_energy_ders_wrt_moments_[alpha_index_times[i].id] * mulc * val1;
+            }
         }
 
         if (need_energy)

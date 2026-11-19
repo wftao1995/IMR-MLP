@@ -93,24 +93,70 @@ def read_processor_grid(text):
     return [int(n) for n in grids[-1]]
 
 
+MODE_HELP = "standard, md, force, energy, rebuild or energy-N (NVE, PE every N steps, 0 for none)"
+
+
+def performance_mode(mode):
+    if mode in ("standard", "md", "force", "energy", "rebuild"):
+        return mode
+    match = re.fullmatch(r"energy-(0|[1-9][0-9]{0,9})", mode)
+    if match and int(match[1]) <= 2**31 - 1:
+        return mode
+    raise argparse.ArgumentTypeError(MODE_HELP)
+
+
+def scheduled_energy_requests(mode, warmup, steps):
+    if not mode.startswith("energy-"):
+        return None
+    every = int(mode.removeprefix("energy-"))
+    return (warmup + steps) // every - warmup // every if every else 0
+
+
 def performance_task(mode, warmup, steps):
-    if mode == "force":
-        return "\n".join(
-            [
-                "unfix mtptune_integrator",
-                "thermo_style custom step atoms",
-                "thermo 1000000",
-                "uncompute thermo_press",
-                "uncompute thermo_pe",
-                "uncompute thermo_temp",
-                f"run {warmup} post no",
-                f"run {steps}",
+    if mode == "force" or mode.startswith("energy-"):
+        task = ["unfix mtptune_integrator"] if mode == "force" else []
+        task.append("thermo_style custom step atoms")
+        if mode == "force":
+            task.append("thermo 1000000")
+        else:
+            # A numeric thermo interval can also schedule the PE compute on the last
+            # step of each run. Keep thermo outside both loops at every PE cadence.
+            task += [
+                f"variable mtptune_after equal step+{max(warmup, steps) + 1}",
+                "thermo v_mtptune_after",
             ]
-        )
+        task += [
+            "uncompute thermo_press",
+            "uncompute thermo_pe",
+            "uncompute thermo_temp",
+        ]
+        if mode not in ("force", "energy-0"):
+            every = int(mode.removeprefix("energy-"))
+            task += [
+                "compute mtptune_pe all pe",
+                f"fix sample_energy all ave/time {every} 1 {every} c_mtptune_pe",
+            ]
+        return "\n".join([*task, f"run {warmup} post no", f"run {steps}"])
     task = timing_task(warmup, steps).replace(
         "thermo_style custom step pe pxx", "thermo_style custom step pe ke etotal temp pxx"
     )
+    if mode == "energy":
+        return task.replace(
+            "thermo 1000000", "thermo 1000000\nfix sample_energy all ave/time 1 1 1 c_thermo_pe"
+        )
     return task.replace("thermo 1000000", "thermo 20") if mode == "md" else task
+
+
+def snapshot_terminal_energy(enabled, text, ranks):
+    records = re.findall(r"^MTP_FOLD_TERMINAL_ENERGY=(\w+) active=(\d+)\s*$", text, re.MULTILINE)
+    if not records:
+        return "inactive" if enabled else "off"
+    if not enabled or len(records) != ranks or len(set(records)) != 1:
+        raise ValueError("terminal energy snapshot markers disagree with the build or MPI ranks")
+    status = records[0][0]
+    if status not in ("ready", "fallback"):
+        raise ValueError(f"unknown terminal energy snapshot marker: {status}")
+    return status
 
 
 def force_timing_flags(text, ranks):
@@ -119,6 +165,10 @@ def force_timing_flags(text, ranks):
         int(e) or int(v) for _, e, v in rows
     ):
         raise ValueError("force timing requires verified eflag=0/vflag=0 on every rank")
+    if "MTP_FOLD_TERMINAL_ENERGY=" in text or re.search(
+        r"MTP_OPT_STEP[^\n]* folded_energy=1\b", text
+    ):
+        raise ValueError("force timing unexpectedly initialized or used terminal energy folding")
     return "eflag0-vflag0-v1"
 
 
@@ -151,8 +201,8 @@ def main():
     parser.add_argument("--repeats", type=positive_int, default=3)
     parser.add_argument(
         "--mode",
-        choices=("standard", "md", "force", "energy", "rebuild", "nve", "profile"),
-        default="standard",
+        type=lambda m: m if m in ("nve", "profile") else performance_mode(m),
+        help=MODE_HELP + "; nve and profile are diagnostics. Defaults to the screening workload.",
     )
     parser.add_argument("--seeds", type=int, nargs="+", default=[4928459, 20261106, 1357911])
     parser.add_argument("--profile-ranks", default="0,24,48,72")
@@ -168,6 +218,11 @@ def main():
     if args.session_id and allocation:
         parser.error("--session-id cannot override a scheduler allocation")
     matrix = json.loads(args.matrix.read_text())
+    if args.mode is None:
+        try:
+            args.mode = performance_mode(matrix.get("screen_mode", "standard"))
+        except argparse.ArgumentTypeError as exc:
+            parser.error(str(exc))
     if not matrix.get("cases") or not matrix.get("configs"):
         parser.error(
             "matrix has no cases/candidates; no new configuration qualified for confirmation"
@@ -218,6 +273,7 @@ def main():
         "machine": machine_info(cpus),
         "lammps_sha256": sha256(Path(matrix["lmp"])),
         "args": vars(args).copy(),
+        "scheduled_energy_requests": scheduled_energy_requests(args.mode, args.warmup, args.steps),
         "allocation": allocation or args.session_id,
         "allocation_kind": "scheduler" if allocation else "unmanaged_session",
         "rank_output_protocol": "rank-files-v1",
@@ -316,10 +372,6 @@ def main():
             )
         if args.mode == "rebuild":
             template = template.replace("every 1 delay 0 check yes", "every 10 delay 0 check no")
-        if args.mode == "energy" and tag != "snapshot":
-            task = task.replace(
-                "thermo 1000000", "thermo 1000000\nfix sample_energy all ave/time 1 1 1 c_thermo_pe"
-            )
         inp, log = work / "input.in", work / "output.log"
         inp.write_text(
             render_input(
@@ -489,9 +541,13 @@ def main():
                     force_probe="no-energy-compute-v1",
                     snapshot=snap,
                 )
-                if args.mode == "force":
+                if "fold_terminal_energy" in config:
+                    row["terminal_energy"] = snapshot_terminal_energy(
+                        config["fold_terminal_energy"], text, snap["ranks"]
+                    )
+                if args.mode in ("force", "energy-0"):
                     flags, diagnostic = execute(
-                        case, config, "force-flags", performance_task("force", 1, 1)
+                        case, config, "force-flags", performance_task(args.mode, 1, 1)
                     )
                     row["force_timing_flags"] = force_timing_flags(flags, diagnostic["ranks"])
                     row["force_timing_diagnostic"] = diagnostic
@@ -537,12 +593,20 @@ def main():
                         )
                 row["valid"] = True
                 row["report_only"] = bool(config.get("expected_forward_fallback"))
+                if (
+                    matrix.get("terminal_energy") == "compare"
+                    and config.get("fold_terminal_energy")
+                    and row["terminal_energy"] != "ready"
+                ):
+                    row.update(report_only=True, error="folding inactive in the energy snapshot")
             except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
                 row["error"] = str(exc)
             save()
         repetitions = len(args.seeds) if args.mode == "nve" else args.repeats
         for rep in range(repetitions):
-            order = configs[rep % len(configs) :] + configs[: rep % len(configs)]
+            # Reverse the same rotation on the second round of each pair (also for two configs).
+            start = (rep - rep % 2) % len(configs)
+            order = configs[start:] + configs[:start]
             if rep % 2:
                 order = list(reversed(order))
             for config in order:

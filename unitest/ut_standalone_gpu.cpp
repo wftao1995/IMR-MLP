@@ -578,8 +578,8 @@ TEST_CASE("Layered GPU AOT validates topology and handles coefficients chunks an
     // seeds must survive the terminal/adjoint overlay without a reverse row.
     std::array<int, 12> basic{{0, 1, 1, 0, 1, 1, 1, 0, 0, 0, 0, 2}};
     std::array<int, 3> nu{{2, 2, 2}};
-    std::array<int, 7> mapping{{0, 3, 3, 7, 9, 2, 2}};
-    std::array<double, 7> coefficients{{.2, .3, -.1, .0001, 1.e-10, .17, -.03}};
+    std::array<int, 8> mapping{{0, 3, 3, 7, 9, 2, 2, 9}};
+    std::array<double, 8> coefficients{{.2, .3, -.1, .0001, 1.e-10, .17, -.03, -2.e-11}};
     model.view.alpha_index_basic_count = 3;
     model.view.alpha_index_basic = basic.data();
     model.view.nu_arr_list = nu.data();
@@ -662,6 +662,7 @@ TEST_CASE("Layered GPU AOT validates topology and handles coefficients chunks an
         expected.x[1][0] += .01;
         actual.x[1][0] += .01;
         coefficients[3] *= -.5;
+        coefficients[7] *= -2.;
         model.radial[0] *= 1.01;
         REQUIRE(reference.update_coefficients(model.radial.data(), model.species.data(),
                                               coefficients.data(), &error));
@@ -1312,6 +1313,14 @@ TEST_CASE("Standalone GPU refreshes changed species while reusing topology",
     compare_standalone(expected, actual);
     REQUIRE(reused.runtime_stats().topology_uploads == before.topology_uploads);
     REQUIRE(reused.runtime_stats().type_uploads == before.type_uploads + 1);
+    REQUIRE(reused.compute_lammps(a, &error));
+    REQUIRE(reused.runtime_stats().type_uploads == before.type_uploads + 1);
+    std::swap(actual.type[0], actual.type[1]);
+    REQUIRE(reused.compute_lammps(a, &error));
+    REQUIRE(reused.runtime_stats().type_uploads == before.type_uploads + 2);
+    a.reuse_topology = false;
+    REQUIRE(reused.compute_lammps(a, &error));
+    REQUIRE(reused.runtime_stats().type_uploads == before.type_uploads + 3);
 }
 
 TEST_CASE("Standalone GPU ordered chunks and empty ranks keep output contracts",
