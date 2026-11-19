@@ -5,6 +5,14 @@
 
 namespace Training::Properties::Detail
 {
+inline double positive_volume(const Atoms &atoms)
+{
+    const double volume = atoms.get_volume();
+    if (!std::isfinite(volume) || volume <= 1e-14)
+        throw std::runtime_error("Property requires positive cell volume");
+    return volume;
+}
+
 // Counts alone do not detect reordered parameter groups or affine blocks.
 struct ParameterLayout
 {

@@ -68,7 +68,7 @@ class PropertyCoordinates : public NonlinearCoordinates
         if (a.rows() && (a * x - target).norm() > state.tolerance)
             throw std::invalid_argument(
                 "Property linear constraints must hold at the initial geometry");
-        if (!state.movable.empty())
+        if (state.restricts_motion())
         {
             std::set<int> allowed(state.movable.begin(), state.movable.end());
             for (int i = 0; i < n; ++i)
@@ -175,9 +175,7 @@ double value(const Expression &e, const Atoms &a, double pressure)
             throw std::runtime_error("Singular lattice angle");
         return std::acos(c);
     }
-    double v = a.get_volume();
-    if (!std::isfinite(v) || v <= 1e-14)
-        throw std::runtime_error("Property requires positive cell volume");
+    const double v = Detail::positive_volume(a);
     if (q == "volume")
         return v;
     if (q == "stress")
@@ -201,9 +199,9 @@ Eigen::VectorXd parameter_gradient(Potentials::AnyPotential &pot, Atoms a, const
     else if (e.quantity == "virial")
         virial(e.component / 3, e.component % 3) = 1;
     else if (e.quantity == "stress")
-        virial(e.component / 3, e.component % 3) = -1 / a.get_volume();
+        virial(e.component / 3, e.component % 3) = -1 / Detail::positive_volume(a);
     else if (e.quantity == "pressure")
-        virial.diagonal().setConstant(1 / (3 * a.get_volume()));
+        virial.diagonal().setConstant(1 / (3 * Detail::positive_volume(a)));
     else
         return g;
     Neighborhoods n(a, pot.cutoff);
@@ -269,7 +267,7 @@ class StateContext
         calculation.compute(reference, physical, &pot);
         predict(pot, reference);
         const auto inverse = reference.cell_.inverse().eval();
-        const double pv = state.pressure / eVA3_to_GPa * reference.get_volume();
+        const double pv = state.pressure / eVA3_to_GPa * Detail::positive_volume(reference);
         Eigen::Matrix3d cell_gradient = -inverse.transpose() * reference.stress_.transpose();
         Eigen::VectorXd raw_gradient(physical.rows());
         for (int i = 0; i < reference.size(); ++i)
@@ -416,7 +414,7 @@ class StateContext
             state.atoms.to_cartesian();
             geometry = state.atoms;
         }
-        if (s.mode == "fixed")
+        if (s.fixed_geometry())
         {
             predict(pot, geometry);
             return;
@@ -623,9 +621,10 @@ class StateContext
             else if (e.quantity == "virial")
                 virial(e.component / 3, e.component % 3) += weight;
             else if (e.quantity == "stress")
-                virial(e.component / 3, e.component % 3) -= weight / geometry.get_volume();
+                virial(e.component / 3, e.component % 3) -=
+                    weight / Detail::positive_volume(geometry);
             else if (e.quantity == "pressure")
-                virial.diagonal().array() += weight / (3 * geometry.get_volume());
+                virial.diagonal().array() += weight / (3 * Detail::positive_volume(geometry));
             else
                 continue;
             direct = true;
@@ -765,7 +764,7 @@ Evaluation evaluate_properties(Potentials::AnyPotential &pot, const PropertyProb
     // not just the largest individual Jacobian or Hessian.
     double workspace = gradients ? (double(rows) + primitives.size()) * n * 8 : 0;
     for (const auto &s : p.state_list())
-        if (used_states.count(s.id) && s.mode != "fixed")
+        if (used_states.count(s.id) && !s.fixed_geometry())
         {
             double full = (s.relax_atoms ? 3. * s.atom_count() : 0) + (s.mode == "volume"   ? 1
                                                                        : s.mode == "strain" ? 6
@@ -856,7 +855,7 @@ Evaluation evaluate_properties(Potentials::AnyPotential &pot, const PropertyProb
         }
         if (!v.allFinite() || !j.allFinite())
             throw std::runtime_error("Nonfinite composed property");
-        if (o.role == "fit")
+        if (o.role == "fit" && o.weight > 0)
             r.loss += o.weight * ((v - o.targets) / o.scale).squaredNorm() / v.size();
     }
     if (!std::isfinite(r.loss))
@@ -1082,6 +1081,9 @@ struct PropertyEvaluation::Impl
           states(p.state_list().size())
     {
         const auto start = std::chrono::steady_clock::now();
+        const bool defer_curvature = !retain_geometry && p.options.solver == "alm_lbfgs";
+        // Training needs the stability check even when no geometry report is requested.
+        retain_geometry = retain_geometry && !Detail::property_uses_training_partition();
         double state_seconds = 0, relax_seconds = 0;
         std::set<std::string> used;
         std::map<Key, const Expression *> required;
@@ -1138,7 +1140,7 @@ struct PropertyEvaluation::Impl
                     if (mpi.size > 1)
                         communication_bytes = std::max(
                             communication_bytes, (20. + 6. * s.atom_count()) * sizeof(double));
-                    if (s.mode != "fixed" && owners[i] == mpi.rank)
+                    if (!s.fixed_geometry() && owners[i] == mpi.rank)
                     {
                         double n =
                             (s.relax_atoms ? 3. * s.atom_count() : 0) + (s.mode == "volume"   ? 1
@@ -1176,7 +1178,7 @@ struct PropertyEvaluation::Impl
                 auto cost = [&](size_t i)
                 {
                     const double n = p.state_list()[i].atom_count();
-                    return p.state_list()[i].mode == "fixed" ? n : n * n * n + 100 * n;
+                    return p.state_list()[i].fixed_geometry() ? n : n * n * n + 100 * n;
                 };
                 std::stable_sort(local.begin(), local.end(),
                                  [&](size_t a, size_t b)
@@ -1223,21 +1225,23 @@ struct PropertyEvaluation::Impl
                         {
                             const auto state_start = std::chrono::steady_clock::now();
                             State source = p.state_list()[i];
-                            source.atoms = sources.read(source);
+                            if (p.training_frames && p.training_frames->contains(i))
+                                source.atoms = p.training_frames->at(i);
+                            else if (!source.source_file.empty())
+                                source.atoms = sources.read(source);
                             for (int species : source.atoms.chemmap_)
                                 if (species < 0 ||
                                     (pot.species_count > 0 && species >= pot.species_count))
                                     throw std::invalid_argument(
                                         "Property source has invalid model species");
                             states[i] = std::make_unique<StateContext>(
-                                workers->model(worker), source, p.options, false,
-                                !retain_geometry && p.options.solver == "alm_lbfgs");
+                                workers->model(worker), source, p.options, false, defer_curvature);
                             const double seconds =
                                 std::chrono::duration<double>(std::chrono::steady_clock::now() -
                                                               state_start)
                                     .count();
                             elapsed[worker] += seconds;
-                            if (p.state_list()[i].mode != "fixed")
+                            if (!p.state_list()[i].fixed_geometry())
                                 relaxed_elapsed[worker] += seconds;
                         }
                     });
@@ -1282,7 +1286,8 @@ struct PropertyEvaluation::Impl
                                 v[block.begin + k] = a.forces_[k / 3][k % 3];
                         else
                             for (int k = 0; k < 9; ++k)
-                                v[block.begin + k] = -a.stress_(k / 3, k % 3) / a.get_volume();
+                                v[block.begin + k] =
+                                    -a.stress_(k / 3, k % 3) / Detail::positive_volume(a);
                     }
                 }
             });
@@ -1308,7 +1313,7 @@ struct PropertyEvaluation::Impl
                         for (int k = 0; k < v.size(); ++k)
                             v[k] = forward(o.components[k]);
                     }
-                    if (o.role == "fit" && !o.global_components)
+                    if (o.role == "fit" && o.weight > 0 && !o.global_components)
                         evaluation.loss +=
                             o.weight * ((v - o.targets) / o.scale).squaredNorm() / v.size();
                 }
@@ -1322,7 +1327,7 @@ struct PropertyEvaluation::Impl
                                                                   : p.state_list()[i].atoms);
                     evaluation.state_status.push_back(
                         used.count(p.state_list()[i].id)
-                            ? (p.state_list()[i].mode == "fixed" ? "fixed" : "relaxed")
+                            ? (p.state_list()[i].fixed_geometry() ? "fixed" : "relaxed")
                             : "not_evaluated");
                     evaluation.stationarity.push_back(states[i] ? states[i]->stationarity : 0);
                 }
@@ -1421,7 +1426,7 @@ struct PropertyEvaluation::Impl
         evaluation.component_counts = totals.col(1);
         evaluation.loss = 0;
         for (size_t i = 0; i < p.observations.size(); ++i)
-            if (p.observations[i].role == "fit" && totals(i, 1) > 0)
+            if (p.observations[i].role == "fit" && p.observations[i].weight > 0 && totals(i, 1) > 0)
                 evaluation.loss +=
                     p.observations[i].weight * totals(i, 0) /
                     (totals(i, 1) * p.observations[i].scale * p.observations[i].scale);
@@ -1573,7 +1578,7 @@ struct PropertyEvaluation::Impl
                         else
                             for (int k = 0; k < 9; ++k)
                                 virials[state](k / 3, k % 3) -=
-                                    weights[k] / states[state]->geometry.get_volume();
+                                    weights[k] / Detail::positive_volume(states[state]->geometry);
                     }
             gradient = Eigen::VectorXd::Zero(parameters.size());
             const auto active = std::count(active_state.begin(), active_state.end(), true);
@@ -1736,7 +1741,7 @@ struct PropertyEvaluation::Impl
         for (const auto &[key, term] : terms)
         {
             const auto &s = problem.state_list()[ids.at(term.first->state)];
-            native &= s.mode == "fixed";
+            native &= s.fixed_geometry();
             if (mtp)
                 native &= workspace_bytes + external_workspace_bytes + feature_budget_bytes <=
                           double(problem.options.memory_mib) * (1 << 20);
@@ -1804,12 +1809,12 @@ struct PropertyEvaluation::Impl
                 else if (e.quantity == "force")
                     row[i] += weight * features(1 + 3 * e.atom + e.component, j);
                 else if (e.quantity == "pressure")
-                    row[i] += weight / (3 * geometry.get_volume()) *
+                    row[i] += weight / (3 * Detail::positive_volume(geometry)) *
                               (features(stress_row, j) + features(stress_row + 4, j) +
                                features(stress_row + 8, j));
                 else
                     row[i] += weight * features(stress_row + e.component, j) *
-                              (e.quantity == "stress" ? -1 / geometry.get_volume() : 1);
+                              (e.quantity == "stress" ? -1 / Detail::positive_volume(geometry) : 1);
             }
         }
         return row;
@@ -1849,7 +1854,12 @@ const Evaluation &PropertyEvaluation::result() const
 
 Eigen::VectorXd PropertyEvaluation::vjp(const std::vector<Eigen::VectorXd> &cotangents)
 {
-    Detail::property_remote_vjp(remote_id_, cotangents);
+    Detail::property_remote_vjp(remote_id_, &cotangents);
+    return apply_vjp(cotangents);
+}
+
+Eigen::VectorXd PropertyEvaluation::apply_vjp(const std::vector<Eigen::VectorXd> &cotangents)
+{
     const auto start = std::chrono::steady_clock::now();
     auto gradient = impl_->vjp(cotangents);
     impl_->evaluation.execution["vjp_seconds"] +=
@@ -1863,26 +1873,31 @@ Eigen::VectorXd PropertyEvaluation::vjp(const std::vector<Eigen::VectorXd> &cota
 
 Eigen::VectorXd PropertyEvaluation::loss_gradient()
 {
+    Detail::property_remote_vjp(remote_id_, nullptr);
     std::vector<Eigen::VectorXd> weights;
-    for (size_t i = 0; i < impl_->problem.observations.size(); ++i)
-    {
-        const auto &o = impl_->problem.observations[i];
-        const auto &v = impl_->evaluation.predictions[i];
-        weights.push_back(Eigen::VectorXd::Zero(v.size()));
-        if (o.role == "fit" && o.weight > 0 && v.size())
+    Detail::property_collective(
+        [&]
         {
-            const double factor = 2 * o.weight / (v.size() * o.scale * o.scale);
-            if (!o.global_components)
-                weights.back() = factor * (v - o.targets);
-            else
-                for (const auto &block : o.efs_blocks)
-                    if (block.local_target >= 0)
-                        weights.back().segment(block.begin, block.count) =
-                            factor * (v.segment(block.begin, block.count) -
-                                      o.targets.segment(block.local_target, block.count));
-        }
-    }
-    return vjp(weights);
+            for (size_t i = 0; i < impl_->problem.observations.size(); ++i)
+            {
+                const auto &o = impl_->problem.observations[i];
+                const auto &v = impl_->evaluation.predictions[i];
+                weights.push_back(Eigen::VectorXd::Zero(v.size()));
+                if (o.role == "fit" && o.weight > 0 && v.size())
+                {
+                    const double factor = 2 * o.weight / (v.size() * o.scale * o.scale);
+                    if (!o.global_components)
+                        weights.back() = factor * (v - o.targets);
+                    else
+                        for (const auto &block : o.efs_blocks)
+                            if (block.local_target >= 0)
+                                weights.back().segment(block.begin, block.count) =
+                                    factor * (v.segment(block.begin, block.count) -
+                                              o.targets.segment(block.local_target, block.count));
+                }
+            }
+        });
+    return apply_vjp(weights);
 }
 
 Eigen::VectorXd PropertyEvaluation::prepare_affine_cache(const std::vector<int> &parameters)
@@ -2196,7 +2211,7 @@ PropertyAffineStatistics PropertyEvaluation::affine_statistics(const Eigen::Vect
             {
                 const auto &o = impl_->problem.observations[i];
                 const auto &v = evaluation.predictions[i];
-                if (o.role == "fit" && v.size())
+                if (o.role == "fit" && o.weight > 0 && v.size())
                     evaluation.loss +=
                         o.weight * evaluation.squared_errors[i] / (v.size() * o.scale * o.scale);
             }

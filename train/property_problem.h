@@ -49,6 +49,21 @@ struct State
     Eigen::MatrixXd constraint_matrix;
     Eigen::VectorXd constraint_target;
     std::vector<int> movable;
+    // JSON presence distinguishes all atoms (omitted) from no atoms ([]).
+    bool movable_specified = false;
+
+    bool restricts_motion() const
+    {
+        return movable_specified || !movable.empty();
+    }
+
+    bool fixed_geometry() const
+    {
+        // Explicit equations still need the initial-geometry feasibility check.
+        return mode == "fixed" || (mode == "atoms" && movable_specified && movable.empty() &&
+                                   !constraint_matrix.size());
+    }
+
     // Internal MPI metadata; nonowners retain no atomic arrays. Not JSON fields.
     int global_atoms = 0, owner_rank = -1;
     // Root-owned, rereadable input index. MPI transfers the referenced frame to
@@ -127,6 +142,8 @@ struct PropertyProblem
     // Internal nonowning view. The source problem must outlive all evaluations.
     // Publicly constructed problems continue to own their states vector.
     const std::vector<State> *borrowed_states = nullptr;
+    // Root-owned file frames frozen for regular training. Other ranks keep their local states.
+    std::shared_ptr<const std::map<size_t, Atoms>> training_frames;
 
     const std::vector<State> &state_list() const
     {
@@ -138,6 +155,7 @@ struct PropertyProblem
         PropertyProblem view;
         view.borrowed_states = &state_list();
         view.options = options;
+        view.training_frames = training_frames;
         return view;
     }
 
@@ -215,6 +233,7 @@ class PropertyEvaluation
     struct Impl;
     std::unique_ptr<Impl> impl_;
     int remote_id_ = -1;
+    Eigen::VectorXd apply_vjp(const std::vector<Eigen::VectorXd> &cotangents);
     void prepare_affine_projection(const Eigen::VectorXd &scales,
                                    const Eigen::MatrixXd &projection);
 

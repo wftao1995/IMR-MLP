@@ -114,7 +114,10 @@ void PropertyTrainingObjective::initialize(Potentials::AnyPotential &potential,
 #ifdef IMRMLP_MPI
     MPI_Allreduce(MPI_IN_PLACE, &requested, 1, MPI_INT, MPI_MAX, mpi.comm);
 #endif
+    validation_.reset();
     execution = {};
+    last_report.clear();
+    evaluations = 0;
     last_valid_.resize(0);
     best_validation = std::numeric_limits<double>::infinity();
     best_validation_parameters.resize(0);
@@ -181,14 +184,19 @@ void PropertyTrainingObjective::initialize(Potentials::AnyPotential &potential,
                  validation_efs_weight + validation_property_weight <= 0))
                 throw std::invalid_argument(
                     "Joint validation requires explicit validation_efs_scale, validation_efs_weight and validation_property_weight");
-            if (selects_validation() &&
-                std::none_of(problem_->observations.begin(), problem_->observations.end(),
-                             [](const Observation &o)
-                             {
-                                 return o.role == "validation" && o.weight > 0;
-                             }))
-                throw std::invalid_argument(
-                    "Property validation requires positive-weight validation observations");
+            if (selects_validation())
+            {
+                validation_ = problem_->observation_view();
+                for (const auto &o : problem_->observations)
+                    if (o.role == "validation" && o.weight > 0)
+                    {
+                        validation_->observations.push_back(o);
+                        validation_->observations.back().role = "fit";
+                    }
+                if (validation_->observations.empty())
+                    throw std::invalid_argument(
+                        "Property validation requires positive-weight validation observations");
+            }
             best_validation = std::numeric_limits<double>::infinity();
             best_validation_parameters.resize(0);
             validation_evaluations = 0;
@@ -215,7 +223,7 @@ void PropertyTrainingObjective::initialize(Potentials::AnyPotential &potential,
                 for (const auto &o : fit_->observations)
                     o.visit_dependencies(visit);
                 for (const auto &s : fit_->state_list())
-                    if (used.count(s.id) && s.mode != "fixed")
+                    if (used.count(s.id) && !s.fixed_geometry())
                         relaxed_ = true;
             }
         });
@@ -226,6 +234,11 @@ void PropertyTrainingObjective::initialize(Potentials::AnyPotential &potential,
     active_ = flags[1];
     relaxed_ = flags[2];
 #endif
+    Detail::MetricScope metrics(execution);
+    if (active_)
+        Detail::distribute_training_properties(fit_);
+    if (selects_validation())
+        Detail::distribute_training_properties(validation_);
 }
 
 bool PropertyTrainingObjective::relaxed(Potentials::AnyPotential &) const
@@ -275,15 +288,18 @@ double PropertyTrainingObjective::evaluate(Potentials::AnyPotential &residual,
     trial_failed_ = false;
     try
     {
-        Detail::property_parallel_run(potential,
-                                      [&]
-                                      {
-                                          PropertyEvaluation context(potential, *fit_, false);
-                                          loss = weight * context.result().loss;
-                                          if (gradient)
-                                              *gradient = weight * context.loss_gradient();
-                                          last_report = evaluation_json(*fit_, context.result());
-                                      });
+        Detail::property_parallel_run(
+            potential,
+            [&]
+            {
+                const bool check_stability =
+                    !gradient && relaxed_ && fit_->options.solver == "alm_lbfgs";
+                PropertyEvaluation context(potential, *fit_, false, check_stability);
+                loss = weight * context.result().loss;
+                if (gradient)
+                    *gradient = weight * context.loss_gradient();
+            },
+            &*fit_);
     }
     catch (...)
     {
@@ -438,7 +454,7 @@ void PropertyTrainingObjective::visit_rows(
         potential,
         [&]
         {
-            PropertyEvaluation context(potential, *fit_, false);
+            PropertyEvaluation context(potential, *fit_, false, false);
             context.visit_rows(
                 indices,
                 [&](size_t i, int k, const Eigen::VectorXd &row)
@@ -448,7 +464,8 @@ void PropertyTrainingObjective::visit_rows(
                     consume(scale * row,
                             scale * (o.targets[k] - context.result().predictions[i][k]));
                 });
-        });
+        },
+        &*fit_);
 }
 
 ReducedQuadratic PropertyTrainingObjective::quadratic(Potentials::AnyPotential &residual,
@@ -459,24 +476,51 @@ ReducedQuadratic PropertyTrainingObjective::quadratic(Potentials::AnyPotential &
     ReducedQuadratic result;
     if (!active_)
         return result;
-    result.h = Eigen::MatrixXd::Zero(indices.size(), indices.size());
-    result.b = Eigen::VectorXd::Zero(indices.size());
     require_affine(potential, indices);
     Detail::property_parallel_run(
         potential,
         [&]
         {
-            PropertyEvaluation context(potential, *fit_, false);
-            const auto rows = context.row_moments(indices, Eigen::VectorXd::Ones(indices.size()));
-            for (size_t i = 0; i < fit_->observations.size(); ++i)
+            PropertyEvaluation context(potential, *fit_, false, false);
+            const Eigen::Index n = indices.size();
+            const double retained = sizeof(double) * double(n) * (n + 1);
+            if (retained > double(fit_->options.memory_mib) * (1 << 20))
+                throw std::runtime_error("Property training quadratic exceeds memory_mib");
+            result.h = Eigen::MatrixXd::Zero(n, n);
+            result.b = Eigen::VectorXd::Zero(n);
+            result.c = weight * context.result().loss;
+            const auto component_weight = [&](size_t i)
             {
                 const auto &o = fit_->observations[i];
-                const double scale = weight * o.weight / (o.targets.size() * o.scale * o.scale);
-                result.h += scale * rows.gram[i];
-                result.b += scale * rows.rhs[i];
+                return weight * o.weight / (o.targets.size() * o.scale * o.scale);
+            };
+            // For few observations, reducing their rows costs less than distributing Grams.
+            // Accumulate the complete row before forming its cross-state products.
+            if (local_residual_count() <= n)
+            {
+                context.visit_rows(
+                    indices,
+                    [&](size_t i, int k, const Eigen::VectorXd &row)
+                    {
+                        const double w = component_weight(i);
+                        result.h.noalias() += w * row * row.transpose();
+                        result.b.noalias() +=
+                            w *
+                            (context.result().predictions[i][k] - fit_->observations[i].target(k)) *
+                            row;
+                    },
+                    retained);
+                return;
             }
-            result.c = weight * context.result().loss;
-        });
+            const auto rows = context.row_moments(indices, Eigen::VectorXd::Ones(n));
+            for (size_t i = 0; i < fit_->observations.size(); ++i)
+            {
+                const double w = component_weight(i);
+                result.h.noalias() += w * rows.gram[i];
+                result.b.noalias() += w * rows.rhs[i];
+            }
+        },
+        &*fit_);
     return result; // Only root consumes linear sufficient statistics.
 }
 

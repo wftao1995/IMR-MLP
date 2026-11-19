@@ -135,6 +135,7 @@ struct Wire
         io(s.constraint_matrix);
         io(s.constraint_target);
         io(s.movable);
+        io(s.movable_specified);
     }
 
     void io(Observation &o)
@@ -173,7 +174,7 @@ struct Wire
 
     void io(PropertyProblem &p)
     {
-        compact_labels = p.options.solver == "subspace_cached" || p.options.solver == "alm_lbfgs";
+        compact_labels |= p.options.solver == "subspace_cached" || p.options.solver == "alm_lbfgs";
         io(compact_labels);
         if (reading)
             io(p.states);
@@ -226,6 +227,8 @@ void broadcast(std::string &bytes)
         {
             bytes.resize(size);
         });
+    if (mpi.rank == 0)
+        record(Metric::BroadcastBytes, double(size) * (mpi.size - 1));
     for (size_t offset = 0; offset < bytes.size();)
     {
         const int count = std::min<size_t>(bytes.size() - offset, 1 << 26);
@@ -244,6 +247,7 @@ enum Command
     Open,
     Close,
     Vjp,
+    LossGradient,
     Rows,
     Moments,
     Jvp,
@@ -262,6 +266,7 @@ struct Remote
 struct Runtime
 {
     Potentials::AnyPotential &model;
+    const PropertyProblem *training_partition;
     int next_id = 0;
     std::map<int, Remote> evaluations;
     ExecutionMetrics metrics;
@@ -306,7 +311,7 @@ std::string model_bytes(Potentials::AnyPotential &model)
 }
 
 void transfer_geometry(const PropertyProblem *source, PropertyProblem *destination,
-                       bool include_test)
+                       bool include_test, std::map<size_t, Atoms> *retain = nullptr)
 {
 #ifdef IMRMLP_MPI
     const auto &problem = source ? *source : *destination;
@@ -330,7 +335,8 @@ void transfer_geometry(const PropertyProblem *source, PropertyProblem *destinati
                         "Property state transport exceeds memory_mib/MPI count");
                 if (source)
                 {
-                    const auto a = sources.read(source->state_list()[i]);
+                    const auto &state = source->state_list()[i];
+                    auto a = sources.read(state);
                     if (a.size() != n || a.chemmap_.size() != size_t(n))
                         throw std::runtime_error("Property source geometry is incomplete");
                     send.resize(4 * n);
@@ -340,10 +346,14 @@ void transfer_geometry(const PropertyProblem *source, PropertyProblem *destinati
                             send[4 * j + k] = a.pos_[j][k];
                         send[4 * j + 3] = a.chemmap_[j];
                     }
+                    if (retain && owner == 0 && !state.source_file.empty())
+                        retain->emplace(i, std::move(a));
                 }
                 if (mpi.rank == owner)
                     receive.resize(4 * n);
             });
+        if (source && owner != 0)
+            record(Metric::TrainingInputBytes, double(4) * n * sizeof(double));
         std::fill(counts.begin(), counts.end(), 0);
         counts[owner] = 4 * n;
         {
@@ -371,11 +381,13 @@ void transfer_geometry(const PropertyProblem *source, PropertyProblem *destinati
 #endif
 }
 
-void transfer_labels(const PropertyProblem *source, PropertyProblem *destination, bool include_test)
+void transfer_labels(const PropertyProblem *source, PropertyProblem *destination, bool include_test,
+                     bool training = false)
 {
 #ifdef IMRMLP_MPI
     const auto &problem = source ? *source : *destination;
-    if (problem.options.solver != "subspace_cached" && problem.options.solver != "alm_lbfgs")
+    if (!training && problem.options.solver != "subspace_cached" &&
+        problem.options.solver != "alm_lbfgs")
         return;
     const auto owners = property_state_owners(problem, include_test);
     std::map<std::string, int> states;
@@ -423,6 +435,9 @@ void transfer_labels(const PropertyProblem *source, PropertyProblem *destination
             });
         {
             MetricTimer communication(Metric::Communication);
+            if (source)
+                record(Metric::TrainingInputBytes,
+                       double(send.size() - counts[0]) * sizeof(double));
             MPI_Scatterv(send.data(), counts.data(), offsets.data(), MPI_DOUBLE,
                          mpi.rank == 0 ? MPI_IN_PLACE : receive.data(), counts[mpi.rank],
                          MPI_DOUBLE, 0, mpi.comm);
@@ -476,7 +491,8 @@ void workers()
             continue;
         }
         std::string bytes;
-        broadcast(bytes);
+        if (values[0] != LossGradient)
+            broadcast(bytes);
         Wire packet{std::move(bytes), 0, true};
         try
         {
@@ -485,11 +501,37 @@ void workers()
                 Remote remote;
                 Potentials::AnyPotential *model = &runtime->model;
                 bool include_test = false, retain_geometry = true;
+                const PropertyProblem *problem = runtime->training_partition;
                 property_collective(
                     [&]
                     {
-                        remote.problem = std::make_unique<PropertyProblem>();
-                        packet.io(*remote.problem);
+                        if (!problem)
+                        {
+                            remote.problem = std::make_unique<PropertyProblem>();
+                            packet.io(*remote.problem);
+                            problem = remote.problem.get();
+                        }
+                        else
+                        {
+                            bool subset = false;
+                            packet.io(subset);
+                            if (subset)
+                            {
+                                remote.problem =
+                                    std::make_unique<PropertyProblem>(problem->observation_view());
+                                std::vector<int> indices;
+                                std::vector<double> weights;
+                                packet.io(indices);
+                                packet.io(weights);
+                                for (size_t i = 0; i < indices.size(); ++i)
+                                {
+                                    auto group = problem->observations.at(indices[i]);
+                                    group.weight = weights.at(i);
+                                    remote.problem->observations.push_back(std::move(group));
+                                }
+                                problem = remote.problem.get();
+                            }
+                        }
                         packet.io(include_test);
                         packet.io(retain_geometry);
                         Eigen::VectorXd coefficients;
@@ -522,12 +564,17 @@ void workers()
                             throw std::runtime_error(
                                 "Property MPI requires identical complete models after parameter synchronization, including frozen contributions");
                     });
-                transfer_geometry(nullptr, remote.problem.get(), include_test);
-                transfer_labels(nullptr, remote.problem.get(), include_test);
+                if (!runtime->training_partition)
+                {
+                    transfer_geometry(nullptr, remote.problem.get(), include_test);
+                    transfer_labels(nullptr, remote.problem.get(), include_test);
+                }
                 remote.evaluation = std::make_unique<PropertyEvaluation>(
-                    *model, *remote.problem, include_test, retain_geometry);
+                    *model, *problem, include_test, retain_geometry);
                 runtime->evaluations.emplace(id, std::move(remote));
             }
+            else if (values[0] == LossGradient)
+                runtime->evaluations.at(id).evaluation->loss_gradient();
             else if (values[0] == Vjp)
             {
                 std::vector<Eigen::VectorXd> weights;
@@ -624,14 +671,74 @@ bool property_parallel_active()
     return runtime != nullptr;
 }
 
-void property_parallel_run(Potentials::AnyPotential &model, const std::function<void()> &root)
+bool property_uses_training_partition()
+{
+    return runtime && runtime->training_partition;
+}
+
+void distribute_training_properties(std::optional<PropertyProblem> &fit)
+{
+    std::shared_ptr<std::map<size_t, Atoms>> frames;
+    property_collective(
+        [&]
+        {
+            if (mpi.rank == 0 && std::ranges::any_of(fit->state_list(),
+                                                     [](const State &s)
+                                                     {
+                                                         return !s.source_file.empty();
+                                                     }))
+                frames = std::make_shared<std::map<size_t, Atoms>>();
+        });
+    if (mpi.size == 1)
+    {
+        if (frames)
+        {
+            PropertySources sources;
+            const auto owners = property_state_owners(*fit, false);
+            for (size_t i = 0; i < owners.size(); ++i)
+                if (owners[i] == 0 && !fit->state_list()[i].source_file.empty())
+                    frames->emplace(i, sources.read(fit->state_list()[i]));
+            fit->training_frames = frames;
+        }
+        return;
+    }
+    Wire packet;
+    packet.compact_labels = true;
+    property_collective(
+        [&]
+        {
+            if (mpi.rank == 0)
+                packet.put(fit.value());
+        });
+    if (mpi.rank == 0)
+        record(Metric::TrainingInputBytes, double(packet.bytes.size()) * (mpi.size - 1));
+    broadcast(packet.bytes);
+    property_collective(
+        [&]
+        {
+            if (mpi.rank != 0)
+            {
+                packet.reading = true;
+                packet.io(fit.emplace());
+                packet.complete();
+            }
+        });
+    const auto *source = mpi.rank == 0 ? &*fit : nullptr;
+    auto *destination = mpi.rank == 0 ? nullptr : &*fit;
+    transfer_geometry(source, destination, false, frames.get());
+    transfer_labels(source, destination, false, true);
+    fit->training_frames = std::move(frames);
+}
+
+void property_parallel_run(Potentials::AnyPotential &model, const std::function<void()> &root,
+                           const PropertyProblem *training_partition)
 {
     if (mpi.size == 1 || runtime)
     {
         root();
         return;
     }
-    Runtime execution{model};
+    Runtime execution{model, training_partition};
     runtime = &execution;
     MetricScope metrics(execution.metrics);
     std::string error;
@@ -711,7 +818,31 @@ int property_remote_open(Potentials::AnyPotential &model, const PropertyProblem 
     if (!runtime || mpi.rank != 0)
         return -1;
     Wire packet;
-    packet.put(problem);
+    const auto *partition = runtime->training_partition;
+    if (!partition)
+        packet.put(problem);
+    else
+    {
+        const bool subset = partition != &problem;
+        packet.put(subset);
+        if (subset)
+        {
+            if (&partition->state_list() != &problem.state_list())
+                throw std::logic_error("Property groups must use the prepared training states");
+            std::map<std::string, int> indices;
+            for (size_t i = 0; i < partition->observations.size(); ++i)
+                indices.emplace(partition->observations[i].id, i);
+            std::vector<int> groups;
+            std::vector<double> weights;
+            for (const auto &o : problem.observations)
+            {
+                groups.push_back(indices.at(o.id));
+                weights.push_back(o.weight);
+            }
+            packet.put(groups);
+            packet.put(weights);
+        }
+    }
     packet.put(include_test);
     packet.put(retain_geometry);
     Eigen::VectorXd coefficients(model.get_NL_coeffs_count());
@@ -736,8 +867,11 @@ int property_remote_open(Potentials::AnyPotential &model, const PropertyProblem 
     command(Open, id);
     broadcast(packet.bytes);
     property_collective([] {}); // worker decode/load/set phase
-    transfer_geometry(&problem, nullptr, include_test);
-    transfer_labels(&problem, nullptr, include_test);
+    if (!partition)
+    {
+        transfer_geometry(&problem, nullptr, include_test);
+        transfer_labels(&problem, nullptr, include_test);
+    }
     return id;
 }
 
@@ -747,12 +881,17 @@ void property_remote_close(int id)
         command(Close, id);
 }
 
-void property_remote_vjp(int id, const std::vector<Eigen::VectorXd> &weights)
+void property_remote_vjp(int id, const std::vector<Eigen::VectorXd> *weights)
 {
     if (runtime && mpi.rank == 0 && id >= 0)
     {
+        if (!weights)
+        {
+            command(LossGradient, id);
+            return;
+        }
         Wire packet;
-        packet.put(weights);
+        packet.put(*weights);
         command(Vjp, id);
         broadcast(packet.bytes);
         property_collective([] {});
@@ -854,6 +993,10 @@ void property_remote_cache(int id, int operation, const std::vector<int> &indice
 
 std::vector<int> property_state_owners(const PropertyProblem &problem, bool include_test)
 {
+    // Sampled groups use the same owners as the training partition.
+    if (runtime && runtime->training_partition && runtime->training_partition != &problem &&
+        &runtime->training_partition->state_list() == &problem.state_list())
+        return property_state_owners(*runtime->training_partition, false);
     std::set<std::string> used;
     std::function<void(const Expression &)> collect = [&](const Expression &e)
     {
@@ -871,7 +1014,7 @@ std::vector<int> property_state_owners(const PropertyProblem &problem, bool incl
     {
         const auto &s = problem.state_list()[i];
         const double n = s.atom_count();
-        return s.mode == "fixed" ? n : n * n * n + 100 * n;
+        return s.fixed_geometry() ? n : n * n * n + 100 * n;
     };
     std::stable_sort(order.begin(), order.end(),
                      [&](size_t a, size_t b)

@@ -9,7 +9,7 @@ CATCH2_SRCS = $(wildcard unitest/ut_*.cpp)
 ifneq ($(findstring mpi,$(BUILD_MODE)),)
 CATCH2_SRCS := $(filter-out unitest/ut_mpi_stubs.cpp unitest/ut_mtmbasis_model_equivalence.cpp,$(CATCH2_SRCS))
 else
-CATCH2_SRCS := $(filter-out unitest/ut_mtp_sgd_mpi.cpp unitest/ut_mtmbasis_transport_mpi.cpp unitest/ut_training_workflow_mpi.cpp,$(CATCH2_SRCS))
+CATCH2_SRCS := $(filter-out unitest/ut_property_mpi.cpp unitest/ut_mtp_sgd_mpi.cpp unitest/ut_mtmbasis_transport_mpi.cpp unitest/ut_training_workflow_mpi.cpp,$(CATCH2_SRCS))
 endif
 # This executable owns MPI initialization and GPU collective assertions.
 ifeq ($(filter mpi-cuda mpi-hip,$(BUILD_MODE)),)

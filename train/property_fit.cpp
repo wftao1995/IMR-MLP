@@ -135,12 +135,16 @@ class Engine
         training.observations.clear();
         bool fit = false;
         for (size_t i = 0; i < p.observations.size(); ++i)
-            if (p.observations[i].role == "fit" || p.observations[i].role == "guard")
+        {
+            const auto &o = p.observations[i];
+            if (o.role == "guard" || (o.role == "fit" && (o.weight > 0 || o.lower || o.upper ||
+                                                          o.rmse_max || o.relative_increase)))
             {
                 training.observations.push_back(p.observations[i]);
                 original_observations.push_back(i);
                 fit |= p.observations[i].role == "fit" && p.observations[i].weight > 0;
             }
+        }
         if (!fit)
             throw std::invalid_argument("Property fitting needs a positive-weight fit observation");
         affine = bool(adapter);
@@ -237,18 +241,21 @@ class Engine
             }
         }
         const double k = std::min<double>(n, use_cache ? 128 : 256);
-        const double bytes = alm ? sizeof(double) * (40. * n + 4. * constraints.size())
-                             : subspace
-                                 ? sizeof(double) * (n * k * 4 + 3. * n * (constraints.size() + 1) +
-                                                     (constraints.size() + 4) * k * k * 3)
-                             : !affine ? 64. * n * n + 24. * n * constraints.size()
-                                       : double(n) * n * 8 *
-                                             (std::count_if(constraints.begin(), constraints.end(),
-                                                            [](const auto &c)
-                                                            {
-                                                                return c.component < 0;
-                                                            }) +
-                                              5);
+        // Dense affine constraints retain coefficients and dense Jacobian work arrays.
+        const double constraint_vectors = 4. * sizeof(double) * n * constraints.size();
+        const double bytes =
+            alm        ? sizeof(double) * (40. * n + 4. * constraints.size())
+            : subspace ? sizeof(double) * (n * k * 4 + 3. * n * (constraints.size() + 1) +
+                                           (constraints.size() + 4) * k * k * 3)
+            : !affine  ? 64. * n * n + 24. * n * constraints.size()
+                       : double(n) * n * 8 *
+                                 (std::count_if(constraints.begin(), constraints.end(),
+                                                [](const auto &c)
+                                                {
+                                                   return c.component < 0;
+                                                }) +
+                                  5) +
+                             constraint_vectors;
         const double total_bytes =
             bytes + evaluation.result().execution.at("managed_workspace_bytes_max");
         Detail::record(Detail::Metric::ManagedPeak, total_bytes);
@@ -1171,7 +1178,8 @@ FitResult fit_properties(Potentials::AnyPotential &pot, const PropertyProblem &p
         context.select(z, start);
         const double tol = p.options.tolerance;
         const auto solver_start = std::chrono::steady_clock::now();
-        result.stopping_reason = engine.subspace || engine.alm ? "iteration_limit" : "solver_stopped";
+        result.stopping_reason =
+            engine.subspace || engine.alm ? "iteration_limit" : "solver_stopped";
         if (engine.alm)
             solve_alm(context, z, result);
         else if (engine.subspace &&
@@ -1332,17 +1340,22 @@ FitResult fit_properties(Potentials::AnyPotential &pot, const PropertyProblem &p
                     }
                     consider(lo * solution.terminal);
                 }
-                if (!(best_value < current.objective - 1e-12 * std::max(1., current.objective)))
+                const bool stalled =
+                    current.objective - best_value <= 1e-12 * std::max(1., current.objective);
+                if (best_value < current.objective)
+                {
+                    z = std::move(best);
+                    auto accepted = engine.cached ? std::move(best_sample) : engine.evaluate(z);
+                    context.record(z, accepted);
+                    context.select(z, accepted);
+                    if (engine.cached)
+                        cached_current = std::move(accepted);
+                }
+                if (stalled)
                 {
                     result.stopping_reason = "objective_stalled";
                     break;
                 }
-                z = std::move(best);
-                auto accepted = engine.cached ? std::move(best_sample) : engine.evaluate(z);
-                context.record(z, accepted);
-                context.select(z, accepted);
-                if (engine.cached)
-                    cached_current = std::move(accepted);
             }
             // The final selected point is certified below, including when a
             // held-out validation observation selects an earlier candidate.

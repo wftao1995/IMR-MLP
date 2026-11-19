@@ -15,7 +15,7 @@ namespace Training
 // choices in the property problem never alter the owning trainer's settings.
 class PropertyTrainingObjective
 {
-    std::optional<Properties::PropertyProblem> supplied_, problem_, fit_;
+    std::optional<Properties::PropertyProblem> supplied_, problem_, fit_, validation_;
     bool configured_ = false, active_ = false, relaxed_ = false, retrying_ = false;
     bool trial_failed_ = false;
     double failed_distance_ = 0;

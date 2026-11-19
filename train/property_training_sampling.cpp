@@ -35,11 +35,14 @@ double PropertyTrainingObjective::evaluate_sampled(Potentials::AnyPotential &res
                     observation.weight *= double(multiplicities[i]) * groups / groups_per_update;
                     sampled.observations.push_back(std::move(observation));
                 }
-            PropertyEvaluation context(potential, sampled, false);
+            const bool check_stability =
+                !gradient && relaxed_ && sampled.options.solver == "alm_lbfgs";
+            PropertyEvaluation context(potential, sampled, false, check_stability);
             loss = weight * context.result().loss;
             if (gradient)
                 *gradient = weight * context.loss_gradient();
-        });
+        },
+        &*fit_);
 #ifdef IMRMLP_MPI
     MPI_Bcast(&loss, 1, MPI_DOUBLE, 0, mpi.comm);
     if (gradient)

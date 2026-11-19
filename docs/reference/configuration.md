@@ -376,6 +376,7 @@ training weights are described in the [HVP guide](../advanced/hvp-training.md).
 | `fit:bfgs_conv_tol` | float | 1e-3 | BFGS convergence tolerance (function change) |
 | `fit:bfgs_grad_tol` | float | 1e-3 | BFGS gradient norm tolerance |
 | `fit:bfgs_step_tol` | float | 1e-3 | BFGS step size tolerance |
+| `fit:scaled_step_max` | float | 0 | Maximum L-BFGS step in optimizer coordinates (`0` means no user cap) |
 | `fit:bfgs_maxiteration` | int | 1000 | BFGS maximum iterations |
 | `fit:bfgs_iteration_offset` | int | 0 | Add this offset to accepted-iteration logs/checkpoint names after a coefficient restart; ALGLIB history is reset |
 | `fit:linear_fit_bfgs` | bool | no | Refit at iterations 25, 100, 200 of each ALGLIB BFGS stage and at training end; ALGLIB counts accepted iterations across refit restarts |

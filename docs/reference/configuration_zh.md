@@ -366,6 +366,7 @@ MiB 为 2^20 字节，详见 [trainmtp GPU 训练](../development/trainmtp-gpu_z
 | `fit:bfgs_conv_tol` | float | 1e-3 | BFGS 收敛容差（函数变化） |
 | `fit:bfgs_grad_tol` | float | 1e-3 | BFGS 梯度范数容差 |
 | `fit:bfgs_step_tol` | float | 1e-3 | BFGS 步长容差 |
+| `fit:scaled_step_max` | float | 0 | 优化器坐标中的 L-BFGS 最大步长（`0` 表示不设用户上限） |
 | `fit:bfgs_maxiteration` | int | 1000 | BFGS 最大迭代次数 |
 | `fit:bfgs_iteration_offset` | int | 0 | 系数重启后给已接受迭代日志和检查点编号增加偏移；ALGLIB 历史会重置 |
 | `fit:linear_fit_bfgs` | bool | no | ALGLIB BFGS 在各阶段第 25、100、200 步及训练结束时线性拟合；ALGLIB 按已接受迭代计数，拟合后重启并保留累计步数 |

@@ -242,6 +242,7 @@ class Trainer_MTP : public ConnectSettings
     double bfgs_conv_tol = 1e-3;
     double bfgs_grad_tol = 1e-3;
     double bfgs_step_tol = 1e-3;
+    double scaled_step_max = 0.;
     int bfgs_m = 5;
     bool bfgs_rescale_final = false;
     bool final_linear_refit = true;

@@ -19,16 +19,8 @@ double PropertyTrainingObjective::validation_score(Potentials::AnyPotential &res
         potential,
         [&]
         {
-            auto validation = problem_->observation_view();
-            validation.observations = problem_->observations;
-            std::erase_if(validation.observations,
-                          [](const Observation &o)
-                          {
-                              return o.role != "validation" || o.weight == 0;
-                          });
-            for (auto &o : validation.observations)
-                o.role = "fit";
-            PropertyEvaluation context(potential, validation, false);
+            PropertyEvaluation context(potential, *validation_, false,
+                                       validation_->options.solver == "alm_lbfgs");
             score = context.result().loss;
             if (validation_mode == "joint")
             {
@@ -38,7 +30,8 @@ double PropertyTrainingObjective::validation_score(Potentials::AnyPotential &res
                 score = validation_efs_weight * std::pow(efs_score / validation_efs_scale, 2) +
                         validation_property_weight * score;
             }
-        });
+        },
+        &*validation_);
 #ifdef IMRMLP_MPI
     MPI_Bcast(&score, 1, MPI_DOUBLE, 0, mpi.comm);
 #endif

@@ -1,5 +1,6 @@
 #include "property_problem.h"
 #include "property_sources.h"
+#include "property_checks.h"
 #include "tools/picojson.h"
 #include "io/gpio.h"
 #include "io/gpio_session.h"
@@ -571,7 +572,8 @@ PropertyProblem PropertyProblem::from_json(const std::string &text, const std::s
             state.step = number_at(r, "step", state.step);
             if (r.count("iterations"))
                 state.iterations = integer(r.at("iterations"));
-            if (r.count("movable"))
+            state.movable_specified = r.count("movable");
+            if (state.movable_specified)
                 for (const auto &x : array(r.at("movable")))
                     state.movable.push_back(integer(x));
             if (r.count("constraint_matrix"))
@@ -660,7 +662,7 @@ PropertyProblem PropertyProblem::from_json(const std::string &text, const std::s
                 const auto *found = entry->second;
                 const auto &a = found->atoms;
                 const int atoms = found->atom_count();
-                if (found->mode != "fixed")
+                if (!found->fixed_geometry())
                     bad("EFS reference labels require fixed states");
                 if ((channel == "energy_per_atom" && !a.has_energy()) ||
                     (channel == "force" && a.forces_.size() != size_t(atoms)) ||
@@ -686,7 +688,7 @@ PropertyProblem PropertyProblem::from_json(const std::string &text, const std::s
                     double target = channel == "energy_per_atom" ? a.energy_ / atoms
                                     : channel == "force"
                                         ? a.forces_[k / 3][k % 3]
-                                        : -a.stress_(k / 3, k % 3) / a.get_volume();
+                                        : -a.stress_(k / 3, k % 3) / Detail::positive_volume(a);
                     if (channel == "energy_per_atom")
                     {
                         Expression sum;
@@ -798,7 +800,7 @@ void PropertyProblem::validate() const
             bad("invalid relaxation controls");
         if ((s.mode == "volume" || s.mode == "strain") && !s.atoms.is_fully_periodic())
             bad("cell relaxation requires full periodicity");
-        if ((!s.movable.empty() || s.constraint_matrix.size()) &&
+        if ((s.restricts_motion() || s.constraint_matrix.size()) &&
             (s.mode != "atoms" || !s.relax_atoms))
             bad("linear/movable constraints require atomic-only relaxation");
         std::set<int> movable;
@@ -843,7 +845,7 @@ void PropertyProblem::validate() const
         for (const auto &block : o.efs_blocks)
         {
             auto state = ids.find(block.state);
-            if (state == ids.end() || state->second->mode != "fixed" ||
+            if (state == ids.end() || !state->second->fixed_geometry() ||
                 block.atoms != state->second->atom_count() || block.begin != compact_count ||
                 (block.channel != "energy_per_atom" && block.channel != "force" &&
                  block.channel != "stress") ||
@@ -885,7 +887,7 @@ bool affine_expression(const Expression &e, const PropertyProblem &p)
                                {
                                    return s.id == e.state;
                                });
-        return it != p.state_list().end() && it->mode == "fixed";
+        return it != p.state_list().end() && it->fixed_geometry();
     }
     if (e.kind == Expression::Sum)
         return std::all_of(e.children.begin(), e.children.end(),

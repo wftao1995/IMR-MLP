@@ -151,6 +151,7 @@ void Trainer_MTP::InitSettings()
     Connect(bfgs_conv_tol, "bfgs_conv_tol");
     Connect(bfgs_grad_tol, "bfgs_grad_tol");
     Connect(bfgs_step_tol, "bfgs_step_tol");
+    Connect(scaled_step_max, "scaled_step_max");
     Connect(maxiter, "bfgs_maxiteration");
     Connect(bfgs_rescale_final, "bfgs_rescale", "", 1, 10);
     Connect(bfgs_set_scale, "set_scale", "", 1, 10);
@@ -3456,6 +3457,8 @@ void Trainer_MTP::RefitBFGS(const char *reason)
 // Optional diagonal Hessian preconditioning is applied to each L-BFGS solve.
 void Trainer_MTP::TrainNonLinearBFGS(int limit)
 {
+    if (!std::isfinite(scaled_step_max) || scaled_step_max < 0.)
+        GPERROR("fit:scaled_step_max must be finite and nonnegative");
     if (properties->needs_recovery())
     {
         properties->optimize(*p_mtp,
@@ -3537,6 +3540,11 @@ void Trainer_MTP::TrainNonLinearBFGS(int limit)
     try
     {
         alglib::minlbfgscreate(n_relax_coeffs, bfgs_m, x, bfgsstate);
+        double max_step = scaled_step_max;
+        if (properties->trial_step_max > 0 &&
+            (max_step == 0 || properties->trial_step_max < max_step))
+            max_step = properties->trial_step_max;
+        alglib::minlbfgssetstpmax(bfgsstate, max_step);
         alglib::minlbfgssetxrep(bfgsstate, true);
         AccumulateGard(loss_f_prev, loss_gard_mpi);
         if (bfgs_set_scale)
@@ -5230,7 +5238,7 @@ void Trainer_MTP::TrainSpeciesOnly()
                             "weight_L1",      "weight_L2",         "penalty_weight",
                             "bfgs_m",         "bfgs_conv_tol",     "bfgs_grad_tol",
                             "bfgs_step_tol",  "bfgs_maxiteration", "save_every",
-                            "save_to"})
+                            "save_to",        "scaled_step_max"})
         translated.Modify(key, effective[key]);
     translated.Modify("trainable_groups", "species");
     translated.Modify("do_orthogonalization", "false");
