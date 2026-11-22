@@ -850,7 +850,8 @@ void PickTensors::gen_alpha_index_times(
                     GPERROR("Missing scalar basic component in mtmbasis generation");
                 }
                 mid_tid_mapping[alpha_index_basic_map[tmpind]] = it;
-                alpha_moment_mapping_this.push_back(alpha_index_basic_map[tmpind]);
+                if (add_new_scalar_to_pot || alpha_gen_ids.count(it))
+                    alpha_moment_mapping_this.push_back(alpha_index_basic_map[tmpind]);
             }
         }
     }
@@ -1845,5 +1846,9 @@ void PickTensors::gen_alpha_index_times(
             GPERROR("A connection produced no rules in mtmbasis generation");
         }
         conn_rule_range[conn] = {rules_before, (int)alpha_index_times_this.size()};
+        // Other decompositions of this root share its component list. A new
+        // rule range can therefore invalidate its previously scored choice.
+        if (tid < last_scored_connection.size())
+            last_scored_connection[tid] = {};
     }
 }

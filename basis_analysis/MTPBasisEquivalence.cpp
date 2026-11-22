@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: MIT
 
 #include "MTPBasisEquivalence.h"
+#include "MTPBasisPolynomial.h"
 
 #include "potentials/potential_mtp.h"
 
 #include <boost/multiprecision/cpp_dec_float.hpp>
-#include <boost/multiprecision/cpp_int.hpp>
 #include <boost/rational.hpp>
 
 #include <algorithm>
@@ -28,11 +28,10 @@ namespace BasisAnalysis
 namespace
 {
 
-using Integer = boost::multiprecision::cpp_int;
+using detail::Integer;
+using detail::Monomial;
+using detail::Polynomial;
 using Rational = boost::rational<Integer>;
-using BasicKey = std::array<int, 4>;
-using Monomial = std::vector<BasicKey>;
-using Polynomial = std::map<Monomial, Integer>;
 using RationalPolynomial = std::map<Monomial, Rational>;
 using Combination = std::map<int, Rational>;
 
@@ -114,8 +113,8 @@ void validate_definition(const MTPBasisDefinition &definition)
         throw std::runtime_error("alpha_moment_mapping is empty");
 
     std::vector<char> ready(definition.moments_count, 0);
+    std::vector<char> consumed(definition.moments_count, 0);
     std::fill(ready.begin(), ready.begin() + basic_count, 1);
-    int previous_target = basic_count - 1;
     for (const auto &rule : definition.rules)
     {
         for (int field : {0, 1, 3})
@@ -127,11 +126,11 @@ void validate_definition(const MTPBasisDefinition &definition)
             throw std::runtime_error("alpha_index_times contains a non-positive coefficient");
         if (!ready[rule[0]] || !ready[rule[1]])
             throw std::runtime_error("alpha_index_times is not topologically ordered");
-        if (rule[3] < basic_count || rule[0] >= rule[3] || rule[1] >= rule[3] ||
-            rule[3] < previous_target)
-            throw std::runtime_error("alpha_index_times has an invalid or decreasing target");
+        consumed[rule[0]] = consumed[rule[1]] = 1;
+        if (rule[3] < basic_count || consumed[rule[3]])
+            throw std::runtime_error(
+                "alpha_index_times accumulates into a basic or already consumed moment");
         ready[rule[3]] = 1;
-        previous_target = rule[3];
     }
     for (int moment = basic_count; moment < definition.moments_count; ++moment)
     {
@@ -169,10 +168,26 @@ std::vector<char> find_reachable_moments(const MTPBasisDefinition &definition)
     return reachable;
 }
 
-ExpandedBasis expand_basis(const MTPBasisDefinition &definition)
+ExpandedBasis expand_basis(const MTPBasisDefinition &definition, int max_factors = 0)
 {
     validate_definition(definition);
     const int basic_count = static_cast<int>(definition.basic.size());
+    if (max_factors)
+    {
+        // All rule weights are positive, so the maximum degree cannot cancel.
+        // Reject long products before allocating their expanded monomials.
+        std::vector<int> degrees(definition.moments_count, 0);
+        std::fill_n(degrees.begin(), basic_count, 1);
+        for (const auto &[left, right, weight, target] : definition.rules)
+            degrees[target] = std::max(degrees[target],
+                                       std::min(max_factors + 1, degrees[left] + degrees[right]));
+        for (size_t i = 0; i < definition.scalars.size(); ++i)
+        {
+            if (degrees[definition.scalars[i]] > max_factors)
+                throw std::runtime_error(fmt::format("scalar {} (moment {}): more than {} factors",
+                                                     i, definition.scalars[i], max_factors));
+        }
+    }
     const auto reachable = find_reachable_moments(definition);
 
     ExpandedBasis result;
@@ -195,12 +210,14 @@ ExpandedBasis expand_basis(const MTPBasisDefinition &definition)
         scalar_positions[definition.scalars[i]].push_back(i);
 
     std::vector<int> remaining_uses(definition.moments_count, 0);
+    std::vector<int> remaining_writes(definition.moments_count, 0);
     for (const auto &rule : definition.rules)
     {
         if (!reachable[rule[3]])
             continue;
         ++remaining_uses[rule[0]];
         ++remaining_uses[rule[1]];
+        ++remaining_writes[rule[3]];
     }
     for (int scalar : definition.scalars)
         ++remaining_uses[scalar];
@@ -237,30 +254,23 @@ ExpandedBasis expand_basis(const MTPBasisDefinition &definition)
             capture_scalars(i);
     }
 
-    int open_target = -1;
-    auto finish_target = [&]()
-    {
-        if (open_target >= 0)
-            capture_scalars(open_target);
-    };
     for (const auto &rule : definition.rules)
     {
-        if (!reachable[rule[3]])
+        const int target = rule[3];
+        if (!reachable[target])
             continue;
-        if (rule[3] != open_target)
-        {
-            finish_target();
-            open_target = rule[3];
-            moments[open_target] = std::make_unique<Polynomial>();
-        }
+        if (!moments[target])
+            moments[target] = std::make_unique<Polynomial>();
         if (!moments[rule[0]] || !moments[rule[1]])
             throw std::runtime_error("internal error: released MTP moment still has a consumer");
-        add_polynomial(*moments[open_target],
+        add_polynomial(*moments[target],
                        multiply_polynomials(*moments[rule[0]], *moments[rule[1]], rule[2]));
         consume(rule[0]);
         consume(rule[1]);
+        // Level-group ordering can interleave several independent target sums.
+        if (--remaining_writes[target] == 0)
+            capture_scalars(target);
     }
-    finish_target();
 
     std::set<Polynomial> unique_scalars;
     for (const auto &scalar : result.scalars)
@@ -412,6 +422,12 @@ MTPBasisTransformEntry transform_entry(int source, int target, const Rational &c
 }
 
 } // namespace
+
+std::vector<detail::Polynomial>
+detail::expand_mtp_scalar_polynomials(const MTPBasisDefinition &definition, int max_factors)
+{
+    return expand_basis(definition, max_factors).scalars;
+}
 
 MTPBasisDefinition mtp_basis_definition(const Potentials::PotMTP &potential)
 {

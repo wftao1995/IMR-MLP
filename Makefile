@@ -87,7 +87,7 @@ OBJAPP = property_commands.o model_bundle_app.o apps.o convstr.o calc_efs.o calc
 		split_set.o calc_ferr.o \
 		calc_neb.o calc_dimer.o mlpnroptimize.o mtp2spline.o adjustpot.o testpot.o \
 		mlpphdisp.o nnmtp.o calc_prop.o calc_descriptors.o \
-		mtpcoeffsremap.o getidealpos.o \
+		mtpcoeffsremap.o mtp2alphapool.o getidealpos.o \
 		relaxstr2.o genmtm.o modefollowing.o trjsmooth_fft.o \
 		removedup.o trainmtp.o train_nlpot.o \
 		initmtpm.o cellutils.o sameq.o \
@@ -148,7 +148,7 @@ OBJREL = dimer_new.o neb.o neb_solver.o neb_symmetry.o neb_perturbation.o neb_re
 
 OBJCORR = CorrelationAnalyzer.o DescriptorCollector.o Decorrelator.o \
           ThresholdPruning.o ClusterRepresentative.o IterativeGreedyVIF.o \
-          DiagnosticReport.o BasisAnalyzer.o MTPBasisEquivalence.o MTPSelection.o
+          DiagnosticReport.o BasisAnalyzer.o MTPBasisEquivalence.o MTPAlphaPool.o MTPSelection.o
 
 OBJLIB = $(OBJPOT) $(OBJDESC) $(OBJIO) $(OBJCP) $(OBJBASE) $(OBJMISC) $(OBJREL) $(OBJAPP) $(OBJMTM) $(OBJTRAIN) $(OBJAL) $(OBJCORR)
 

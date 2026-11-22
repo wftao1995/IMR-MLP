@@ -87,9 +87,11 @@ The contraction objective is `w1 * moments_count + w2 * rules_count`, with defau
 | `mode` | Search | Budget and behavior |
 |---|---|---|
 | `0` | Simulated annealing | `T_init`, `maxiter`; the default mode |
-| `1` | Random starts plus local search | `maxiter` |
+| `1` | Random starts plus local search | `maxiter` restarts, two coordinate sweeps per start. Each sweep accepts improvements over the current local choice. A new global best writes a checkpoint. |
 | `2` | Genetic search | `popsize`, `childsize`, `maxiter` and mutation/exchange settings |
 | `3` | Coordinate descent | Search each branch until a sweep makes no improvement; `maxiter` does not currently limit sweeps |
+
+See [mode 1 scheduling and time limits](mtmbasis-search.md) for the optional rule-order search.
 
 `--potfile` sets the output prefix: the example writes `basis.mtp_<number>`; the default prefix is `potential.mtp`. Initial and improving candidates are saved, so a round without an improvement writes no new file and the numbering has gaps. Select a template using the logged moments, rules and score, and record the exact filename rather than relying on an ambiguous wildcard.
 

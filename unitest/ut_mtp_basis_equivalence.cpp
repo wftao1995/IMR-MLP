@@ -280,6 +280,12 @@ TEST_CASE("MTP basis comparison rejects invalid schedules", "[mtp-basis][topolog
     invalid.rules[0][2] = 0;
     REQUIRE_THROWS_WITH(BasisAnalysis::compare_mtp_bases(invalid, item_target()),
                         Catch::Matchers::ContainsSubstring("non-positive"));
+
+    invalid = item_source();
+    invalid.rules[1] = {2, 0, 1, 3};
+    invalid.rules.push_back({0, 0, 1, 2});
+    REQUIRE_THROWS_WITH(BasisAnalysis::compare_mtp_bases(invalid, item_target()),
+                        Catch::Matchers::ContainsSubstring("already consumed"));
 }
 
 TEST_CASE("MTP basis comparison handles a production-sized fixture", "[mtp-basis][fixture]")

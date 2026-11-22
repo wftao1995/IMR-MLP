@@ -2206,6 +2206,34 @@ input or mapping/write failure.
 
 
 
+### `mtp2alphapool` — Export an alpha pool in template scalar order
+
+```bash
+imrmlp mtp2alphapool final.mtp
+```
+
+Supply a classic MTP template or trained potential. The default output is
+`alphapool.dat` in the working directory. Use `--output FILE` to choose a path
+and `--overwrite` to replace an existing result. Block `Bid: i` corresponds to
+the input's zero-based `alpha_moment_mapping[i]`. Each contraction matches the
+scalar's exact integer polynomial, including scalars with zero fitted weight.
+The exported level uses the default μ, ν and factor-count weights (2, 1, 2).
+
+Run these commands in the directory containing `final.mtp` and the exported pool to rebuild and check item equivalence.
+
+```bash
+printf 'add_new_scalar_to_pot false\nmode 0\nmaxiter 0\n' > rebuild.ini
+imrmlp mtmbasis rebuild.ini --alphapool alphapool.dat --potfile rebuilt.mtp
+imrmlp mtpbasis --source final.mtp --target rebuilt.mtp_0 --equivalence item
+```
+
+Disabling extra scalar outputs preserves a pruned basis. Rebuilding can reorder
+the scalars. The result `MTP basis relation: item` confirms an exact bijection.
+The overall comparison also checks radial compatibility, so species counts and
+radial settings in trained models can affect that verdict. Export fails and
+preserves any existing file if a scalar has more than seven factors, has no
+single-contraction representation, or duplicates another scalar.
+
 ### `mtmbasis` — Generate Moment Tensor Basis
 
 For a runnable route from basis generation through ordinary MTP fitting,
@@ -2250,6 +2278,9 @@ Pool-only modes are useful for staging expensive basis enumeration:
 | `--advanced-sample` | `-as` | false | Dimension-aware sampling controlled by `sample_rates`. |
 | `--potfile` | `-pot` | `potential.mtp` | Output prefix for candidate bases; each accepted candidate is written as `<prefix>_<iteration>`. |
 | `--convert` | | false | Legacy conversion path; marked "not working" in the implementation. |
+
+Mode 1 supports `mode1_schedule off/after/during` and the soft time limit
+`mode1_seconds`. See the [basis search guide](../advanced/mtmbasis-search.md).
 
 ---
 

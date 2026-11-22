@@ -17,6 +17,9 @@
 #include "mtm.h"
 #include "tools/mtp_metadata.h"
 #include "ga_population.h"
+#include "random_restart.h"
+#include "rule_schedule.h"
+#include <chrono>
 #include <fstream>
 #include <bitset>
 #include <stack>
@@ -1012,6 +1015,19 @@ void PickTensors::create_collection(int tensorid, SingleTreeCollection &collecti
 
 void PickTensors::GAsearch()
 {
+    const auto search_start = std::chrono::steady_clock::now();
+    if (mode1_schedule != "off" && mode1_schedule != "after" && mode1_schedule != "during")
+        GPERROR("mode1_schedule must be off, after or during");
+    if (!std::isfinite(mode1_seconds) || mode1_seconds < 0 ||
+        (mode != 1 && (mode1_schedule != "off" || mode1_seconds != 0)))
+        GPERROR("mode1 scheduling and its nonnegative time budget require mode=1");
+    const bool scheduling = mode1_schedule != "off";
+    auto stop = [&]()
+    {
+        return mode1_seconds > 0 &&
+               std::chrono::duration<double>(std::chrono::steady_clock::now() - search_start)
+                       .count() >= mode1_seconds;
+    };
     if (mode < 0 || mode > 3)
         GPERROR("mtmbasis mode must be between 0 and 3");
     if (!std::isfinite(w1) || !std::isfinite(w2) || w1 < 0.0 || w2 < 0.0 ||
@@ -1241,7 +1257,16 @@ void PickTensors::GAsearch()
     std::pair<int, int> fitness_best; // moments_count, times_count
 
     {
-        fitness_best = build_pot_from_tree(initial_guess, collections);
+        if (scheduling)
+        {
+            auto anchor = initial_guess;
+            double score;
+            fitness_best = evaluate_tree(
+                anchor, collections,
+                mode1_schedule == "during" ? Evaluation::Scheduled : Evaluation::Structural, score);
+        }
+        else
+            fitness_best = build_pot_from_tree(initial_guess, collections);
     }
     std::vector<int> target_pos;
     for (int i = 0; i < ga_upperlim.size(); ++i)
@@ -1291,10 +1316,6 @@ void PickTensors::GAsearch()
         return;
     }
     auto pickpos = std::uniform_int_distribution<int>(0, target_pos.size() - 1);
-    auto lambda_pick_1 = [&](const std::pair<int, int> &current)
-    {
-        return mtmbasis_detail::weighted_fitness_better(current, fitness_best, w1, w2);
-    };
     auto fitnessfun = [&](double fval, double fbestval)
     {
         return 1.0 - 1.0 / (1.0 + exp(-k_fit * (fval - fbestval) + c_fit));
@@ -1355,40 +1376,55 @@ void PickTensors::GAsearch()
     {
         std::vector<int> s(ga_upperlim.size(), 0);
         iota(s.begin(), s.end(), 0);
-        for (int iter = 0; iter < maxiter; ++iter)
+        if (scheduling)
+            s = target_pos;
+        for (int iter = 0; iter < maxiter && !stop(); ++iter)
         {
-            // choose a guess randomly
-            for (int i = 0; i < ga_upperlim.size(); ++i)
+            if (scheduling && restart && iter == 0)
             {
-                if (ga_upperlim[i] == -1)
+                // A saved selection can mark a currently pruned gene as -1.
+                // Supply its first branch if a later move reactivates it.
+                for (int pos : s)
+                    initial_guess[pos] = std::max(0, initial_guess[pos]);
+            }
+            else
+            {
+                for (int pos = 0; pos < static_cast<int>(ga_upperlim.size()); ++pos)
                 {
-                    initial_guess[i] = -1;
-                }
-                else
-                {
-                    auto rng = std::uniform_int_distribution<int>(0, ga_upperlim[i]);
-                    initial_guess[i] = rng(mtd);
+                    if (scheduling && (pos < rstart || pos > rstop))
+                        continue;
+                    initial_guess[pos] =
+                        ga_upperlim[pos] < 0
+                            ? -1
+                            : std::uniform_int_distribution<int>(0, ga_upperlim[pos])(mtd);
                 }
             }
-            // optimize it
             shuffle(s.begin(), s.end(), mtd);
-            for (int k = 0; k < 2; ++k)
-                for (auto picked : s)
+            if (mode1_schedule == "during")
+            {
+                auto screen = [&](std::vector<int> &trial)
                 {
-                    // for an initial guess, pick a random position, find its best, then another
-                    int best = initial_guess[picked];
-                    for (int i = 0; i <= ga_upperlim[picked]; ++i)
+                    double unused;
+                    return evaluate_tree(trial, collections, Evaluation::Screen, unused);
+                };
+                auto refine = [&](std::vector<int> &trial)
+                {
+                    double score;
+                    auto counts = evaluate_tree(trial, collections, Evaluation::Scheduled, score);
+                    return std::pair{counts, score};
+                };
+                mtmbasis_detail::optimize_scheduled_restart(initial_guess, ga_upperlim, s, w1, w2,
+                                                            screen, refine, stop,
+                                                            branch_disagreements);
+            }
+            else
+                mtmbasis_detail::optimize_random_restart(
+                    initial_guess, ga_upperlim, s, w1, w2,
+                    [&](std::vector<int> &trial)
                     {
-                        initial_guess[picked] = i;
-                        auto fitness = build_pot_from_tree(initial_guess, collections);
-                        if (lambda_pick_1(fitness))
-                        {
-                            best = i;
-                            fitness_best = fitness;
-                        }
-                    }
-                    initial_guess[picked] = best;
-                }
+                        return build_pot_from_tree(trial, collections);
+                    },
+                    stop);
             report_iteration_progress(iter + 1);
         }
     }
@@ -1903,6 +1939,8 @@ void PickTensors::save_pool(const std::string &filename, std::vector<alpha_index
         ofs << "\n";
     }
     ofs.close();
+    if (!ofs)
+        GPERROR((std::string) "Cannot write mtmbasis alpha pool output: " + filename);
 }
 
 /**
@@ -2098,64 +2136,51 @@ std::pair<int, int>
 PickTensors::build_pot_from_tree(std::vector<int> &select,
                                  std::vector<SingleTreeCollection> &collections_this)
 {
-    // 1. pick one by one, and reduce trees step by step
-    // _DEBUG_OUTPUT_(select.size());
-    // Per-candidate tree state as flat arrays instead of std::sets: the
-    // search loop rebuilds this state for every candidate, and the set-based
-    // version cost ~10k heap allocations per call.
+    double unused;
+    return evaluate_tree(select, collections_this, Evaluation::Structural, unused);
+}
+
+std::pair<int, int> PickTensors::evaluate_tree(std::vector<int> &select,
+                                               std::vector<SingleTreeCollection> &collections_this,
+                                               Evaluation evaluation, double &score)
+{
     std::vector<char> decided_flags(tensor_pool.size(), 0);
     std::vector<char> tensor_used_flags(tensor_pool.size(), 0);
     std::vector<char> root_seen(tensor_pool.size(), 0);
     std::vector<alpha_decomp_connection> root_conn(tensor_pool.size());
     std::vector<alpha_decomp_connection> conns_in_use_curr;
-    std::vector<int> tensors_in_use;
     auto add_conn = [&](const alpha_decomp_connection &conn)
     {
         if (root_seen[conn[0]])
         {
             if (root_conn[conn[0]] != conn)
-            {
                 GPERROR("Conflicting decompositions selected for one tensor in mtmbasis");
-            }
             return;
         }
         root_seen[conn[0]] = 1;
         root_conn[conn[0]] = conn;
         conns_in_use_curr.push_back(conn);
+        for (int tid : conn)
+            tensor_used_flags[tid] = 1;
     };
     for (const auto &conn : conns_must_use_first)
         add_conn(conn);
     for (int t : tensors_must_appear_first)
-    {
-        if (!tensor_used_flags[t])
-        {
+        if (tensor_pool[t].size() == 1)
             tensor_used_flags[t] = 1;
-            tensors_in_use.push_back(t);
-        }
-    }
     for (int t : decided_decomp_tensors_first)
         decided_flags[t] = 1;
 
-    std::map<int, alpha_decomp_connection> reassign_map;
-
-    // Branch overlay: this function must not mutate the shared `collections`
-    // (callers used to deep-copy the whole collection graph per evaluation,
-    // which dominated the search loop cost).  Only the chosen branch of each
-    // collection is ever rewritten, so keep those rewrites in a small
-    // per-call map keyed by (collection id, branch id) and read through it.
-    // The value is exactly what the former in-place write would have left.
-    std::map<std::pair<int, int>, std::set<alpha_decomp_connection>> branch_overlay;
-    auto branch_content = [&](int collection_id,
-                              int branch_id) -> const std::set<alpha_decomp_connection> &
+    // Keep the original collections intact. A checkpoint needs the exact pruned
+    // graph, including a lookahead branch invalidated before a fallback was chosen.
+    struct BranchEdit
     {
-        auto it = branch_overlay.find({collection_id, branch_id});
-        if (it != branch_overlay.end())
-        {
-            return it->second;
-        }
-        return collections_this[collection_id].connections[branch_id];
+        int selected = -1, invalidated = -1;
+        size_t offset = 0, count = 0;
     };
 
+    std::vector<BranchEdit> edits(select.size());
+    std::vector<alpha_decomp_connection> pruned_connections;
     // Scratch buffers reused across all prunes of one call: prune is the
     // per-iteration hot loop (~n_collections prunes per candidate), so avoid
     // per-prune allocations.  prune_visited uses a generation counter instead
@@ -2167,7 +2192,7 @@ PickTensors::build_pot_from_tree(std::vector<int> &select,
     std::vector<alpha_decomp_connection> prune_conns;
 
     auto prune_candidate_tree = [&](const std::set<alpha_decomp_connection> &source, int rootid,
-                                    std::set<alpha_decomp_connection> &out) -> bool
+                                    std::vector<alpha_decomp_connection> &out) -> bool
     {
         out.clear();
         if (mt_ids.count(rootid) || decided_flags[rootid])
@@ -2238,193 +2263,62 @@ PickTensors::build_pot_from_tree(std::vector<int> &select,
         {
             if (prune_visited[prune_roots[i]] == prune_gen)
             {
-                out.insert(prune_conns[i]);
+                out.push_back(prune_conns[i]);
             }
         }
         return true;
     };
 
-    auto choose_unique_branch = [&](int collection_id, int preferred,
-                                    std::set<alpha_decomp_connection> &out) -> int
-    {
-        const auto &branches = collections_this[collection_id].connections;
-        if (branches.empty())
-        {
-            return -1;
-        }
-        int rootid = collections_this[collection_id].rootid;
-        if (preferred < 0 || preferred >= (int)branches.size())
-        {
-            preferred = 0;
-        }
-        if (prune_candidate_tree(branch_content(collection_id, preferred), rootid, out))
-        {
-            return preferred;
-        }
-        for (int branch_id = 0; branch_id < (int)branches.size(); ++branch_id)
-        {
-            if (branch_id == preferred)
-            {
-                continue;
-            }
-            if (prune_candidate_tree(branch_content(collection_id, branch_id), rootid, out))
-            {
-                return branch_id;
-            }
-        }
-        return -1;
-    };
-
+    std::vector<alpha_decomp_connection> pruned;
+    bool chop_next = false;
     for (int i = 0; i < select.size(); ++i)
     {
-        // _DEBUG_OUTPUT_(collections_this[i].rootid);
-        int ibranch = select[i];
-        if (ibranch < 0)
-            continue;
-        // if ibranch larger than collection size, reduced it. This should not happened.
-        if (collections_this[i].connections.empty())
+        // Nothing changes the decided roots between a lookahead prune and the
+        // next collection. Prune here once and retain any invalidation for the log.
+        const bool chop_this = std::exchange(chop_next, false);
+        const auto &branches = collections_this[i].connections;
+        const int root = collections_this[i].rootid;
+        if (branches.empty())
         {
-            select[i] = -1;
+            if (chop_this || select[i] >= 0)
+                select[i] = -1;
             continue;
         }
-        if (collections_this[i].connections.size() <= ibranch)
+        if (select[i] < 0)
         {
-            ibranch = collections_this[i].connections.size() - 1;
-            // TODO: use this or not?
-            select[i] = ibranch;
+            if (chop_this && !prune_candidate_tree(branches[0], root, pruned))
+                edits[i].invalidated = 0;
+            continue;
         }
-        std::set<alpha_decomp_connection> conns_in_use;
-        ibranch = choose_unique_branch(i, ibranch, conns_in_use);
-        if (ibranch < 0)
+        const int preferred = std::min(select[i], static_cast<int>(branches.size()) - 1);
+        int ibranch = preferred;
+        if (!prune_candidate_tree(branches[preferred], root, pruned))
         {
-            GPERROR("Unable to select a unique decomposition tree in mtmbasis");
+            if (chop_this && preferred == select[i])
+                edits[i].invalidated = preferred;
+            for (ibranch = 0; ibranch < branches.size(); ++ibranch)
+                if (ibranch != preferred && prune_candidate_tree(branches[ibranch], root, pruned))
+                    break;
+            if (ibranch == branches.size())
+                GPERROR("Unable to select a unique decomposition tree in mtmbasis");
         }
         select[i] = ibranch;
-        if (conns_in_use.empty())
+        if (pruned.empty())
         {
             select[i] = -1;
             continue;
         }
-        branch_overlay[{i, ibranch}] = conns_in_use;
-        // std::set<int> tensors_in_use;
-        for (auto &it : conns_in_use)
+        edits[i].selected = ibranch;
+        edits[i].offset = pruned_connections.size();
+        edits[i].count = pruned.size();
+        pruned_connections.insert(pruned_connections.end(), pruned.begin(), pruned.end());
+        for (const auto &conn : pruned)
         {
-            add_conn(it);
-            decided_flags[it[0]] = 1;
-            for (int t : {it[0], it[1], it[2]})
-            {
-                if (!tensor_used_flags[t])
-                {
-                    tensor_used_flags[t] = 1;
-                    tensors_in_use.push_back(t);
-                }
-            }
-            if (reassign)
-            {
-                reassign_map[it[0]] = it;
-            }
+            add_conn(conn);
+            decided_flags[conn[0]] = 1;
         }
-        // _DEBUG_OUTPUT_("GEN1");
-        // dump_all();
-        // gen_alpha_index_times(tensors_in_use, conns_in_use, bi_id_map,
-        //             alpha_moments_count,
-        //             alpha_index_times_count,
-        //             alpha_index_times,
-        //             alpha_times_flag,
-        //             alpha_moment_mapping);
-        // _DEBUG_OUTPUT_("REDUCE");
-        /**
-         * @brief reduce the tree
-         * TODO: adjust select array
-         */
-        // reduce tree and adjust select array, only need to chop jselect
-        if (chop_trees && i >= chop_start)
-            for (int j = i + 1; j < std::min((int)select.size(), i + 2); ++j)
-            {
-                int rootj = collections_this[j].rootid;
-                int jselect = select[j];
-                if (jselect < 0)
-                    jselect = 0;
-                if (collections_this[j].connections.empty())
-                {
-                    select[j] = -1;
-                    continue;
-                }
-                // overlay write instead of in-place mutation of the shared tree.
-                // prune is monotone and idempotent, so when it succeeds here
-                // collection j re-derives the identical pruned tree from the
-                // original branch during its own choose; only the failure
-                // (invalidation) case needs to be recorded to preserve the
-                // fallback-branch behavior.
-                if (jselect >= (int)collections_this[j].connections.size())
-                {
-                    continue;
-                }
-                std::set<alpha_decomp_connection> pruned_tree;
-                if (!prune_candidate_tree(branch_content(j, jselect), rootj, pruned_tree))
-                {
-                    branch_overlay[{j, jselect}].clear();
-                }
-            }
-        // this will loop entire collections
-        // for (int j = i+1; j < min((int)select.size(), i+2); ++j) {
-        //     int rootj = collections_this[j].rootid;
-
-        //     for (auto &connections : collections_this[j].connections) {
-        //         for (auto it = connections.begin(); it != connections.end(); ) {
-        //             if (decided_decomp_tensors.count((*it)[0])) {
-        //                 it = connections.erase(it);
-        //             } else {
-        //                 ++it;
-        //             }
-        //         }
-        //         // remove isolated ones who can not connected to root
-        //         // todo: do this in previous step
-        //         // std::set<alpha_decomp_connection> flags;
-        //         std::set<int> ccs;
-        //         ccs.insert(rootj);
-        //         for (auto &k : connections) {
-        //             if (k[0] == rootj) {
-        //                 ccs.insert(k[1]);
-        //                 ccs.insert(k[2]);
-        //                 break;
-        //             }
-        //         }
-        //         bool nf = true;
-        //         while(nf) {
-        //             nf = false;
-        //             for (auto &k : connections) {
-        //                 if (ccs.count(k[0]) && (ccs.count(k[1]) == 0 || ccs.count(k[2]) == 0)) {
-        //                     nf = true;
-        //                     ccs.insert(k[1]);
-        //                     ccs.insert(k[2]);
-        //                     // flags.insert(k);
-        //                 }
-        //             }
-        //         }
-        //         for (auto it = connections.begin(); it != connections.end(); ) {
-        //             if (ccs.count((*it)[0]) == 0) {
-        //                 // _DEBUG_OUTPUT_("ORPHAN");
-        //                 // _DEBUG_std::vector_(*it)
-        //                 it = connections.erase(it);
-        //             } else {
-        //                 ++it;
-        //             }
-        //         }
-        //     }
-        //     // node: do not use this to keep consistency
-        //     // int ccc = collections_this[j].connections.size();
-        //     // stable_sort(collections_this[j].connections.begin(), collections_this[j].connections.end());
-        //     // collections_this[j].connections.erase(unique(collections_this[j].connections.begin(),
-        //     //         collections_this[j].connections.end()),
-        //     //         collections_this[j].connections.end());
-        //     // if (collections_this[j].connections.size() != ccc) {
-        //     //     _DEBUG_OUTPUT_("GOTCLT");
-        //     // }
-        // }
-        //
+        chop_next = chop_trees && i >= chop_start;
     }
-    std::set<int> tensorpool_used_this;
 
     auto candidate_would_save = [&](int moments_count, int rules_count)
     {
@@ -2433,76 +2327,75 @@ PickTensors::build_pot_from_tree(std::vector<int> &select,
             w1, w2);
     };
 
-    // Incremental generation: connections processed in earlier evaluations
-    // are skipped inside gen_alpha_index_times (their moments and rules are
-    // already in the persistent state); only new connections generate.
-    auto t_gen0 = std::chrono::steady_clock::now();
-    int global_moments_count = next_moment_id_persist;
-    int global_rules_count = static_cast<int>(alpha_index_times_persist.size());
-    gen_alpha_index_times(tensors_in_use, conns_in_use_curr, bi_id_map_persist,
-                          global_moments_count, global_rules_count, alpha_index_times_persist,
-                          alpha_times_flag_persist, alpha_moment_mapping_persist,
-                          tensorpool_used_this, mid_tid_mapping_persist);
-    next_moment_id_persist = global_moments_count;
-
-    // Candidate counts from the per-root moment lists and per-connection rule
-    // ranges.  Moments are shared across decompositions of the same tensor,
-    // so the union over a root's connections equals the moments of its chosen
-    // connection, and the per-connection rule ranges are exact.  This is the
-    // O(roots) hot path; the full pot materialization below runs only for
-    // winners.
+    last_scored_connection.resize(tensor_pool.size());
+    registered_basic_scalar.resize(tensor_pool.size());
+    std::vector<alpha_decomp_connection> changed, missing;
     int alpha_moments_count = static_cast<int>(alpha_index_basic_count);
     int alpha_index_times_count = 0;
     for (const auto &conn : conns_in_use_curr)
     {
-        auto ids = root_moment_ids.find(conn[0]);
-        auto rit = conn_rule_range.find(conn);
-        if (ids == root_moment_ids.end() || rit == conn_rule_range.end())
+        const auto &last = last_scored_connection[conn[0]];
+        if (last.connection == conn)
         {
+            alpha_moments_count += last.moments;
+            alpha_index_times_count += last.rules;
+        }
+        else
+        {
+            changed.push_back(conn);
+            if (!conn_rule_range.contains(conn))
+                missing.push_back(conn);
+        }
+    }
+
+    // Basic scalars can occur without a product rule. Register each once, even
+    // when a later candidate first uses it as an intermediate.
+    std::vector<int> new_basics;
+    for (int tid : mt_ids)
+        if (tensor_used_flags[tid] && !registered_basic_scalar[tid] &&
+            tensor_pool[tid].is_scalar() && (add_new_scalar_to_pot || alpha_gen_ids.contains(tid)))
+            new_basics.push_back(tid);
+    if (!new_basics.empty() || !missing.empty())
+    {
+        int global_rules_count = static_cast<int>(alpha_index_times_persist.size());
+        std::set<int> generated_tensors;
+        gen_alpha_index_times(new_basics, missing, bi_id_map_persist, next_moment_id_persist,
+                              global_rules_count, alpha_index_times_persist,
+                              alpha_times_flag_persist, alpha_moment_mapping_persist,
+                              generated_tensors, mid_tid_mapping_persist);
+        for (int tid : new_basics)
+            registered_basic_scalar[tid] = true;
+    }
+    // A candidate has one decomposition per root. Generating an alternative
+    // can extend that root's moment list, so refresh its score after generation.
+    for (const auto &conn : changed)
+    {
+        const auto ids = root_moment_ids.find(conn[0]);
+        const auto range = conn_rule_range.find(conn);
+        if (ids == root_moment_ids.end() || range == conn_rule_range.end())
             GPERROR("Missing generation state for a connection in mtmbasis generation");
-        }
-        alpha_moments_count += static_cast<int>(ids->second.size());
-        alpha_index_times_count += rit->second.second - rit->second.first;
+        auto &last = last_scored_connection[conn[0]];
+        last = {conn, static_cast<int>(ids->second.size()),
+                range->second.second - range->second.first};
+        alpha_moments_count += last.moments;
+        alpha_index_times_count += last.rules;
+        alpha_moments_count_add_count[conn] = last.moments;
+        alpha_index_times_count_add_count[conn] = last.rules;
     }
 
-    // refresh the per-connection count bookkeeping used by conns_exp.log
-    for (const auto &conn : conns_in_use_curr)
+    if (evaluation == Evaluation::Screen)
     {
-        auto ids = root_moment_ids.find(conn[0]);
-        auto rit = conn_rule_range.find(conn);
-        if (ids != root_moment_ids.end())
-        {
-            alpha_moments_count_add_count[conn] = static_cast<int>(ids->second.size());
-        }
-        if (rit != conn_rule_range.end())
-        {
-            alpha_index_times_count_add_count[conn] = rit->second.second - rit->second.first;
-        }
+        ++screened;
+        return {alpha_moments_count, alpha_index_times_count};
     }
-
     bool save = candidate_would_save(alpha_moments_count, alpha_index_times_count);
-    // Preserve the checkpoint contract: every strict global improvement is
-    // written exactly once, with cnt identifying that improvement.
-    if (save)
-    {
-        alpha_moments_count_min = alpha_moments_count;
-        alpha_index_times_count_min = alpha_index_times_count;
-    }
-
-    // Full pot materialization (only for winners): the candidate's moments
-    // and rules, remapped to contiguous ids.
     std::vector<char> is_moment;
     std::vector<int> remap;
     std::vector<std::array<int, 4>> alpha_index_times;
     std::vector<int> alpha_moment_mapping;
     std::vector<int> alpha_moment_mapping_global;
-    if (save)
+    if (save || evaluation == Evaluation::Scheduled)
     {
-        std::vector<char> root_flag(tensor_pool.size(), 0);
-        for (const auto &conn : conns_in_use_curr)
-        {
-            root_flag[conn[0]] = 1;
-        }
         is_moment.assign(next_moment_id_persist, 0);
         for (int m = 0; m < static_cast<int>(alpha_index_basic_count); ++m)
         {
@@ -2635,26 +2528,22 @@ PickTensors::build_pot_from_tree(std::vector<int> &select,
         mtmbasis_detail::validate_alpha_topology(static_cast<int>(alpha_index_basic_count),
                                                  alpha_moments_count, alpha_index_times,
                                                  alpha_moment_mapping);
-    } // end of save-gated materialization
-
-    // refresh the per-connection count bookkeeping used by conns_exp.log
-    for (const auto &conn : conns_in_use_curr)
+    }
+    int tile = 0;
+    if (evaluation == Evaluation::Scheduled)
     {
-        auto ids = root_moment_ids.find(conn[0]);
-        auto rit = conn_rule_range.find(conn);
-        if (ids != root_moment_ids.end())
-        {
-            alpha_moments_count_add_count[conn] = static_cast<int>(ids->second.size());
-        }
-        if (rit != conn_rule_range.end())
-        {
-            alpha_index_times_count_add_count[conn] = rit->second.second - rit->second.first;
-        }
+        ++refined;
+        auto schedule = mtmbasis_detail::schedule_rules(alpha_index_times, alpha_moments_count);
+        tile = schedule.tile;
+        score = w1 * alpha_moments_count + w2 * alpha_index_times_count + 0.25 * schedule.quarters;
+        save = score < best_schedule_score || (score == best_schedule_score && save);
     }
 
     if (save && reassign)
     {
-        // compare collections and conns_in_use_curr && reassign_map
+        std::map<int, alpha_decomp_connection> reassign_map;
+        for (const auto &conn : pruned_connections)
+            reassign_map[conn[0]] = conn;
         for (int i = 0; i < select.size(); ++i)
         {
             int iselect = select[i];
@@ -2689,17 +2578,20 @@ PickTensors::build_pot_from_tree(std::vector<int> &select,
 
     if (save)
     {
+        alpha_moments_count_min = alpha_moments_count;
+        alpha_index_times_count_min = alpha_index_times_count;
+        if (mode == 1 && mode1_schedule != "off")
+        {
+            best_rules = alpha_index_times;
+            best_mapping = alpha_moment_mapping;
+            if (evaluation == Evaluation::Scheduled)
+            {
+                best_schedule_score = score;
+                best_tile = tile;
+            }
+        }
         save_potential(output_file + "_" + std::to_string(cnt), alpha_moments_count,
                        alpha_index_times_count, alpha_index_times, alpha_moment_mapping);
-        // output tensor in use
-        // {
-        //     std::string fnm = "tensorinuse_" + std::to_string(cnt) + ".log" + mpi.fnm_ending;
-        //     std::ofstream ofs(fnm);
-        //     for (auto &t : tensors_in_use) {
-        //         ofs << t << '\n';
-        //     }
-        //     ofs.close();
-        // }
         // output connection graphs used
         {
             std::string fnm = "collection_graphs_" + std::to_string(cnt) + ".log" + mpi.fnm_ending;
@@ -2714,10 +2606,17 @@ PickTensors::build_pot_from_tree(std::vector<int> &select,
                     ibranch = collections_this[i].connections.size() - 1;
                 }
                 ofs << "Tensor id: " << scalar_ids_vec[i] << '\n';
-                for (auto &it : branch_content(i, ibranch))
+                auto write_conn = [&](const alpha_decomp_connection &it)
                 {
                     ofs << "  " << it[0] << " " << it[1] << " " << it[2] << '\n';
-                }
+                };
+                const auto &edit = edits[i];
+                if (ibranch >= 0 && ibranch == edit.selected)
+                    for (size_t j = edit.offset; j < edit.offset + edit.count; ++j)
+                        write_conn(pruned_connections[j]);
+                else if (ibranch >= 0 && ibranch != edit.invalidated)
+                    for (const auto &conn : collections_this[i].connections[ibranch])
+                        write_conn(conn);
                 ofs << '\n';
             }
             ofs.close();
@@ -2726,11 +2625,9 @@ PickTensors::build_pot_from_tree(std::vector<int> &select,
         {
             std::string fnm = "tensorpool_" + std::to_string(cnt) + ".log" + mpi.fnm_ending;
             std::ofstream ofs(fnm);
-            for (auto &it : tensorpool_used_this)
-            {
-                ofs << "Tensor id: " << it << "\n";
-                ofs << tensor_pool[it] << '\n';
-            }
+            for (size_t tid = 0; tid < tensor_used_flags.size(); ++tid)
+                if (tensor_used_flags[tid])
+                    ofs << "Tensor id: " << tid << '\n' << tensor_pool[tid] << '\n';
             ofs.close();
         }
         // output select info, for restart
@@ -2819,6 +2716,8 @@ void PickTensors::gen_pot_by_alphapool_GA()
     alpha_moment_mapping_persist.clear();
     root_moment_ids.clear();
     conn_rule_range.clear();
+    last_scored_connection.clear();
+    registered_basic_scalar.clear();
     moment_creator.clear();
     mid_tid_mapping_persist = basic_mid_tid_mapping;
     // dump_all();
@@ -2839,7 +2738,25 @@ void PickTensors::gen_pot_by_alphapool_GA()
     // convert from tid to kid ???
 
     // now go search, currently kid is not allowed
+    best_schedule_score = std::numeric_limits<double>::infinity();
+    screened = refined = branch_disagreements = 0;
     GAsearch();
-
+    if (mode == 1 && mode1_schedule != "off")
+    {
+        if (mode1_schedule == "after")
+        {
+            auto schedule = mtmbasis_detail::schedule_rules(best_rules, alpha_moments_count_min);
+            best_tile = schedule.tile;
+            best_schedule_score = w1 * alpha_moments_count_min + w2 * alpha_index_times_count_min +
+                                  0.25 * schedule.quarters;
+            ++refined;
+        }
+        save_potential(output_file + "_best", alpha_moments_count_min, alpha_index_times_count_min,
+                       best_rules, best_mapping);
+        Message(fmt::format("mode1_schedule={} tile={} score={} screened={} refined={} "
+                            "branch_disagreements={}",
+                            mode1_schedule, best_tile, best_schedule_score, screened, refined,
+                            branch_disagreements));
+    }
     dump_post();
 }

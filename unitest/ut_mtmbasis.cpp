@@ -4,6 +4,8 @@
 #include <catch2/catch_all.hpp>
 
 #include "mtmbasis/mtm.h"
+#include "mtmbasis/random_restart.h"
+#include "mtmbasis/rule_schedule.h"
 #include "potentials/potential_mtp.h"
 
 #include <cstdio>
@@ -48,6 +50,117 @@ void write_text(const std::string &path, const std::string &text)
 }
 
 } // namespace
+
+TEST_CASE("mtmbasis random restarts accept local gains before beating the global best",
+          "[mtmbasis][random-restart]")
+{
+    const int costs[2][2] = {{1, 7}, {12, 10}};
+    std::pair<int, int> global_best{3, 0};
+    std::vector<std::pair<int, int>> checkpoints;
+    auto evaluate = [&](std::vector<int> &trial)
+    {
+        REQUIRE((trial[0] == 0 || trial[0] == 1));
+        REQUIRE((trial[1] == 0 || trial[1] == 1));
+        const std::pair score{costs[trial[0]][trial[1]] + 20 * trial[2], 0};
+        if (mtmbasis_detail::weighted_fitness_better(score, global_best, 1, 4))
+        {
+            global_best = score;
+            checkpoints.push_back(score);
+        }
+        trial[1] = -1; // This evaluation pruned a branch that a later trial needs.
+        return score;
+    };
+    for (int basin : {0, 1})
+    {
+        std::vector<int> choices{1, 1, basin};
+        mtmbasis_detail::optimize_random_restart(choices, {1, 1, -1}, {0, 1, 2}, 1, 4, evaluate);
+        REQUIRE(choices == std::vector<int>{0, 0, basin});
+    }
+    REQUIRE(checkpoints == std::vector{std::pair{1, 0}});
+}
+
+TEST_CASE("mtmbasis scores the random start and preserves its weighted tie breaks",
+          "[mtmbasis][random-restart]")
+{
+    std::vector<int> choices{2};
+    std::vector<int> visited;
+    auto evaluate = [&](std::vector<int> &trial)
+    {
+        visited.push_back(trial[0]);
+        // All three choices score 10. Fewer rules wins, with the starting choice
+        // retained on an exact tie.
+        return trial[0] == 0 ? std::pair{2, 2} : std::pair{6, 1};
+    };
+    mtmbasis_detail::optimize_random_restart(choices, {2}, {0}, 1, 4, evaluate);
+    REQUIRE(visited == std::vector<int>{2, 0, 1, 0, 1});
+    REQUIRE(choices == std::vector<int>{2});
+}
+
+TEST_CASE("Mode 1 uses the shortlisted schedule winner at the next coordinate",
+          "[mtmbasis][schedule]")
+{
+    std::vector<int> genes{0, 0};
+    size_t changed = 0;
+    auto screen = [](const std::vector<int> &g)
+    {
+        const int sizes[] = {101, 100, 101, 150};
+        return std::pair{sizes[g[0]], 0};
+    };
+    bool refined_second_from_winner = false;
+    auto refine = [&](std::vector<int> &trial)
+    {
+        REQUIRE(trial[0] != 3);
+        const int x = trial[0], y = trial[1];
+        auto counts = screen(trial);
+        const double score = (x == 2 ? 110 : 120) - (x == 2 && y == 1 ? 4 : 0);
+        if (x == 2 && y == 1)
+            refined_second_from_winner = true;
+        trial[0] = -1; // Repaired genes are local to this evaluation.
+        return std::pair{counts, score};
+    };
+    mtmbasis_detail::optimize_scheduled_restart(
+        genes, {3, 1}, {0, 1}, 1, 4, screen, refine,
+        []
+        {
+            return false;
+        },
+        changed);
+    REQUIRE(refined_second_from_winner);
+    REQUIRE(genes == std::vector<int>{2, 1});
+    REQUIRE(changed > 0);
+}
+
+TEST_CASE("Tiled rule schedules complete every dependency and preserve per-target addition order",
+          "[mtmbasis][schedule]")
+{
+    using namespace mtmbasis_detail;
+    std::vector<ProductRule> original;
+    for (int target = 4; target < 23; ++target)
+        for (int term = 0; term < 1 + target % 6; ++term)
+            original.push_back({0, term % 4, term + 1, target});
+    original.push_back({4, 22, 1, 23});
+    original.push_back({5, 6, 3, 23});
+    auto scheduled = original;
+    const auto result = schedule_rules(scheduled, 24);
+    REQUIRE(result.tile > 0);
+    REQUIRE(result.quarters < schedule_penalty(original, 24));
+    REQUIRE(result.quarters == schedule_penalty(scheduled, 24));
+    std::vector<std::vector<ProductRule>> by_target(24);
+    std::vector<size_t> consumed(24);
+    for (const auto &rule : original)
+        by_target[rule[3]].push_back(rule);
+    for (const auto &rule : scheduled)
+    {
+        for (int child : {rule[0], rule[1]})
+            REQUIRE(consumed[child] == by_target[child].size());
+        REQUIRE(rule == by_target[rule[3]].at(consumed[rule[3]]++));
+    }
+    REQUIRE(scheduled.size() == original.size());
+    std::vector<ProductRule> empty;
+    REQUIRE(schedule_rules(empty, 1).quarters == 0);
+    std::vector<ProductRule> single{{0, 0, 1, 1}};
+    REQUIRE(schedule_rules(single, 2).tile == 0);
+}
 
 TEST_CASE("mtmbasis exports loadable linear MTP metadata", "[mtmbasis][metadata]")
 {

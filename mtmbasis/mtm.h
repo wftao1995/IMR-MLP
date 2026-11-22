@@ -761,6 +761,8 @@ class PickTensors : public ConnectSettings
     int maxiter = 1000000;
 
     int mode = 0;
+    std::string mode1_schedule = "off";
+    double mode1_seconds = 0.0;
 
     // GA
     double k_fit = 0.002;
@@ -840,6 +842,8 @@ class PickTensors : public ConnectSettings
         Connect(rndinit, "randominit");
         Connect(rndinit, "rndinit");
         Connect(mode, "mode");
+        Connect(mode1_schedule, "mode1_schedule");
+        Connect(mode1_seconds, "mode1_seconds");
         Connect(apply_reuse_rule_first, "filter_init");
         Connect(apply_reuse_rule_second, "filter_second");
     }
@@ -911,6 +915,31 @@ class PickTensors : public ConnectSettings
                                const alpha_index_type &br) const;
     bool restore_b_test(const alpha_index_type &b, const alpha_index_type &bl,
                         const alpha_index_type &br) const;
+
+  private:
+    enum class Evaluation
+    {
+        Structural,
+        Screen,
+        Scheduled
+    };
+    std::pair<int, int> evaluate_tree(std::vector<int> &select,
+                                      std::vector<SingleTreeCollection> &trees,
+                                      Evaluation evaluation, double &score);
+    double best_schedule_score = std::numeric_limits<double>::infinity();
+    int best_tile = 0;
+    size_t screened = 0, refined = 0, branch_disagreements = 0;
+    std::vector<std::array<int, 4>> best_rules;
+    std::vector<int> best_mapping;
+
+    struct ConnectionScore
+    {
+        alpha_decomp_connection connection{-1, -1, -1};
+        int moments = 0, rules = 0;
+    };
+
+    std::vector<ConnectionScore> last_scored_connection;
+    std::vector<bool> registered_basic_scalar;
 };
 
 /***

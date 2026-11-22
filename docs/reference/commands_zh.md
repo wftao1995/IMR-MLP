@@ -2045,6 +2045,31 @@ moment 参数。MTP_M、NN 和 LES 附加参数不会被静默丢弃，也不在
 
 
 
+### `mtp2alphapool` — 按模板的标量顺序导出 alpha pool
+
+```bash
+imrmlp mtp2alphapool final.mtp
+```
+
+只需常规 MTP 模板或训练后的势文件。默认输出当前目录的 `alphapool.dat`。
+用 `--output FILE` 指定路径，用 `--overwrite` 替换已有结果。
+第 `i` 个块的 `Bid` 从 0 开始，对应输入的 `alpha_moment_mapping[i]`。
+每个缩并矩阵都与该标量的整数多项式精确匹配，包括线性系数为零的标量。
+`level` 按默认的 μ、ν、因子数权重 (2, 1, 2) 重算。
+
+可在含有 `final.mtp` 和导出池的工作目录中运行以下命令，重建并检查逐项等价性。
+
+```bash
+printf 'add_new_scalar_to_pot false\nmode 0\nmaxiter 0\n' > rebuild.ini
+imrmlp mtmbasis rebuild.ini --alphapool alphapool.dat --potfile rebuilt.mtp
+imrmlp mtpbasis --source final.mtp --target rebuilt.mtp_0 --equivalence item
+```
+
+关闭自动添加标量可保留裁剪过的基组。重建后的标量可能重新编号，输出
+`MTP basis relation: item` 表示存在精确的一一对应。`Overall equivalent` 还会检查
+径向布局，训练势的物种数、径向设置可能与新模板的默认值不同。
+若某项超过 7 个因子、无法表示为单个缩并或与另一项重复，导出失败并保留已有文件。
+
 ### `mtmbasis` — 生成矩张量基组
 
 从基组到普通 MTP 拟合、验证和后续计算的可运行流程见
@@ -2085,6 +2110,8 @@ imrmlp mtmbasis --settings=mtmbasis.ini --alphapool=alphapool.dat
 | `--advanced-sample` | `-as` | false | 由 `sample_rates` 控制的按维度采样。 |
 | `--potfile` | `-pot` | `potential.mtp` | 候选基组的输出前缀，每个被接受的候选写成 `<前缀>_<编号>`。 |
 | `--convert` | | false | 旧格式转换路径；实现中标记为“not working”。 |
+
+Mode 1 支持 `mode1_schedule off/after/during` 和软时限 `mode1_seconds`，详见[基组搜索指南](../advanced/mtmbasis-search_zh.md)。
 
 ---
 

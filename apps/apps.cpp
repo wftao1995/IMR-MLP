@@ -62,6 +62,7 @@ std::map<std::string, std::pair<std::function<int(int, char *[])>, std::string>>
     REG_COMMAND(calc_prop, "Calculate structural properties: bond angles, dihedrals, RDF, etc."),
     REG_COMMAND(calc_descriptors, "Calculate descriptors for machine learning potentials"),
     REG_COMMAND(mtpbasis, "Compare MTP bases and safely remap linear parameters"),
+    REG_COMMAND(mtp2alphapool, "Export MTP scalar contractions in template order for mtmbasis"),
     REG_COMMAND(calc_trjavg, "Compute average structure from trajectory data"),
     REG_COMMAND(mtmbasis, "Generate moment tensor basis for MTP potentials"),
     REG_COMMAND(modefollowing, "Mode following algorithm"),

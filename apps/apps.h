@@ -37,6 +37,7 @@ MAKE_COMMAND(nnmtp);
 MAKE_COMMAND(calc_prop);
 MAKE_COMMAND(calc_descriptors);
 MAKE_COMMAND(mtpbasis);
+MAKE_COMMAND(mtp2alphapool);
 MAKE_COMMAND(calc_trjavg);
 MAKE_COMMAND(relaxstrv2);
 MAKE_COMMAND(mtmbasis);
