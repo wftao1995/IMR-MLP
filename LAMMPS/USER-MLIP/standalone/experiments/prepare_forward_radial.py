@@ -18,13 +18,14 @@ def prepare(model, output):
     rows = basic_indices(data)
     channels = integer_field(data, "radial_funcs_count")
     species = integer_field(data, "species_count")
+    radial_size = integer_field(data, "radial_basis_size")
     if (
         max(row[0] for row in rows) + 1 != channels
-        or integer_field(data, "radial_basis_size") != 8
+        or not 1 <= radial_size <= 64
         or not re.search(r"radial_basis_type\s*=\s*RBChebyshev\s*\n", data)
         or "radial_basis_split" in data
     ):
-        raise ValueError("Probe requires a full-channel, ordinary shared Chebyshev8 model")
+        raise ValueError("Probe requires a full-channel, ordinary shared Chebyshev model with 1–64 terms")
     numbers = lambda s: [
         float(x) for x in re.findall(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?", s)
     ]
@@ -34,7 +35,7 @@ def prepare(model, output):
     for i in range(1, len(pieces), 3):
         key = int(pieces[i]), int(pieces[i + 1])
         values = numbers(pieces[i + 2])
-        if key in coefficients or len(values) != channels * 8:
+        if key in coefficients or len(values) != channels * radial_size:
             raise ValueError("Invalid pair coefficients")
         coefficients[key] = values
     if set(coefficients) != {(a, b) for a in range(species) for b in range(species)}:
@@ -53,7 +54,9 @@ def prepare(model, output):
         )
         + "\n"
     )
-    (output / "kernel.h").write_text(generate(rows, digest, direct_separable=True))
+    (output / "kernel.h").write_text(
+        generate(rows, digest, direct_separable=True, radial_size=radial_size)
+    )
     directory = Path(__file__).resolve().parent
     shutil.copy2(directory / "forward_radial_micro.cpp", output)
     shutil.copy2(directory.parents[1] / "opt/mtp_neighbor_cpu.h", output)
@@ -61,6 +64,7 @@ def prepare(model, output):
         "model_sha256": digest,
         "basic": len(rows),
         "channels": channels,
+        "radial_size": radial_size,
         "sha256": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in output.iterdir()},
         "compile": [
             "g++",

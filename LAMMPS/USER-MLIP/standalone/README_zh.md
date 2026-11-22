@@ -178,7 +178,7 @@ pair_style mlip/opt/omp derivative_mode auto
 pair_coeff * * model.mtp Al Ni
 
 # Alternative GPU configuration, with a cap on tracked runtime allocations:
-pair_style mlip/gpudirect device cuda precision fp64 gpu_id auto centers_per_chunk 1024 memory_budget_mib 4096
+pair_style mlip/gpudirect device cuda precision fp64 gpu_id auto neighbor_mode auto centers_per_chunk 1024 memory_budget_mib 4096
 pair_coeff * * model.mtp Al Ni
 ```
 
@@ -187,11 +187,17 @@ pair_coeff * * model.mtp Al Ni
 | --- | --- |
 | CPU `derivative_mode auto` | 默认：每线程基本矩 Jacobian 容量≤256 KiB 时缓存，否则力累加时重算 |
 | CPU `derivative_mode cached` / `recompute` | 显式覆盖；recompute 释放已有 Jacobian |
-| GPU `centers_per_chunk N` | 限制 moment/head/reverse 的 owned 中心数；0 使用全部或由预算缩小。坐标/拓扑/力仍覆盖完整 local/ghost |
-| GPU `memory_budget_mib N` | 限跟踪的模型/工作区分配；0 禁用，固定存储或一个中心也放不下时报错；不含 context/外部库 |
+| GPU `neighbor_mode host/auto/resident/tiled` | 默认 `host` 使用 LAMMPS 的 CPU full list。`resident` 在设备上构建并复用完整 CSR。`tiled` 逐块生成邻居并立即计算。`auto` 按实际边数和显存选择路径。 |
+| GPU `centers_per_chunk N` | 每次推理的 owned 中心数上限。设备分块还按实际边数、32 位局部索引及推理工作区缩小块。0 由运行时规划。 |
+| GPU `memory_budget_mib N` | 每个 rank 的插件显存上限，计入模型、原子、分箱、排序和扫描临时区、邻居及推理工作区。0 时设备建表按可用显存预留 10%，主机建表维持原有不限额行为。驱动、LAMMPS 和其他进程另计。 |
 | CPU/OpenMP `memory_budget_mib N` | 限模型、编译 plan、所有子/线程工作区、输出、长程存储。能容纳则全 forward 缓存，否则两遍；必要时重算径向导数/直接相位。0 不限制，自动矩缓存规划上限 128 MiB。分配器元数据、临时重分配峰值、LAMMPS/MPI 和 RSS 另计 |
 | GPU `force_kernel auto`, `basic-tile`, `center-neighbors` | 控制比较用力内核；显式内核均支持 chunk |
 | GPU `model_specialization yes` / `no` | 经典线性 FP64 推理的模型系数特化，默认 `no`。加载时折叠末端反向系数，新增调度存储计入 GPU 内存预算 |
+
+设备建表支持三维 atomic 体系、`newton pair on`、正交和三斜盒，以及经典 MTP 和五种独立短程 MTP-M 头（`li`、`q2`、`fs`、`n1`、`n2`）的 FP64/mixed 推理，包括匹配的 AOT 核。文本势和单头 GPM 均可使用。组合势和长程模型使用 `neighbor_mode host`。LAMMPS 负责迁移、排序、周期镜像及 ghost 更新。在每个重建步，设备保存包含 skin 的坐标快照。`tiled` 在后续每一步从该快照重现邻居，用当前坐标求力。坐标、类型及力始终需要容纳该 rank 的 owned/ghost 原子；这些固定数据超过单卡容量时，可增加 MPI 分域，每卡一个 rank。所有 standalone 接口均要求完整邻域。各建表模式都会拒绝邻居排除、`neigh_modify include` 和分子体系的非平凡特殊键缩放。`hybrid/overlay` 使用 `host`，MLIP 子势须覆盖所有类型对。从其邻表移除中心类型或类型对时，运行会在求力前报错。稠密格表超出预算或比稀疏索引占用更多内存时，设备仅索引已占据格点。Restart 保存建表选项，读取后重新建表。
+
+日志逐 rank 给出实际模式、owned/ghost 数、边数、建表次数和插件跟踪的峰值字节。测试时设置 `GPML_VERIFY_DEVICE_NEIGHBORS=1` 可同时请求 LAMMPS full list，按中心逐行核验邻居索引及其重复次数。正式计时关闭该选项。
+
 
 大模型应实测两种 CPU 导数模式；选择时须计入 Jacobian、全部线程及力缓冲的存储。
 
@@ -213,7 +219,9 @@ cmake --build /tmp/mtp-cuda-aot --parallel
 
 AOT 按层和有限代码块展开固定索引，线程沿原子维度排列，把梯度种子合入反向首次写入；分块能量计算后，末端矩空间复用于伴随量。独立的小缓冲区存基本矩/基本伴随量和能量部分和。若有效矩数为 M、保留槽数（乘积操作数与全部基本矩的并集）为 R、基本矩数为 B、能量块数为 E，两份分配每原子合计 `max(M, 2*R) + B + E` 个 double，取代首版 AOT 的 `4*M`。各行覆盖写入初值，不再清零整图。空间计入 GPU 预算并支持 chunk；更新生成器和核心后需重新生成头文件。长归约组与能量归约仍保持 FP64，但加法顺序与通用路径不同，需要对目标模型验算。编译后的设备代码和 CUDA 模块加载内存不在动态数组预算内。AOT 仅用于放弃可复用矩视图的普通推理，适配器已满足此条件；能量步也不返回可复用矩缓存。小体系、不同模型或 GPU 不保证提速。GPU fixture 验证可用生成器的 `--test-fixture` 替代 `--model`，构建时启用 `MTP_BUILD_GPU_TESTS`，运行 `IMRMLP_REQUIRE_GPU_AOT=1 ctest --test-dir BUILD -R '^mtp_gpu$' --output-on-failure`，确保实际执行匹配的 AOT 图。
 
-AOT 默认启用 `MTP_GPU_AOT_RADIAL_DIRECT=ON`：生成头记录径向尺寸，运行时只对匹配的 2/8 项 Chebyshev 基逐通道使用固定尺寸 Clenshaw 递推，同时求值和导数。中间量复用现有共享内存，不增加动态 GPU 数组；其他径向基与不匹配尺寸走原路径。系数和逐元素对区间/缩放仍在运行时读取。该重排保持 FP64，但需按目标模型验证误差。设置 `MTP_GPU_AOT_RADIAL_DIRECT=OFF` 可关闭。
+AOT 默认启用 `MTP_GPU_AOT_RADIAL_DIRECT=ON`：生成头记录径向尺寸，在生成的径向形状受支持（最多 64 个通道）且与模型项数匹配时，对 2–64 项普通 Chebyshev 基逐通道使用固定尺寸 Clenshaw 递推，同时求值和导数。中间量复用现有共享内存，不增加动态 GPU 数组；其他径向基与不匹配尺寸走原路径。系数和逐元素对区间/缩放仍在运行时读取。该重排保持 FP64，但需按目标模型验证误差。显存分配日志中的 `radial-direct` 给出分派次数。设置 `MTP_GPU_AOT_RADIAL_DIRECT=OFF` 可在同一张 AOT 图上对照径向核耗时。
+
+用 `experiments/check_radial_specialization.py` 测量完整 MD 步，传入 `--lmp`、`--model`、`--data`、`--mapping`、`--backend`、`--reference`、`--candidate` 和 `--work`。CUDA/HIP 对照使用同一 AOT 头，将径向直接递推分别编译为 OFF、ON。CPU 对照使用通用插件和命中前向邻居核的插件。脚本检查运行时分派、能量、力、全局及逐原子 virial，并记录各轮 NVE 耗时和每步中位数。
 
 实验性的 `MTP_GPU_AOT_RADIAL_CACHE` 默认 OFF：按边预计算 FP64 径向函数值和导数，每次调用、每个 chunk 重算，不跨坐标或系数更新保留。额外容量为 `2 * 通道数 * 最大邻居数 * chunk原子数 * sizeof(double)`，归入现有 `neural_cache_bytes` 统计。请求显存预算、尺寸不匹配、尺寸超过支持范围（各 64）或缓存索引可能溢出时回退。启用缓存时不启用直接递推，便于独立对照。匹配 fixture 可设置 `IMRMLP_REQUIRE_GPU_RADIAL_DIRECT=1` 或 `IMRMLP_REQUIRE_GPU_RADIAL_CACHE=1`，确认相应构建的调度路径。
 

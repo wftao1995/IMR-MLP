@@ -93,7 +93,6 @@ void PairMLIPOMP::settings(int narg, char **arg)
         if (family)
         {
             cutoff = family_->model().root->cutoff;
-            no_virial_fdotr_compute = 1;
             restart_state_.filename = arg[0];
             restart_state_.model_text = model_text;
             restart_state_.arguments.clear();
@@ -142,7 +141,6 @@ void PairMLIPOMP::settings(int narg, char **arg)
                                                                &cutoff, mtp_species_map_.size()));
                     mtp_executor_ = std::make_unique<MLIPCore::Cpu::Executor>(*mtp_model_);
                 });
-            no_virial_fdotr_compute = 1;
             restart_state_.filename = arg[0];
             restart_state_.model_text = model_text;
             restart_state_.arguments.clear();
@@ -231,6 +229,11 @@ void PairMLIPOMP::read_restart(FILE *file)
     }
 }
 
+void PairMLIPOMP::setup()
+{
+    MLIPCore::Family::validate_neighbor_list(Pair::lmp, list);
+}
+
 void PairMLIPOMP::init_style()
 {
     try
@@ -241,25 +244,7 @@ void PairMLIPOMP::init_style()
     {
         error->one(FLERR, e.what());
     }
-    if (mtp_executor_ || family_)
-    {
-        if (std::strcmp(update->unit_style, "metal") || domain->dimension != 3)
-            error->all(FLERR, "MTP_M requires units metal and dimension 3");
-        // Neighbor::init derives exclude after pair initialization. Inspect
-        // requested settings, including commands changed between runs.
-        if (neighbor->nex_type || neighbor->nex_group || neighbor->nex_mol ||
-            neighbor->includegroup)
-            error->all(
-                FLERR,
-                "MTP_M requires a complete environment; neighbor exclusions and neigh_modify include groups are unsupported");
-        if (atom->molecular)
-            for (int k = 1; k <= 3; ++k)
-                if (force->special_lj[k] != 1.0 || force->special_coul[k] != 1.0)
-                    error->all(FLERR,
-                               "MTP_M molecular systems require special_bonds lj/coul 1 1 1");
-    }
-    if (force->newton_pair != 1)
-        error->all(FLERR, "Pair style MLIP requires Newton pair on");
+    MLIPCore::Family::validate_environment(Pair::lmp);
 
     if (inited)
     {
@@ -299,6 +284,8 @@ PairMLIPOMP::PairMLIPOMP(LAMMPS *lmp) : Pair(lmp), ThrOMP(lmp, THR_PAIR)
     suffix_flag |= Suffix::OMP;
     restartinfo = 0;
     manybody_flag = 1;
+    // Hybrid reads sub-style virial capabilities before loading coefficients.
+    no_virial_fdotr_compute = 1;
     centroidstressflag = CENTROID_NOTAVAIL;
 
     single_enable = 0;
@@ -408,7 +395,7 @@ void PairMLIPOMP::LoadPot(const std::string &model_text)
         for (int s1 = 0; s1 < species_count; s1++)
             for (int s2 = 0; s2 < species_count; s2++)
             {
-                ifs >> foo >> foo >> foo;
+                MLIPCore::read_radial_pair(ifs, s1, s2);
 
                 double t;
 
@@ -513,7 +500,7 @@ void PairMLIPOMP::LoadPot(const std::string &model_text)
         error->all(FLERR, "Error reading .mtp file");
     ifs.ignore(2);
     ifs >> alpha_scalar_moments;
-    if (alpha_index_times_count < 0)
+    if (!ifs || alpha_scalar_moments < 0)
         error->all(FLERR, "Error reading .mtp file");
 
     memory->create(alpha_moment_mapping, alpha_scalar_moments, "pair::alpha_moment_mapping");
@@ -562,6 +549,8 @@ void PairMLIPOMP::LoadPot(const std::string &model_text)
             ifs >> moment_coeffs[i] >> foo;
     }
 
+    alpha_scalar_moments = MLIPCore::compact_linear_mapping(
+        alpha_moment_mapping, moment_coeffs, alpha_scalar_moments, alpha_moments_count);
     prepare_classic();
 }
 
@@ -633,10 +622,6 @@ void PairMLIPOMP::load_classic(const MLIPCore::mlip &model)
 
 void PairMLIPOMP::prepare_classic([[maybe_unused]] bool classic_linear)
 {
-    // The short-range fused kernel can use the existing thread-local f.r
-    // reduction for global virials, just like classic text models. The family
-    // loader initially disables this for models with explicit cell response.
-    no_virial_fdotr_compute = 0;
     max_alpha_index_basic = 0;
     max_mu = 0;
     moment_zero_count = 0;

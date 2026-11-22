@@ -12,6 +12,7 @@
 #include "../mlip.h"
 
 #include "gpu_runtime.h"
+#include "device_neighbors.cuh"
 
 #ifdef MTP_GPU_ENABLE_NVTX
 #include <nvtx3/nvToolsExt.h>
@@ -1876,69 +1877,7 @@ template <bool Derivatives, bool Transpose = false>
 __device__ void contract_pair_radial(const DevicePotential &pot, int ati, int jj, int center_idx,
                                      const int *offsets, const int *neighbors, const int *type,
                                      const double *valid_cache, const double *rb_vals,
-                                     const double *rb_ders, double *val_mu, double *der_mu)
-{
-    const int lane = threadIdx.x;
-    const int first = Transpose ? lane : lane * pot.max_mu;
-    const int stride = Transpose ? static_cast<int>(blockDim.x) : 1;
-    if (valid_cache[lane] == 0.0)
-        return;
-    if (pot.pair_radial_cache)
-    {
-        for (int mu = threadIdx.y; mu < pot.max_mu; mu += blockDim.y)
-        {
-            const size_t index =
-                (size_t(center_idx) * 2 * pot.max_mu + mu) * pot.pair_cache_neighbors + jj;
-            val_mu[first + mu * stride] = pot.pair_radial_cache[index];
-            if constexpr (Derivatives)
-                der_mu[first + mu * stride] =
-                    pot.pair_radial_cache[index + size_t(pot.max_mu) * pot.pair_cache_neighbors];
-        }
-        return;
-    }
-    const int atj = neighbors[offsets[center_idx] + jj];
-    const int pair = pot.spmap[type[ati]] * pot.species_count + pot.spmap[type[atj]];
-    if (direct_chebyshev_pair(pot, pair))
-    {
-        const double scaling =
-            pot.pair_radial_basis_count ? pot.pair_radial_bases[pair].scaling : pot.scaling;
-        for (int mu = threadIdx.y; mu < pot.max_mu; mu += blockDim.y)
-        {
-            const auto *coeff =
-                pot.radial_coeffs + (size_t(pair) * pot.radial_func_count + mu) * pot.rb_size;
-            const int base = lane * pot.rb_size;
-            double value = 0., derivative = 0.;
-            const double dx = Derivatives ? rb_ders[base] : 0.;
-            const double dfc = Derivatives ? rb_ders[base + 1] : 0.;
-            if (pot.rb_size == 8)
-                contract_chebyshev<8, Derivatives>(coeff, rb_vals[base], dx, rb_vals[base + 1], dfc,
-                                                   scaling, value, derivative);
-            else
-                contract_chebyshev<2, Derivatives>(coeff, rb_vals[base], dx, rb_vals[base + 1], dfc,
-                                                   scaling, value, derivative);
-            val_mu[first + mu * stride] = value;
-            if constexpr (Derivatives)
-                der_mu[first + mu * stride] = derivative;
-        }
-        return;
-    }
-    for (int mu = threadIdx.y; mu < pot.max_mu; mu += blockDim.y)
-    {
-        const int coeff_offset = (pair * pot.radial_func_count + mu) * pot.rb_size;
-        double val = 0.0;
-        double der = 0.0;
-        for (int xi = 0; xi < pot.rb_size; ++xi)
-        {
-            const double coeff = pot.radial_coeffs[coeff_offset + xi];
-            val += coeff * rb_vals[lane * pot.rb_size + xi];
-            if constexpr (Derivatives)
-                der += coeff * rb_ders[lane * pot.rb_size + xi];
-        }
-        val_mu[first + mu * stride] = val;
-        if constexpr (Derivatives)
-            der_mu[first + mu * stride] = der;
-    }
-}
+                                     const double *rb_ders, double *val_mu, double *der_mu);
 
 template <typename WorkReal>
 __global__ void basic_moments_kernel(DevicePotential pot, const int *centers, const int *offsets,
@@ -3408,6 +3347,72 @@ __global__ void propagate_kernel(DevicePotential pot, const int *centers, const 
 #include "mtp_gpu_head_aot.h"
 #include "mtp_head_kernels.cuh"
 #endif
+
+template <bool Derivatives, bool Transpose>
+__device__ void contract_pair_radial(const DevicePotential &pot, int ati, int jj, int center_idx,
+                                     const int *offsets, const int *neighbors, const int *type,
+                                     const double *valid_cache, const double *rb_vals,
+                                     const double *rb_ders, double *val_mu, double *der_mu)
+{
+    const int lane = threadIdx.x;
+    const int first = Transpose ? lane : lane * pot.max_mu;
+    const int stride = Transpose ? static_cast<int>(blockDim.x) : 1;
+    if (valid_cache[lane] == 0.0)
+        return;
+    if (pot.pair_radial_cache)
+    {
+        for (int mu = threadIdx.y; mu < pot.max_mu; mu += blockDim.y)
+        {
+            const size_t index =
+                (size_t(center_idx) * 2 * pot.max_mu + mu) * pot.pair_cache_neighbors + jj;
+            val_mu[first + mu * stride] = pot.pair_radial_cache[index];
+            if constexpr (Derivatives)
+                der_mu[first + mu * stride] =
+                    pot.pair_radial_cache[index + size_t(pot.max_mu) * pot.pair_cache_neighbors];
+        }
+        return;
+    }
+    const int atj = neighbors[offsets[center_idx] + jj];
+    const int pair = pot.spmap[type[ati]] * pot.species_count + pot.spmap[type[atj]];
+#ifdef MTP_GPU_AOT_RADIAL_DIRECT
+    if (direct_chebyshev_pair(pot, pair))
+    {
+        const double scaling =
+            pot.pair_radial_basis_count ? pot.pair_radial_bases[pair].scaling : pot.scaling;
+        for (int mu = threadIdx.y; mu < pot.max_mu; mu += blockDim.y)
+        {
+            const auto *coeff =
+                pot.radial_coeffs + (size_t(pair) * pot.radial_func_count + mu) * pot.rb_size;
+            const int base = lane * pot.rb_size;
+            double value = 0., derivative = 0.;
+            const double dx = Derivatives ? rb_ders[base] : 0.;
+            const double dfc = Derivatives ? rb_ders[base + 1] : 0.;
+            contract_chebyshev<GraphAot::radial_size, Derivatives>(
+                coeff, rb_vals[base], dx, rb_vals[base + 1], dfc, scaling, value, derivative);
+            val_mu[first + mu * stride] = value;
+            if constexpr (Derivatives)
+                der_mu[first + mu * stride] = derivative;
+        }
+        return;
+    }
+#endif
+    for (int mu = threadIdx.y; mu < pot.max_mu; mu += blockDim.y)
+    {
+        const int coeff_offset = (pair * pot.radial_func_count + mu) * pot.rb_size;
+        double val = 0.0;
+        double der = 0.0;
+        for (int xi = 0; xi < pot.rb_size; ++xi)
+        {
+            const double coeff = pot.radial_coeffs[coeff_offset + xi];
+            val += coeff * rb_vals[lane * pot.rb_size + xi];
+            if constexpr (Derivatives)
+                der += coeff * rb_ders[lane * pot.rb_size + xi];
+        }
+        val_mu[first + mu * stride] = val;
+        if constexpr (Derivatives)
+            der_mu[first + mu * stride] = der;
+    }
+}
 
 // Forward-only composite propagation for inference that does not request
 // forces or virials.  It deliberately avoids allocating or constructing the
@@ -6327,6 +6332,8 @@ struct MTPGpuDirect::State
 
     DevicePotential pot;
     std::unique_ptr<PrecisionInference::Workspace> reduced;
+    std::unique_ptr<Neighbors::List> native_list;
+    size_t native_default_budget = 0;
     size_t polynomial_parameter_count = 0;
     std::unique_ptr<SOGGpu> sog;
     int sog_channels = 0, sog_terms = 0;
@@ -6585,6 +6592,8 @@ struct MTPGpuDirect::State
     {
         if (device_id >= 0)
             gpuSetDevice(device_id);
+        native_list.reset();
+        native_default_budget = 0;
         invalidate_rows();
         score_factor_valid = false;
         score_factor = {};
@@ -7058,15 +7067,17 @@ bool MTPGpuDirect::initialize(const MTPGpuPotentialView &potential,
         specialized_entries.size() * sizeof(SpecializedReverseTerm) +
         host.pair_radial_bases.size() * sizeof(DeviceRadialBasis) +
         host.radial_basis_parameters.size() * sizeof(double) + coefficient_entries * sizeof(double);
-    if (options.memory_budget_bytes &&
+    const size_t required_model_bytes =
         new_potential_bytes +
-                (fp32_compute(options.precision)
-                     ? (coefficient_entries + host.radial_basis_parameters.size()) * sizeof(float) +
-                           sizeof(int)
-                     : 0) >
-            options.memory_budget_bytes)
+        (fp32_compute(options.precision)
+             ? (coefficient_entries + host.radial_basis_parameters.size()) * sizeof(float) +
+                   sizeof(int)
+             : 0);
+    if (options.memory_budget_bytes && required_model_bytes > options.memory_budget_bytes)
     {
-        set_error(error, "model GPU storage exceeds memory_budget_bytes before upload");
+        set_error(error, "model GPU storage exceeds memory_budget_bytes before upload: require " +
+                             std::to_string(required_model_bytes) + " bytes, available " +
+                             std::to_string(options.memory_budget_bytes));
         return false;
     }
     if (options.memory_budget_bytes &&
@@ -8360,6 +8371,8 @@ MTPGpuMemoryStats MTPGpuDirect::memory_stats() const
                             state_->capacity_neighbors + state_->staging_capacity_centers +
                             state_->staging_capacity_offsets + state_->staging_capacity_neighbors) *
         sizeof(int);
+    if (state_->native_list)
+        stats.topology_bytes += state_->native_list->budget.bytes;
     stats.input_bytes =
         static_cast<size_t>(state_->capacity_type + state_->staging_capacity_type) * sizeof(int) +
         static_cast<size_t>(state_->capacity_neighbor_vectors + state_->capacity_x +
@@ -9652,7 +9665,39 @@ bool MTPGpuDirect::accumulate_gradient(const MTPGpuGradientRequest &request, std
 
 bool MTPGpuDirect::compute_lammps(const MTPGpuComputeRequest &request, std::string *error)
 {
-    return compute_impl(request, nullptr, error);
+    if (request.neighbor_mode == MTPNeighborMode::Host)
+        return compute_impl(request, nullptr, error);
+    if (!request.inference_only || request.inum != request.nlocal || state_->sog ||
+        request.device_input || request.neighbor_vectors ||
+        (state_->precision != MTPGpuPrecision::FP64 && state_->precision != MTPGpuPrecision::Mixed))
+    {
+        set_error(
+            error,
+            "native neighbors require short-range MTP or MTP-M FP64 or mixed LAMMPS inference");
+        return false;
+    }
+    MTPGpuComputeRequest bounded = request;
+    if (!bounded.memory_budget_bytes)
+    {
+        if (!state_->native_default_budget || !request.reuse_topology)
+        {
+            size_t free = 0, total = 0;
+            MTP_GPU_CHECK(gpuSetDevice(state_->device_id));
+            MTP_GPU_CHECK(gpuMemGetInfo(&free, &total));
+            state_->native_default_budget = memory_stats().tracked_device_bytes + free - free / 10;
+        }
+        bounded.memory_budget_bytes = state_->native_default_budget;
+    }
+    try
+    {
+        return compute_impl(bounded, nullptr, error);
+    }
+    catch (const std::exception &ex)
+    {
+        state_->native_list.reset();
+        set_error(error, ex.what());
+        return false;
+    }
 }
 
 bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
@@ -9664,6 +9709,11 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
     std::vector<int> centers, offsets, neighbors;
     State::CallGuard guard{*state_};
     const auto initial_allocations = state_->runtime_stats.buffer_reallocations;
+    const bool native = request.neighbor_mode != MTPNeighborMode::Host;
+    const bool native_build = native && (!request.reuse_topology || !state_->native_list ||
+                                         state_->native_list->owned != request.inum ||
+                                         state_->native_list->total != request.ntotal ||
+                                         state_->native_list->cutsq != request.neighbor_cutoff_sq);
     const bool cache_lammps_types = !batch && !request.device_input;
     if (!cache_lammps_types)
         state_->lammps_types.clear();
@@ -9675,6 +9725,10 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
     {
         MTP_GPU_CHECK(gpuSetDevice(state_->device_id));
     }
+    if (native_build || !native)
+        state_->native_list.reset();
+    if (native)
+        state_->topology_valid = false;
     if (state_->training_memory_budget_bytes &&
         (!batch || (request.inference_only && !(hvp && hvp->training)) || request.device_input ||
          request.device_center_energy_weights || request.center_energy_weights ||
@@ -9864,7 +9918,7 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
         set_error(error, "invalid atom counts in MTPGpuComputeRequest");
         return false;
     }
-    if ((request.inum > 0 &&
+    if ((!native && request.inum > 0 &&
          (request.ilist == nullptr ||
           (!batch && (request.numneigh == nullptr || request.firstneigh == nullptr)))) ||
         (request.ntotal > 0 &&
@@ -9929,7 +9983,7 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
     // making the displacement upload read past a shorter neighbor-vector
     // array.  The neighbor indices themselves are still left on the device.
     int requested_neighbors = 0, max_neighbors_per_center = 0;
-    for (int ii = 0; ii < request.inum; ++ii)
+    for (int ii = 0; !native && ii < request.inum; ++ii)
     {
         const int ati = request.ilist[ii];
         if (ati < 0 || ati >= request.nlocal)
@@ -10016,10 +10070,11 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
     const GpuCacheToken topology_token = batch ? batch->topology_token : GpuCacheToken{};
     const GpuCacheToken input_token = batch ? batch->input_token : GpuCacheToken{};
     const bool rebuild_topology =
-        !request.reuse_topology || !state_->topology_valid ||
-        (topology_token.valid() && !(topology_token == state_->topology_token)) ||
-        state_->topology_inum != request.inum || state_->topology_ntotal != request.ntotal ||
-        state_->topology_neighbors != requested_neighbors;
+        !native &&
+        (!request.reuse_topology || !state_->topology_valid ||
+         (topology_token.valid() && !(topology_token == state_->topology_token)) ||
+         state_->topology_inum != request.inum || state_->topology_ntotal != request.ntotal ||
+         state_->topology_neighbors != requested_neighbors);
     const bool reuse_input = !rebuild_topology && input_token.valid() &&
                              input_token == state_->input_token &&
                              state_->input_has_vectors == (request.neighbor_vectors != nullptr);
@@ -10087,7 +10142,7 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
         }
         state_->labels_token = {};
     }
-    bool same_lammps_types = cache_lammps_types && !rebuild_topology &&
+    bool same_lammps_types = cache_lammps_types && !rebuild_topology && !native_build &&
                              state_->lammps_types.size() == static_cast<size_t>(request.ntotal);
     for (int i = 0; i < request.ntotal; ++i)
     {
@@ -10270,6 +10325,15 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
                  release(&state_->d_directional_adjoint, &state_->capacity_directional_adjoint))) &&
                release(&state_->d_neural_cache, &state_->capacity_neural_cache);
     };
+    if (native_build)
+    {
+        if (!release_center_workspace())
+            return false;
+        if (use_reduced)
+            for (const auto &[buffer, bytes] : state_->reduced->outputs<double>(request))
+                if (buffer->bytes > bytes)
+                    buffer->clear();
+    }
     // Under an explicit budget allocate exact capacities and count retained
     // buffers too. Never briefly exceed the cap through geometric reserve.
     const auto reserve_call = [&](auto **ptr, size_t *capacity, size_t needed,
@@ -10313,7 +10377,10 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
         }
         if (request.memory_budget_bytes && !fits())
         {
-            set_error(detail, "fixed GPU buffers exceed memory_budget_bytes");
+            set_error(detail, "fixed GPU buffers exceed memory_budget_bytes: require " +
+                                  std::to_string(used - previous + replacement) +
+                                  " bytes, available " +
+                                  std::to_string(request.memory_budget_bytes));
             return false;
         }
         if (*ptr)
@@ -10360,7 +10427,29 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
         }
     }
 
-    if (request.device_input)
+    if (native)
+    {
+        if (!reserve_call(&state_->d_x, &state_->capacity_x, size_t(request.ntotal) * 3, error) ||
+            !reserve_call(&state_->d_type, &state_->capacity_type, request.ntotal, error))
+            return false;
+        if (request.ntotal)
+        {
+            MTP_GPU_CHECK(gpuMemcpy(state_->d_x, request.x[0],
+                                    size_t(request.ntotal) * 3 * sizeof(double),
+                                    gpuMemcpyHostToDevice));
+            ++state_->runtime_stats.coordinate_uploads;
+            state_->runtime_stats.coordinate_upload_bytes +=
+                size_t(request.ntotal) * 3 * sizeof(double);
+            if (!same_lammps_types)
+            {
+                MTP_GPU_CHECK(gpuMemcpy(state_->d_type, request.type, request.ntotal * sizeof(int),
+                                        gpuMemcpyHostToDevice));
+                ++state_->runtime_stats.type_uploads;
+                state_->runtime_stats.type_upload_bytes += request.ntotal * sizeof(int);
+            }
+        }
+    }
+    else if (request.device_input)
     {
         const auto &v = *request.device_input;
         borrowed.active = true;
@@ -10603,6 +10692,57 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
     const bool needs_site_energy_buffer =
         state_->sog || request.compute_site_energy ||
         (request.deterministic_reduction && request.compute_global_energy);
+    if (native)
+    {
+        const auto growth = [](size_t wanted, size_t retained)
+        {
+            return wanted > retained ? (wanted - retained) * sizeof(double) : size_t{0};
+        };
+        size_t extra =
+            growth(request.compute_forces ? size_t(request.ntotal) * 3 : 0,
+                   state_->capacity_force) +
+            growth(needs_site_energy_buffer ? request.nlocal : 0, state_->capacity_site_energy) +
+            growth(need_site_virial ? size_t(request.ntotal) * 6 : 0,
+                   state_->capacity_site_virial) +
+            growth(request.compute_global_energy, state_->d_total_energy != nullptr) +
+            growth(request.global_virial ? 6 : 0, state_->d_global_virial ? 6 : 0);
+        if (use_reduced)
+        {
+            for (const auto &[buffer, bytes] : state_->reduced->outputs<double>(request))
+            {
+                if (bytes > buffer->bytes)
+                    extra += bytes - buffer->bytes;
+            }
+        }
+        if (memory_stats().tracked_device_bytes + extra > request.memory_budget_bytes)
+        {
+            if (!release_center_workspace())
+                return false;
+            if (!native_build &&
+                memory_stats().tracked_device_bytes + extra > request.memory_budget_bytes)
+            {
+                state_->native_list->offsets.clear();
+                state_->native_list->edges.clear();
+                state_->native_list->filled = false;
+                state_->native_list->chunk = 0;
+            }
+            if (memory_stats().tracked_device_bytes + extra > request.memory_budget_bytes)
+            {
+                if (use_reduced)
+                    for (const auto &[buffer, bytes] : state_->reduced->outputs<double>(request))
+                        if (buffer->bytes > bytes)
+                        {
+                            buffer->clear();
+                            extra += bytes;
+                        }
+                const auto required = memory_stats().tracked_device_bytes + extra;
+                if (required > request.memory_budget_bytes)
+                    throw std::runtime_error("fixed GPU buffers require " +
+                                             std::to_string(required) + " bytes, available " +
+                                             std::to_string(request.memory_budget_bytes));
+            }
+        }
+    }
     if (!reserve_call(&state_->d_force, &state_->capacity_force,
                       request.compute_forces ? request.ntotal * 3 : 0, error) ||
         !reserve_call(&state_->d_site_energy, &state_->capacity_site_energy,
@@ -10630,6 +10770,73 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
         MTP_GPU_CHECK(gpuMemset(state_->d_global_virial, 0, 6 * sizeof(double)));
 
     int chunk_centers = 0;
+    const int neural_cache_stride =
+        use_radial_cache ? static_cast<int>(radial_stride) : mtpm_neural_cache_stride(state_->pot);
+    const bool need_neural_cache = !hvp && (need_derivatives || !request.deterministic_reduction);
+    chunk_centers = request.centers_per_chunk > 0
+                        ? std::min(request.centers_per_chunk, request.inum)
+                        : request.inum;
+    const size_t per_center =
+        use_reduced
+            ? PrecisionInference::Workspace::per_center<double, double>(state_->pot,
+                                                                        need_derivatives)
+            : moment_stride * ((fp32_moments ? sizeof(float) : sizeof(double)) +
+                               (hvp ? 2 * sizeof(double) : 0)) +
+                  adjoint_stride *
+                      (need_derivatives ? (fp32_adjoint ? sizeof(float) : sizeof(double)) : 0) +
+                  (need_neural_cache ? static_cast<size_t>(neural_cache_stride) * sizeof(double)
+                                     : 0);
+    if (native)
+    {
+        if (use_reduced)
+        {
+            // Conversion and reduction buffers are rank-wide. Account for
+            // their actual resident capacities during both sorting and inference.
+            for (const auto &[buffer, bytes] : state_->reduced->outputs<double>(request))
+                buffer->reserve<unsigned char>(bytes);
+        }
+        if (native_build)
+            state_->native_list = std::make_unique<Neighbors::List>();
+        auto &list = *state_->native_list;
+        auto memory = memory_stats();
+        size_t fixed = memory.tracked_device_bytes - list.budget.bytes -
+                       memory.moment_workspace_bytes - memory.adjoint_workspace_bytes -
+                       memory.neural_cache_bytes;
+        if (fixed >= request.memory_budget_bytes)
+            throw std::runtime_error("fixed GPU buffers require " + std::to_string(fixed) +
+                                     " bytes, available " +
+                                     std::to_string(request.memory_budget_bytes));
+        list.budget.limit = request.memory_budget_bytes - fixed;
+        list.budget.peak = list.budget.bytes;
+        const auto build_start = std::chrono::steady_clock::now();
+        if (native_build)
+        {
+            list.build(request, state_->d_x);
+            ++state_->runtime_stats.neighbor_builds;
+        }
+        else
+            ++state_->runtime_stats.topology_reuses;
+        const int tile_limit =
+            request.centers_per_chunk ? chunk_centers : std::min(32768, chunk_centers);
+        if (!native_build && !list.filled && list.chunk == 0 && !release_center_workspace())
+            return false;
+        list.plan(request.neighbor_mode,
+                  request.neighbor_mode == MTPNeighborMode::Resident ? chunk_centers : tile_limit,
+                  per_center);
+        if (list.mode == MTPNeighborMode::Tiled || list.edge_count > INT_MAX)
+            chunk_centers = list.chunk;
+        if (native_build)
+        {
+            MTP_GPU_CHECK(gpuStreamSynchronize(nullptr));
+            state_->runtime_stats.neighbor_build_seconds =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - build_start)
+                    .count();
+        }
+        state_->runtime_stats.neighbor_mode = list.mode;
+        state_->runtime_stats.neighbor_edges = list.edge_count;
+        state_->runtime_stats.neighbor_peak_bytes =
+            std::max(state_->runtime_stats.neighbor_peak_bytes, fixed + list.budget.peak);
+    }
     if (use_reduced)
     {
         try
@@ -10640,7 +10847,7 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
             const auto fixed = stats.tracked_device_bytes - reusable;
             if (request.memory_budget_bytes && fixed >= request.memory_budget_bytes)
                 throw std::runtime_error("fixed precision buffers exceed memory budget");
-            MTPGpuDeviceInput input{state_->d_centers,
+            MTPGpuDeviceInput input{native ? state_->native_list->identity.data : state_->d_centers,
                                     state_->d_offsets,
                                     state_->d_neighbors,
                                     state_->d_type,
@@ -10657,7 +10864,7 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
             chunk_centers = state_->reduced->run(
                 state_->pot, state_->precision, request, input, output,
                 request.memory_budget_bytes ? request.memory_budget_bytes - fixed : 0,
-                props.sharedMemPerBlock, state_->runtime_stats);
+                props.sharedMemPerBlock, state_->runtime_stats, state_->native_list.get());
         }
         catch (const std::exception &e)
         {
@@ -10667,13 +10874,6 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
     }
     else
     {
-        const int neural_cache_stride = use_radial_cache ? static_cast<int>(radial_stride)
-                                                         : mtpm_neural_cache_stride(state_->pot);
-        const bool need_neural_cache =
-            !hvp && (need_derivatives || !request.deterministic_reduction);
-        chunk_centers = request.centers_per_chunk > 0
-                            ? std::min(request.centers_per_chunk, request.inum)
-                            : request.inum;
         if (request.memory_budget_bytes && request.inum > 0)
         {
             const auto stats = memory_stats();
@@ -10687,7 +10887,7 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
                 return need > capacity ? need - capacity : 0;
             };
             const size_t future_staging =
-                request.device_input
+                (request.device_input || native)
                     ? 0
                     : sizeof(int) *
                               (missing(request.inum, state_->staging_capacity_centers) +
@@ -10703,12 +10903,6 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
                                            : 0,
                                        state_->staging_capacity_neighbor_vectors));
             const size_t fixed = stats.tracked_device_bytes - reusable + future_staging;
-            const size_t per_center =
-                moment_stride * ((fp32_moments ? sizeof(float) : sizeof(double)) +
-                                 (hvp ? 2 * sizeof(double) : 0)) +
-                adjoint_stride *
-                    (need_derivatives ? (fp32_adjoint ? sizeof(float) : sizeof(double)) : 0) +
-                (need_neural_cache ? static_cast<size_t>(neural_cache_stride) * sizeof(double) : 0);
             if (fixed >= request.memory_budget_bytes || !per_center ||
                 (request.memory_budget_bytes - fixed) / per_center == 0)
             {
@@ -10899,11 +11093,22 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
                               initial_allocations == state_->runtime_stats.buffer_reallocations));
         if (state_->pot.reuse_moments)
             ++state_->runtime_stats.moment_reuses;
+        const int *all_centers = native ? state_->native_list->identity.data : state_->d_centers;
         for (int first_center = 0; first_center < request.inum; first_center += chunk_centers)
         {
             const int active_centers = std::min(chunk_centers, request.inum - first_center);
-            const int *chunk_center_ids = state_->d_centers + first_center;
-            const int *chunk_offsets = state_->d_offsets + first_center;
+            const int *chunk_center_ids = all_centers + first_center;
+            const int *chunk_offsets = nullptr, *chunk_neighbors = state_->d_neighbors;
+            if (native)
+            {
+                auto &list = *state_->native_list;
+                list.block(first_center, active_centers, chunk_offsets, chunk_neighbors);
+                if (request.firstneigh)
+                    list.verify(first_center, active_centers, chunk_offsets, chunk_neighbors,
+                                request);
+            }
+            else
+                chunk_offsets = state_->d_offsets + first_center;
             ++state_->runtime_stats.chunks_executed;
             DevicePotential pair_pot = state_->pot;
             if (use_aot_graph)
@@ -10912,9 +11117,9 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
             pair_pot.aot_angular = use_aot_graph && state_->aot_angular_matched;
 #endif
 #ifdef MTP_GPU_AOT_RADIAL_DIRECT
-            pair_pot.direct_chebyshev = use_aot_graph &&
-                                        state_->pot.rb_size == GraphAot::radial_size &&
-                                        (GraphAot::radial_size == 2 || GraphAot::radial_size == 8);
+            pair_pot.direct_chebyshev =
+                use_aot_graph && state_->pot.rb_size == GraphAot::radial_size &&
+                GraphAot::radial_shape_supported && GraphAot::radial_size >= 2;
             if (pair_pot.direct_chebyshev)
                 ++state_->runtime_stats.radial_direct_launches;
 #endif
@@ -10925,7 +11130,7 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
                 pair_pot.pair_cache_neighbors = max_neighbors_per_center;
                 aot_radial_cache_kernel<GraphAot::radial_size, GraphAot::radial_channels>
                     <<<dim3(active_centers, (max_neighbors_per_center + 127) / 128), 128>>>(
-                        state_->pot, chunk_center_ids, chunk_offsets, state_->d_neighbors,
+                        state_->pot, chunk_center_ids, chunk_offsets, chunk_neighbors,
                         request.neighbor_vectors ? state_->d_neighbor_vectors : nullptr,
                         state_->d_type, state_->d_x, max_neighbors_per_center,
                         state_->d_neural_cache);
@@ -10982,7 +11187,7 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
                 MTP_GPU_CHECK(
                     gpuMemset(state_->d_directional_adjoint, 0, moment_slots * sizeof(double)));
                 analytic_pair_kernel<false><<<grid_basic, block_pair, basic_shmem>>>(
-                    state_->pot, chunk_center_ids, chunk_offsets, state_->d_neighbors,
+                    state_->pot, chunk_center_ids, chunk_offsets, chunk_neighbors,
                     request.neighbor_vectors ? state_->d_neighbor_vectors : nullptr, state_->d_type,
                     state_->d_x, state_->d_analytic_direction, state_->d_moment_vals,
                     state_->d_dmom, state_->d_directional, state_->d_directional_adjoint,
@@ -11062,7 +11267,7 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
                         }
                         state_->runtime_stats.linear_hvp_propagation_launches += 3;
                         analytic_pair_kernel<true, true><<<grid_basic, block_pair, basic_shmem>>>(
-                            state_->pot, chunk_center_ids, chunk_offsets, state_->d_neighbors,
+                            state_->pot, chunk_center_ids, chunk_offsets, chunk_neighbors,
                             request.neighbor_vectors ? state_->d_neighbor_vectors : nullptr,
                             state_->d_type, state_->d_x, state_->d_analytic_direction,
                             state_->d_moment_vals, state_->d_dmom, state_->d_directional,
@@ -11108,14 +11313,14 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
                             gpuFuncAttributeMaxDynamicSharedMemorySize, int(shared)));
                     curvature_ordered_product_kernel<<<1, 1, shared>>>(
                         state_->pot, active_centers, chunk_center_ids, chunk_offsets,
-                        state_->d_neighbors,
+                        chunk_neighbors,
                         request.neighbor_vectors ? state_->d_neighbor_vectors : nullptr,
                         state_->d_type, state_->d_x, state_->d_analytic_direction, state_->d_dmom,
                         state_->d_directional_adjoint, state_->d_analytic_product);
                 }
                 else
                     analytic_pair_kernel<true><<<grid_basic, block_pair, basic_shmem>>>(
-                        state_->pot, chunk_center_ids, chunk_offsets, state_->d_neighbors,
+                        state_->pot, chunk_center_ids, chunk_offsets, chunk_neighbors,
                         request.neighbor_vectors ? state_->d_neighbor_vectors : nullptr,
                         state_->d_type, state_->d_x, state_->d_analytic_direction,
                         state_->d_moment_vals, state_->d_dmom, state_->d_directional,
@@ -11160,7 +11365,7 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
                             const dim3 aot_basic_block(32, 4);
 #endif
                             GraphAot::basic_moments<<<active_centers, aot_basic_block, shared>>>(
-                                pair_pot, chunk_center_ids, chunk_offsets, state_->d_neighbors,
+                                pair_pot, chunk_center_ids, chunk_offsets, chunk_neighbors,
                                 request.neighbor_vectors ? state_->d_neighbor_vectors : nullptr,
                                 state_->d_type, state_->d_x, moments
 #ifdef MTP_GPU_AOT_LAYOUT_VERSION
@@ -11174,7 +11379,7 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
                     }
 #endif
                     basic_moments_kernel<WorkReal><<<grid_basic, block_pair, basic_shmem>>>(
-                        pair_pot, chunk_center_ids, chunk_offsets, state_->d_neighbors,
+                        pair_pot, chunk_center_ids, chunk_offsets, chunk_neighbors,
                         request.neighbor_vectors ? state_->d_neighbor_vectors : nullptr,
                         state_->d_type, state_->d_x, moments, basic_tile);
                 };
@@ -11287,7 +11492,7 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
                     constexpr bool compute_site_virial = decltype(site_virial_tag)::value;
                     direct_force_kernel<WorkReal, compute_site_virial>
                         <<<1, ordered_pair, ordered_force_shmem>>>(
-                            state_->pot, chunk_center_ids, chunk_offsets, state_->d_neighbors,
+                            state_->pot, chunk_center_ids, chunk_offsets, chunk_neighbors,
                             request.neighbor_vectors != nullptr ? state_->d_neighbor_vectors
                                                                 : nullptr,
                             state_->d_type, state_->d_x, adjoint,
@@ -11567,7 +11772,7 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
                             decltype(reduction_tag)::value && std::is_same_v<WorkReal, double>;
                         center_neighbors_force_kernel<WorkReal, compute_site_virial, warp_reduction>
                             <<<dim3(active_centers), block_pair, force_shmem>>>(
-                                pair_pot, chunk_center_ids, chunk_offsets, state_->d_neighbors,
+                                pair_pot, chunk_center_ids, chunk_offsets, chunk_neighbors,
                                 request.neighbor_vectors != nullptr ? state_->d_neighbor_vectors
                                                                     : nullptr,
                                 state_->d_type, state_->d_x, adjoint,
@@ -11589,7 +11794,7 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
                             decltype(reduction_tag)::value && std::is_same_v<WorkReal, double>;
                         direct_force_kernel<WorkReal, compute_site_virial, warp_reduction>
                             <<<grid_basic, block_pair, force_shmem>>>(
-                                pair_pot, chunk_center_ids, chunk_offsets, state_->d_neighbors,
+                                pair_pot, chunk_center_ids, chunk_offsets, chunk_neighbors,
                                 request.neighbor_vectors != nullptr ? state_->d_neighbor_vectors
                                                                     : nullptr,
                                 state_->d_type, state_->d_x, adjoint,
@@ -11675,11 +11880,14 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
         }
         if (request.deterministic_reduction && request.compute_global_energy && request.inum > 0)
         {
-            total_energy_ordered_kernel<<<1, 1>>>(request.inum, state_->d_centers,
-                                                  device_site_energy, device_total_energy);
+            total_energy_ordered_kernel<<<1, 1>>>(request.inum, all_centers, device_site_energy,
+                                                  device_total_energy);
             MTP_GPU_CHECK(gpuGetLastError());
         }
     }
+    if (native)
+        state_->runtime_stats.neighbor_peak_bytes = std::max(
+            state_->runtime_stats.neighbor_peak_bytes, memory_stats().tracked_device_bytes);
     if (request.memory_budget_bytes &&
         memory_stats().tracked_device_bytes > request.memory_budget_bytes)
     {
@@ -11811,7 +12019,7 @@ bool MTPGpuDirect::compute_impl(const MTPGpuComputeRequest &request,
     state_->forward_ntotal = request.ntotal;
     state_->forward_complete_ordered =
         request.nlocal == request.ntotal && request.inum == request.ntotal;
-    if (state_->forward_complete_ordered)
+    if (state_->forward_complete_ordered && !native)
         for (int i = 0; i < request.inum; ++i)
             if (request.ilist[i] != i)
             {

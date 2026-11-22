@@ -177,6 +177,8 @@ GPU_HEADERS := runtime/mtp/gpu-direct/mtp_gpu_direct.h \
                runtime/mtp/gpu-direct/gpu_cache.h \
                runtime/mtp/gpu-direct/gpu_backend.h \
                runtime/mtp/gpu-direct/gpu_runtime.h \
+               runtime/mtp/gpu-direct/neighbor_tile.h \
+               runtime/mtp/gpu-direct/device_neighbors.cuh \
                runtime/mtp/gpu-direct/radial_gpu_math.h runtime/mtp/gpu-direct/precision_inference.cuh potentials/native_profile.h
 GPU_FLAGS_STAMP := $(BUILD_DIR)/.gpu-flags
 $(GPU_FLAGS_STAMP): flags-force | $(BUILD_DIR)

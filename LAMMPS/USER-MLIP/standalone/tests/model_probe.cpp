@@ -82,13 +82,14 @@ void inspect(const char *path, bool gpu_graph)
     default:
         throw std::runtime_error("CPU tuner does not support this head");
     }
-    bool radial8 = m.rb_size == 8;
+    bool ordinary_chebyshev = true;
     if (m.pair_radial_basis_count)
         for (int i = 0; i < m.pair_radial_basis_count; ++i)
-            radial8 = radial8 && m.pair_radial_bases[i].rb == mlip::RB_CHEBVHAR &&
-                      m.pair_radial_bases[i].size == 8;
+            ordinary_chebyshev = ordinary_chebyshev &&
+                                 m.pair_radial_bases[i].rb == mlip::RB_CHEBVHAR &&
+                                 m.pair_radial_bases[i].size == m.rb_size;
     else
-        radial8 = radial8 && m.rb == mlip::RB_CHEBVHAR;
+        ordinary_chebyshev = m.rb == mlip::RB_CHEBVHAR;
     result["head"] = Value(head);
     result["species_count"] = Value(double(m.species_count));
     result["descriptor_count"] = Value(double(m.descriptor_count));
@@ -97,7 +98,9 @@ void inspect(const char *path, bool gpu_graph)
     result["products"] = Value(double(m.alpha_index_times_count));
     result["scalars"] = Value(double(m.alpha_scalar_moments));
     result["radial_channels"] = Value(double(m.radial_func_count));
-    result["radial8"] = Value(radial8);
+    result["radial8"] = Value(ordinary_chebyshev && m.rb_size == 8);
+    result["ordinary_chebyshev"] = Value(ordinary_chebyshev);
+    result["radial_size"] = Value(double(m.rb_size));
     result["scalar_gather"] = Value(m.scalar_gather);
     GPM::Array elements, basic;
     for (const auto &s : model.elements)
@@ -129,7 +132,6 @@ void inspect(const char *path, bool gpu_graph)
         result["hidden2"] = Value(double(m.model_hidden2));
         result["activation"] = Value(double(m.model_activation));
         result["radial_type"] = Value(double(m.rb));
-        result["radial_size"] = Value(double(m.rb_size));
         result["pair_radial_types"] = Value(radial);
     }
     std::cout << Value(result).serialize() << '\n';

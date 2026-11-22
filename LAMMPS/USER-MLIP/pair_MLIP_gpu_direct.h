@@ -31,6 +31,7 @@ class PairMLIPGpuDirect : public Pair
     ~PairMLIPGpuDirect() override;
 
     void compute(int, int) override;
+    void setup() override;
     void init_style() override;
     double init_one(int, int) override;
     void settings(int, char **) override;
@@ -70,6 +71,10 @@ class PairMLIPGpuDirect : public Pair
     int gpu_id = -1;
     int selected_gpu_id = -1;
     bool gpu_stats_logged = false;
+    bool verify_device_neighbors = false;
+    bigint last_neighbor_build = -1;
+    MLIPCore::GpuDirect::MTPNeighborMode neighbor_mode = MLIPCore::GpuDirect::MTPNeighborMode::Host;
+    MLIPCore::GpuDirect::MTPNeighborMode logged_mode = MLIPCore::GpuDirect::MTPNeighborMode::Host;
     int basic_tile = 128;
     int neighbor_lanes = 8;
     int basic_lanes = 16;

@@ -781,6 +781,34 @@ TEST_CASE("Layered GPU AOT validates topology and handles coefficients chunks an
     REQUIRE(aot.runtime_stats().last_centers_per_chunk == 2);
     REQUIRE(aot.memory_stats().tracked_device_bytes <= c.memory_budget_bytes);
     compare(expected, actual);
+    // Exercise the matched graph on a sparse device list for each precision.
+    if (radial_case == 0 && chunk == 0 && layout == 0 && kernel == MTPGpuForceKernel::BasicTile)
+    {
+        StandaloneAtoms host_atoms, device_atoms;
+        for (auto *atoms : {&host_atoms, &device_atoms})
+        {
+            atoms->x.back() = {2097., 2097., 2097.};
+            atoms->counts.fill(3); // the distant ghost is last in every owned host row
+            atoms->centers = {0, 1, 2, 3};
+        }
+        auto host = host_atoms.request(), device = device_atoms.request();
+        host.inference_only = device.inference_only = true;
+        const double lo[] = {0., 0., 0.}, hi[] = {2100., 2100., 2100.};
+        device.neighbor_box_lo = lo;
+        device.neighbor_box_hi = hi;
+        device.neighbor_bin_width = 0.1;
+        device.neighbor_cutoff_sq = 36.;
+        device.memory_budget_bytes = 32u << 20;
+        device.discard_terminal_moments = true;
+        device.centers_per_chunk = 2;
+        device.neighbor_mode = MTPNeighborMode::Tiled;
+        const auto launches_before = aot.runtime_stats().aot_graph_launches;
+        REQUIRE(reference.compute_lammps(host, &error));
+        REQUIRE(aot.compute_lammps(device, &error));
+        REQUIRE(aot.runtime_stats().neighbor_edges == 12);
+        REQUIRE(aot.runtime_stats().aot_graph_launches > launches_before);
+        compare(host_atoms, device_atoms);
+    }
     // A graph match alone cannot authorize compiled angular metadata. A caller
     // can change basic indices or use a nu different from the angular degree.
     for (const bool change_nu : {false, true})

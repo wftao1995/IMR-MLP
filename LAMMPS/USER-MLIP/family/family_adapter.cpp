@@ -4,12 +4,71 @@
 #include "domain.h"
 #include "neigh_list.h"
 #include "neighbor.h"
+#include "force.h"
+#include "update.h"
+#include "error.h"
+#include <cstring>
 #include <algorithm>
 #include <cstdint>
 #include <mpi.h>
 
 namespace MLIPCore::Family
 {
+void validate_environment(LAMMPS_NS::LAMMPS *lmp)
+{
+    auto *error = lmp->error;
+    if (std::strcmp(lmp->update->unit_style, "metal") != 0)
+        error->all(FLERR, "Standalone MLIP requires units metal");
+    if (lmp->domain->dimension != 3)
+        error->all(FLERR, "Standalone MLIP requires dimension 3");
+    if (!lmp->force->newton_pair)
+        error->all(FLERR, "Standalone MLIP requires Newton pair on");
+    // Neighbor::init finalizes the exclude flag after pair initialization.
+    const auto *neighbor = lmp->neighbor;
+    if (neighbor->nex_type || neighbor->nex_group || neighbor->nex_mol)
+        error->all(
+            FLERR,
+            "Standalone MLIP requires complete environments; neighbor exclusions are unsupported");
+    if (neighbor->includegroup)
+        error->all(
+            FLERR,
+            "Standalone MLIP requires all owned centers; neigh_modify include is unsupported");
+    if (lmp->atom->molecular)
+        for (int k = 1; k <= 3; ++k)
+            if (lmp->force->special_lj[k] != 1.0 || lmp->force->special_coul[k] != 1.0)
+                error->all(FLERR,
+                           "Standalone MLIP molecular systems require special_bonds lj/coul 1 1 1");
+}
+
+// Hybrid adds skip masks after sub-style init_style(), and Neighbor fills them
+// after init_list(). Pair::setup sees the final lists before force evaluation.
+void validate_neighbor_list(LAMMPS_NS::LAMMPS *lmp, const LAMMPS_NS::NeighList *list)
+{
+    // All atom types have a model mapping. A copied list inherits its parent's filters.
+    for (; list; list = list->listcopy ? list->listcopy : list->listskip)
+    {
+        if (list->molskip)
+            lmp->error->all(
+                FLERR,
+                "Standalone MLIP requires a complete neighborhood; hybrid filters molecular neighbors");
+        if (!list->iskip && !list->ijskip)
+            continue;
+        for (int i = 1; i <= lmp->atom->ntypes; ++i)
+        {
+            if (list->iskip && list->iskip[i])
+                lmp->error->all(
+                    FLERR,
+                    "Standalone MLIP requires all owned centers; hybrid filters atom type {}", i);
+            for (int j = 1; j <= lmp->atom->ntypes; ++j)
+                if (list->ijskip && list->ijskip[i][j])
+                    lmp->error->all(
+                        FLERR,
+                        "Standalone MLIP requires a complete neighborhood; hybrid filters type pair {} {}",
+                        i, j);
+        }
+    }
+}
+
 Adapter::Adapter(LAMMPS_NS::LAMMPS *lmp, const std::string &bytes) : Adapter(lmp, load(bytes)) {}
 
 Adapter::Adapter(LAMMPS_NS::LAMMPS *lmp, Model &&model) : lmp_(lmp), model_(std::move(model))

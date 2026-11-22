@@ -6,6 +6,7 @@
 #include "mlip_restart.h"
 
 #include <cstring>
+#include <cstdlib>
 #include <cstdint>
 #include <cmath>
 #include <algorithm>
@@ -32,14 +33,16 @@
 #include "utils.h"
 
 using namespace LAMMPS_NS;
+using MLIPCore::GpuDirect::MTPNeighborMode;
 
 namespace
 {
 
 bool is_option_key(const char *arg)
 {
-    return std::strcmp(arg, "device") == 0 || std::strcmp(arg, "precision") == 0 ||
-           std::strcmp(arg, "force_kernel") == 0 || std::strcmp(arg, "deterministic") == 0 ||
+    return std::strcmp(arg, "neighbor_mode") == 0 || std::strcmp(arg, "device") == 0 ||
+           std::strcmp(arg, "precision") == 0 || std::strcmp(arg, "force_kernel") == 0 ||
+           std::strcmp(arg, "deterministic") == 0 ||
            std::strcmp(arg, "model_specialization") == 0 || std::strcmp(arg, "basic_tile") == 0 ||
            std::strcmp(arg, "neighbor_lanes") == 0 || std::strcmp(arg, "basic_lanes") == 0 ||
            std::strcmp(arg, "propagate_threads") == 0 || std::strcmp(arg, "block_neigh") == 0 ||
@@ -55,6 +58,8 @@ PairMLIPGpuDirect::PairMLIPGpuDirect(LAMMPS *lmp) : Pair(lmp)
 {
     restartinfo = 1;
     manybody_flag = 1;
+    // Hybrid reads sub-style virial capabilities before loading coefficients.
+    no_virial_fdotr_compute = 1;
     single_enable = 0;
     allocated = 0;
     centroidstressflag = CENTROID_NOTAVAIL;
@@ -118,6 +123,7 @@ void PairMLIPGpuDirect::settings(int narg, char **arg)
     force_kernel = MLIPCore::GpuDirect::MTPGpuForceKernel::Auto;
     deterministic_reduction = false;
     specialize_model = false;
+    neighbor_mode = logged_mode = MTPNeighborMode::Host;
     centers_per_chunk = 0;
     memory_budget_bytes = 0;
 
@@ -170,7 +176,22 @@ void PairMLIPGpuDirect::settings(int narg, char **arg)
             error->all(FLERR, "Missing value for mlip/gpudirect option");
         }
         const char *key = arg[iarg++];
-        if (std::strcmp(key, "device") == 0)
+        if (std::strcmp(key, "neighbor_mode") == 0)
+        {
+            const std::string_view mode(arg[iarg]);
+            if (mode == "host")
+                neighbor_mode = MTPNeighborMode::Host;
+            else if (mode == "auto")
+                neighbor_mode = MTPNeighborMode::Auto;
+            else if (mode == "resident")
+                neighbor_mode = MTPNeighborMode::Resident;
+            else if (mode == "tiled")
+                neighbor_mode = MTPNeighborMode::Tiled;
+            else
+                error->all(FLERR,
+                           "mlip/gpudirect neighbor_mode must be host, auto, resident or tiled");
+        }
+        else if (std::strcmp(key, "device") == 0)
         {
             std::string_view requested = arg[iarg];
             if (requested == "0")
@@ -349,8 +370,13 @@ void PairMLIPGpuDirect::settings(int narg, char **arg)
                 else
                     p_mlip =
                         MLIPCore::setup_from_text(model_text, spmap.data(), &cutoff, spmap.size());
-                if (!use_gpu && !family_)
+                if (!use_gpu && !family_ && p_mlip->site_model == MLIPCore::mlip::MODEL_LINEAR)
+                {
+                    p_mlip->alpha_scalar_moments = MLIPCore::compact_linear_mapping(
+                        p_mlip->alpha_moment_mapping, p_mlip->moment_coeffs,
+                        p_mlip->alpha_scalar_moments, p_mlip->alpha_moments_count);
                     p_cpu_buffers = MLIPCore::create_mlip_buffer(p_mlip);
+                }
             });
     }
     catch (const std::exception &e)
@@ -366,7 +392,6 @@ void PairMLIPGpuDirect::settings(int narg, char **arg)
             "deterministic reduced precision is supported for individual short-range heads only");
     if (family_ && gpu_precision == MLIPCore::GpuDirect::MTPGpuPrecision::MixedAggressive)
         error->all(FLERR, "mixed-aggressive supports classic MTP only");
-    no_virial_fdotr_compute = use_gpu || family_ ? 1 : 0;
     if (!use_gpu && !family_ && p_mlip->site_model != MLIPCore::mlip::MODEL_LINEAR)
     {
         error->all(FLERR, "mlip/gpudirect nonlinear MTP-M models require a GPU device");
@@ -549,6 +574,12 @@ void PairMLIPGpuDirect::coeff(int narg, char **arg)
     }
 }
 
+void PairMLIPGpuDirect::setup()
+{
+    if (neighbor_mode == MTPNeighborMode::Host)
+        MLIPCore::Family::validate_neighbor_list(lmp, list);
+}
+
 void PairMLIPGpuDirect::init_style()
 {
     try
@@ -559,38 +590,13 @@ void PairMLIPGpuDirect::init_style()
     {
         error->all(FLERR, e.what());
     }
-    if (force->newton_pair != 1)
-    {
-        error->all(FLERR, "Pair style mlip/gpudirect requires Newton pair on");
-    }
+    MLIPCore::Family::validate_environment(lmp);
     if (p_mlip == nullptr && !family_)
     {
         error->all(FLERR, "Pair style mlip/gpudirect potential is not initialized");
     }
-    if (std::strcmp(update->unit_style, "metal") != 0)
-    {
-        error->all(FLERR, "Pair style mlip/gpudirect requires units metal");
-    }
     if (static_cast<std::size_t>(atom->ntypes) >= spmap.size())
         error->all(FLERR, "mlip/gpudirect is missing atom type mappings");
-    if (family_ || p_mlip->site_model != MLIPCore::mlip::MODEL_LINEAR)
-    {
-        if (domain->dimension != 3)
-            error->all(FLERR, "MTP_M requires dimension 3");
-        // Neighbor::exclude is finalized after pair initialization. Inspect
-        // the configured lists so first-run exclusions are rejected as well.
-        if (neighbor->nex_type || neighbor->nex_group || neighbor->nex_mol)
-            error->all(FLERR,
-                       "MTP_M requires complete environments; neighbor exclusions are unsupported");
-        if (neighbor->includegroup)
-            error->all(FLERR,
-                       "MTP_M requires all owned centers; neigh_modify include is unsupported");
-        if (atom->molecular)
-            for (int k = 1; k <= 3; ++k)
-                if (force->special_lj[k] != 1.0 || force->special_coul[k] != 1.0)
-                    error->all(FLERR,
-                               "MTP_M molecular systems require special_bonds lj/coul 1 1 1");
-    }
     for (int type = 1; type <= atom->ntypes; ++type)
     {
         if (spmap[type] < 0 ||
@@ -620,7 +626,20 @@ void PairMLIPGpuDirect::init_style()
     }
 
     inited = true;
-    neighbor->add_request(this, NeighConst::REQ_FULL);
+    if (neighbor_mode != MTPNeighborMode::Host)
+    {
+        if (!use_gpu || family_ || !p_mlip ||
+            (gpu_precision != MLIPCore::GpuDirect::MTPGpuPrecision::FP64 &&
+             gpu_precision != MLIPCore::GpuDirect::MTPGpuPrecision::Mixed) ||
+            atom->molecular || force->pair != this)
+            error->all(
+                FLERR,
+                "Device neighbor lists require a direct 3D atomic short-range MTP or MTP-M, fp64 or mixed; use neighbor_mode host");
+        const char *verify = std::getenv("GPML_VERIFY_DEVICE_NEIGHBORS");
+        verify_device_neighbors = verify && std::strcmp(verify, "1") == 0;
+    }
+    if (neighbor_mode == MTPNeighborMode::Host || verify_device_neighbors)
+        neighbor->add_request(this, NeighConst::REQ_FULL);
 }
 
 void PairMLIPGpuDirect::allocate()
@@ -683,7 +702,7 @@ try
     {
         MLIPCore::compute(p_mlip, p_cpu_buffers, list->ilist, list->numneigh, list->inum,
                           atom->type, atom->x, list->firstneigh, &en, p_site_en, p_site_virial,
-                          atom->f);
+                          atom->f, vflag_global ? direct_virial : nullptr);
     }
     else
     {
@@ -692,10 +711,20 @@ try
             error->one(FLERR, "Pair style mlip/gpudirect GPU context is not initialized");
         }
         MLIPCore::GpuDirect::MTPGpuComputeRequest req;
-        req.ilist = list->ilist;
-        req.numneigh = list->numneigh;
-        req.firstneigh = list->firstneigh;
-        req.inum = list->inum;
+        req.neighbor_mode = neighbor_mode;
+        if (neighbor_mode == MTPNeighborMode::Host || verify_device_neighbors)
+        {
+            req.ilist = list->ilist;
+            req.numneigh = list->numneigh;
+            req.firstneigh = list->firstneigh;
+        }
+        req.inum = neighbor_mode == MTPNeighborMode::Host ? list->inum : atom->nlocal;
+        // init_one sets the same pair cutoff for every mapped type pair.
+        req.neighbor_cutoff_sq = neighbor->cutneighsq[1][1];
+        req.neighbor_box_lo = neighbor->bboxlo;
+        req.neighbor_box_hi = neighbor->bboxhi;
+        req.neighbor_bin_width =
+            neighbor->binsizeflag ? neighbor->binsize_user : 0.5 * neighbor->cutneighmax;
         req.nlocal = atom->nlocal;
         req.ntotal = atom->nlocal + atom->nghost;
         req.type = atom->type;
@@ -711,7 +740,8 @@ try
         req.memory_budget_bytes = memory_budget_bytes;
         req.neighbor_index_mask = NEIGHMASK;
         req.accumulate_force = true;
-        req.reuse_topology = neighbor->ago != 0;
+        req.reuse_topology = neighbor->ago != 0 && neighbor->lastcall == last_neighbor_build;
+        last_neighbor_build = neighbor->lastcall;
         req.compute_global_energy = eflag_global != 0;
         req.compute_site_energy = eflag_atom != 0;
         req.deterministic_reduction = deterministic_reduction;
@@ -725,6 +755,35 @@ try
         if (!p_gpu->compute_lammps(req, &gpu_error))
         {
             error->one(FLERR, gpu_error.c_str());
+        }
+        if (neighbor_mode != MTPNeighborMode::Host)
+        {
+            const auto stats = p_gpu->runtime_stats();
+            const bool last_step = update->whichflag == 1 && !update->setupflag &&
+                                   update->ntimestep == update->laststep;
+            if (logged_mode != stats.neighbor_mode || !gpu_stats_logged || last_step)
+            {
+                logged_mode = stats.neighbor_mode;
+                MLIPCore::GpuDirect::MTPGpuDeviceInfo info;
+                std::string detail;
+                if (!MLIPCore::GpuDirect::MTPGpuDirect::device_info(selected_gpu_id, &info,
+                                                                    &detail))
+                    error->one(FLERR, detail);
+                std::ostringstream line;
+                line << "mlip/gpudirect rank " << comm->me << " device neighbors "
+                     << (logged_mode == MTPNeighborMode::Resident ? "resident" : "tiled")
+                     << (neighbor_mode == MTPNeighborMode::Auto ? " (capacity selection)"
+                                                                : " (explicit)")
+                     << " edges " << stats.neighbor_edges << " chunk "
+                     << stats.last_centers_per_chunk << " local " << atom->nlocal << " ghost "
+                     << atom->nghost << " build seconds " << stats.neighbor_build_seconds
+                     << " builds " << stats.neighbor_builds << " peak tracked bytes "
+                     << stats.neighbor_peak_bytes << " device " << info.identity << "\n";
+                if (comm->me == 0)
+                    utils::logmesg(lmp, line.str());
+                else
+                    fputs(line.str().c_str(), stderr);
+            }
         }
         if (!gpu_stats_logged)
         {
@@ -755,7 +814,8 @@ try
                         << runtime.aot_warp_force_launches << ", basic "
                         << runtime.aot_basic_launches << ", transposed "
                         << runtime.aot_transpose_launches << ", overlay "
-                        << runtime.aot_overlay_launches << "\n";
+                        << runtime.aot_overlay_launches << ", radial-direct "
+                        << runtime.radial_direct_launches << "\n";
                 if (runtime.mtpm_graph_calls)
                 {
                     constexpr const char *heads[] = {"linear", "q2", "fs", "n1", "n2", "li"};
@@ -798,7 +858,7 @@ try
     {
         eng_vdwl += en;
     }
-    if (use_gpu && vflag_global)
+    if (vflag_global)
         for (int k = 0; k < 6; ++k)
             virial[k] += direct_virial[k];
     if (vflag_fdotr)

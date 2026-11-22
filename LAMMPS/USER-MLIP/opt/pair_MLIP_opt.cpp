@@ -9,6 +9,13 @@ constexpr int lab_requested_angular_mode = MTP_OPT_LAB_ANGULAR_CONTRACTION;
 #endif
 #ifdef MTP_OPT_LAB_FORWARD_NEIGHBOR_WIDTH
 #include "mtp_neighbor_cpu.h"
+// Previously generated forward headers specialize the eight-term basis.
+#ifndef MTP_LAB_RADIAL_SIZE
+#define MTP_LAB_RADIAL_SIZE 8
+#endif
+// Limit fixed-size kernel storage for models using the generic radial path.
+constexpr int lab_radial_terms =
+    MTP_LAB_RADIAL_SIZE > 0 && MTP_LAB_RADIAL_SIZE <= 64 ? MTP_LAB_RADIAL_SIZE : 0;
 #ifndef MTP_LAB_FORWARD_KERNEL
 // Preserve the old execution path when a previously generated header has no
 // forward tile API. Pair's class layout never depends on these compile switches.
@@ -148,7 +155,6 @@ void PairMLIPOPT::settings(int narg, char **arg)
         if (family)
         {
             cutoff = family_->model().root->cutoff;
-            no_virial_fdotr_compute = 1;
             // Reuse the specialized short-range executor and its existing
             // thread/workspace scheduling for all single-node GPM heads.
             MLIPCore::collective_try(
@@ -201,7 +207,6 @@ void PairMLIPOPT::settings(int narg, char **arg)
                         mtp_executor_ = std::make_unique<MLIPCore::Cpu::Executor>(*mtp_model_);
                     }
                 });
-            no_virial_fdotr_compute = 1;
         }
         else
         {
@@ -284,6 +289,11 @@ void PairMLIPOPT::read_restart(FILE *file)
     }
 }
 
+void PairMLIPOPT::setup()
+{
+    MLIPCore::Family::validate_neighbor_list(lmp, list);
+}
+
 void PairMLIPOPT::init_style()
 {
     try
@@ -294,25 +304,7 @@ void PairMLIPOPT::init_style()
     {
         error->one(FLERR, e.what());
     }
-    if (mtp_executor_ || family_ || batched_head_)
-    {
-        if (std::strcmp(update->unit_style, "metal") || domain->dimension != 3)
-            error->all(FLERR, "MTP_M requires units metal and dimension 3");
-        // Neighbor::init derives exclude after pair initialization. Inspect
-        // requested settings, including commands changed between runs.
-        if (neighbor->nex_type || neighbor->nex_group || neighbor->nex_mol ||
-            neighbor->includegroup)
-            error->all(
-                FLERR,
-                "MTP_M requires a complete environment; neighbor exclusions and neigh_modify include groups are unsupported");
-        if (atom->molecular)
-            for (int k = 1; k <= 3; ++k)
-                if (force->special_lj[k] != 1.0 || force->special_coul[k] != 1.0)
-                    error->all(FLERR,
-                               "MTP_M molecular systems require special_bonds lj/coul 1 1 1");
-    }
-    if (force->newton_pair != 1)
-        error->all(FLERR, "Pair style MLIP requires Newton pair on");
+    MLIPCore::Family::validate_environment(lmp);
 
     if (inited)
     {
@@ -352,6 +344,8 @@ PairMLIPOPT::PairMLIPOPT(LAMMPS *lmp) : Pair(lmp)
     report_step_ = getenv("MTP_OPT_LAB_STEP") != nullptr;
     restartinfo = 0;
     manybody_flag = 1;
+    // Hybrid reads sub-style virial capabilities before loading coefficients.
+    no_virial_fdotr_compute = 1;
     centroidstressflag = CENTROID_NOTAVAIL;
 
     single_enable = 0;
@@ -462,7 +456,7 @@ void PairMLIPOPT::LoadPot(const std::string &model_text)
         for (int s1 = 0; s1 < species_count; s1++)
             for (int s2 = 0; s2 < species_count; s2++)
             {
-                ifs >> foo >> foo >> foo;
+                MLIPCore::read_radial_pair(ifs, s1, s2);
 
                 double t;
 
@@ -567,7 +561,7 @@ void PairMLIPOPT::LoadPot(const std::string &model_text)
         error->all(FLERR, "Error reading .mtp file");
     ifs.ignore(2);
     ifs >> alpha_scalar_moments;
-    if (alpha_index_times_count < 0)
+    if (!ifs || alpha_scalar_moments < 0)
         error->all(FLERR, "Error reading .mtp file");
 
     memory->create(alpha_moment_mapping, alpha_scalar_moments, "pair::alpha_moment_mapping");
@@ -616,6 +610,8 @@ void PairMLIPOPT::LoadPot(const std::string &model_text)
             ifs >> moment_coeffs[i] >> foo;
     }
 
+    alpha_scalar_moments = MLIPCore::compact_linear_mapping(
+        alpha_moment_mapping, moment_coeffs, alpha_scalar_moments, alpha_moments_count);
     prepare_classic();
 }
 
@@ -642,13 +638,13 @@ bool PairMLIPOPT::load_batched_head(const MLIPCore::mlip &model)
         return false;
     }
     if (model.scalar_gather || derivative_mode_ != MLIPCore::Cpu::DerivativeMode::Auto ||
-        model.rb_size != 8 ||
+        model.rb_size != lab_radial_terms ||
         !MLIPOptLab::matches(model.alpha_index_basic, model.alpha_index_basic_count))
         return false;
 
     for (int i = 0; i < model.pair_radial_basis_count; ++i)
         if (model.pair_radial_bases[i].rb != mlip::RB_CHEBVHAR ||
-            model.pair_radial_bases[i].size != 8)
+            model.pair_radial_bases[i].size != lab_radial_terms)
             return false;
     if (!model.pair_radial_basis_count && model.rb != mlip::RB_CHEBVHAR)
         return false;
@@ -874,11 +870,11 @@ void PairMLIPOPT::prepare_classic([[maybe_unused]] bool classic_linear)
 #endif
 #ifdef MTP_OPT_LAB_FORWARD_NEIGHBOR_WIDTH
     lab_forward_supported_ =
-        lab_generated_basic_ && rb_size == 8 &&
+        lab_generated_basic_ && rb_size == lab_radial_terms &&
         std::all_of(radial_bases.begin(), radial_bases.end(),
                     [](const auto &b)
                     {
-                        return b.rb == MLIPCore::mlip::RB_CHEBVHAR && b.size == 8;
+                        return b.rb == MLIPCore::mlip::RB_CHEBVHAR && b.size == lab_radial_terms;
                     });
     if (getenv("MTP_OPT_LAB_TRACE"))
     {
@@ -977,9 +973,6 @@ void PairMLIPOPT::prepare_classic([[maybe_unused]] bool classic_linear)
     if (getenv("MTP_OPT_LAB_TRACE") && lab_runtime_graph_)
         fprintf(stderr, "MTP_OPT_LAB_GRAPH_REVERSE_PAIR=1\n");
 #endif
-    // Restore the classic global-virial path after releasing a short-range
-    // GPM leaf from the family adapter; per-atom virials retain edge tallies.
-    no_virial_fdotr_compute = batched_head_ != MLIPCore::mlip::MODEL_LINEAR;
     max_alpha_index_basic = 0;
     max_mu = 0;
     moment_zero_count = 0;
@@ -1180,11 +1173,12 @@ void PairMLIPOPT::prepare_classic([[maybe_unused]] bool classic_linear)
     if (lab_forward_supported_)
     {
         const int stride = (max_mu + 7) / 8 * 8;
-        lab_radial_coefficients_.resize(species_count * species_count * 8 * stride);
+        lab_radial_coefficients_.resize(size_t(species_count) * species_count * rb_size * stride);
         for (int pair = 0; pair < species_count * species_count; ++pair)
-            MLIPOptNeighborCPU::pack_radial<MTP_OPT_LAB_RADIAL_KERNEL>(
+            MLIPOptNeighborCPU::pack_radial<MTP_OPT_LAB_RADIAL_KERNEL,
+                                            std::max(1, lab_radial_terms)>(
                 radial_coeffs + pair * radial_func_count * rb_size, max_mu,
-                lab_radial_coefficients_.data() + pair * 8 * stride);
+                lab_radial_coefficients_.data() + size_t(pair) * rb_size * stride);
     }
 #endif
 #ifdef MTP_OPT_LAB_RADIAL_KERNEL

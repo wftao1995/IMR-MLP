@@ -113,6 +113,10 @@ def inspect_model(model, probe):
     info = json.loads(p.stdout)
     if info.get("schema") != 1 or info.get("sha256") != digest:
         raise ValueError("model inspector schema/hash mismatch; rebuild the inspector")
+    if "radial_size" not in info:
+        # Older optional probe binaries only classified the eight-term fast path.
+        info["ordinary_chebyshev"] = info["radial8"]
+        info["radial_size"] = 8 if info["radial8"] else None
     if info.get("head") not in NONLINEAR | {"linear", "li"}:
         raise ValueError("model inspector reported an unsupported head")
     rows = info["basic_indices"]
@@ -128,9 +132,12 @@ def inspect_model(model, probe):
     ):
         raise ValueError("unsupported basic indices for generated kernels")
     reasons = []
-    if not info["radial8"]:
+    forward_radial = info["ordinary_chebyshev"] and 1 <= info["radial_size"] <= 64
+    if info["radial_size"] is None:
+        reasons.append("rebuild the model inspector to discover the radial shape")
+    elif not forward_radial and info["head"] in NONLINEAR:
         reasons.append(
-            "latest forward kernels require eight ordinary Chebyshev terms on every species pair"
+            "batched nonlinear heads require 1–64 ordinary Chebyshev terms on every species pair"
         )
     if info["scalar_gather"]:
         reasons.append("scalar-gather models do not use the shared batched path")
@@ -138,6 +145,7 @@ def inspect_model(model, probe):
         path=str(path),
         basic_count=len(rows),
         nu_max=max(sum(r[1:]) for r in rows),
+        forward_radial_supported=forward_radial,
         optimization_supported=not reasons,
         fallback_reasons=reasons,
     )
@@ -217,10 +225,11 @@ def model_candidates(info, spec):
                 + "; ".join(info["fallback_reasons"])
             )
         return terminal_energy_candidates([generic], info["head"], spec.get("terminal_energy"))
+    forward_radial = info.get("forward_radial_supported", True)
     spec = copy.deepcopy(spec)
     if spec.get("portfolio", "full") not in ("full", "compact", "fp64-reverse"):
         raise ValueError("portfolio must be full, compact or fp64-reverse")
-    if spec.get("portfolio") == "compact" and not explicit:
+    if forward_radial and spec.get("portfolio") == "compact" and not explicit:
         spec.setdefault("angular_modes", [0, 2] if info.get("nu_max", 0) >= 4 else [0])
     planned = (
         copy.deepcopy(spec.get("variants"))
@@ -232,8 +241,15 @@ def model_candidates(info, spec):
             spec.get("forward_widths", [4] if paired else [4, 8]),
             spec.get("angular_modes", [0] if paired else [0, 2]),
             spec.get("prefer_512", False),
+            radial_size=info.get("radial_size", 8),
         )
     )
+    if not forward_radial:
+        if explicit and any(c.get("forward_width") for c in planned):
+            raise ValueError("forward variants require a supported ordinary Chebyshev basis")
+        planned = [c for c in planned if not c.get("forward_width")]
+        if paired:
+            return terminal_energy_candidates([generic], info["head"], spec.get("terminal_energy"))
     if any(
         c.get("reverse_plan", 0) >= 4
         and (nonlinear or c.get("full_graph") or c.get("precision") != "fp64")
@@ -242,7 +258,7 @@ def model_candidates(info, spec):
         raise ValueError("shared-column variants require a compact FP64 force graph")
     if any(c.get("precision") not in precisions for c in planned):
         raise ValueError("explicit variants conflict with the requested precisions")
-    if spec.get("portfolio") == "compact" and not explicit:
+    if forward_radial and spec.get("portfolio") == "compact" and not explicit:
         parents = {c.get("parent") for c in planned}
         planned = [c for c in planned if c.get("radial_kernel") or c["name"] in parents]
     if nonlinear:
@@ -259,7 +275,7 @@ def model_candidates(info, spec):
             ):
                 raise ValueError("forward_graph_fp32 requires fp32 precision and reverse plan")
             c.update(expected_head=info["head"], full_graph=True)
-            # The established nonlinear baseline is C8/F4/N8, radial Horner,
+            # The established nonlinear baseline is C8/F4/N8 with the selected radial kernel,
             # ordinary angular contraction. Keep any explicit user roles.
             if not explicit:
                 current = (

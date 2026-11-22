@@ -372,6 +372,14 @@ struct MTPGpuDeviceOutput
     MTPGpuMomentView moments;
 };
 
+enum class MTPNeighborMode
+{
+    Host,
+    Auto,
+    Resident,
+    Tiled
+};
+
 struct MTPGpuComputeRequest
 {
     const MTPGpuDeviceInput *device_input = nullptr;
@@ -464,6 +472,11 @@ struct MTPGpuComputeRequest
     int neighbor_lanes = 8;
     int basic_lanes = 16;
     int propagate_threads = 256;
+
+    // Native LAMMPS full-list construction for classic linear inference.
+    MTPNeighborMode neighbor_mode = MTPNeighborMode::Host;
+    double neighbor_cutoff_sq = 0, neighbor_bin_width = 0;
+    const double *neighbor_box_lo = nullptr, *neighbor_box_hi = nullptr;
 };
 
 // Backend-neutral contiguous/CSR request used by IMRMLP batch evaluation and
@@ -717,6 +730,12 @@ struct MTPGpuRuntimeStats
     std::uint64_t training_gradient_download_bytes = 0;
     std::uint64_t training_force_download_bytes = 0;
     std::uint64_t training_force_adjoint_upload_bytes = 0;
+
+    // Native LAMMPS full-list construction for classic linear inference.
+    MTPNeighborMode neighbor_mode = MTPNeighborMode::Host;
+    std::uint64_t neighbor_builds = 0, neighbor_edges = 0;
+    std::size_t neighbor_peak_bytes = 0;
+    double neighbor_build_seconds = 0;
 };
 
 struct MTPGpuPotentialStats

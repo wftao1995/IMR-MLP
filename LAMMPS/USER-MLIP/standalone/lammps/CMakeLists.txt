@@ -192,8 +192,36 @@ message(STATUS "Standalone pair styles embedded in standard lmp: ${_styles}")
 if(MTP_BUILD_TESTS)
   find_package(Python3 QUIET COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
-    # Always exercise the embedded CPU style, including in GPU builds. Device
-    # checks are explicit commands so ordinary CTest needs no allocated GPU.
+    set(_classic_backends cpu)
+    if(MTP_OPENMP)
+      list(APPEND _classic_backends omp)
+    endif()
+    if(MTP_BUILD_GPU_TESTS AND NOT MTP_BACKEND STREQUAL "CPU")
+      string(TOLOWER "${MTP_BACKEND}" _device)
+      list(APPEND _classic_backends fallback ${_device})
+    endif()
+    set(_classic_options)
+    if(PKG_MOLECULE)
+      list(APPEND _classic_options --molecular)
+    endif()
+    foreach(_backend IN LISTS _classic_backends)
+      add_test(NAME mtp_lmp_classic_${_backend} COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/classic_regression.py"
+        --lmp "$<TARGET_FILE:lmp>" --backend ${_backend} ${_classic_options}
+        --work "${CMAKE_CURRENT_BINARY_DIR}/classic-${_backend}")
+      set_tests_properties(mtp_lmp_classic_${_backend} PROPERTIES TIMEOUT 300 LABELS lammps)
+      if(_backend STREQUAL "cuda" OR _backend STREQUAL "hip")
+        set_tests_properties(mtp_lmp_classic_${_backend} PROPERTIES LABELS "lammps;gpu")
+      elseif(BUILD_MPI AND MTP_BUILD_MPI_TESTS)
+        add_test(NAME mtp_lmp_classic_${_backend}_mpi COMMAND "${Python3_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/../tests/classic_regression.py"
+          --lmp "$<TARGET_FILE:lmp>" --backend ${_backend} ${_classic_options}
+          --ranks 2 --mpiexec "${MPIEXEC_EXECUTABLE}"
+          --work "${CMAKE_CURRENT_BINARY_DIR}/classic-${_backend}-mpi")
+        set_tests_properties(mtp_lmp_classic_${_backend}_mpi PROPERTIES
+          TIMEOUT 300 PROCESSORS 2 LABELS "lammps;mpi")
+      endif()
+    endforeach()
     add_test(NAME mtp_lmp_cpu COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/../tests/run_regression.py"
       --lmp "$<TARGET_FILE:lmp>" --ranks 1

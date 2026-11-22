@@ -3,6 +3,7 @@
 
 #pragma once
 #include <cstddef>
+#include <iosfwd>
 #include <string>
 #include <vector>
 /**
@@ -214,6 +215,7 @@ mlip *setup(const char *mlip_fnm, const int *sp, double *cutoff,
             std::size_t mapping_count = mlip_g_s);
 std::string read_model_text(const char *filename);
 std::string read_model_bytes(const char *filename);
+void read_radial_pair(std::istream &input, int center, int neighbor);
 mlip *setup_from_text(const std::string &text, const int *sp, double *cutoff,
                       std::size_t mapping_count = mlip_g_s);
 void destroy_mlip(mlip *);
@@ -221,6 +223,14 @@ void destroy_mlip(mlip *);
 void compute(const mlip *, mlip_buffers *, const int *ilist, const int *numneigh, const int inum,
              const int *type, double **x, int **firstneigh, double *en, double *p_site_en,
              double **p_site_virial, double **f);
+
+// Variant used when the caller requests an explicit symmetric global virial.
+void compute(const mlip *, mlip_buffers *, const int *ilist, const int *numneigh, int inum,
+             const int *type, double **x, int **firstneigh, double *en, double *p_site_en,
+             double **p_site_virial, double **f, double *global_virial);
+
+// Compact a classic linear projection in first-occurrence order.
+int compact_linear_mapping(int *mapping, double *weights, int count, int moments);
 
 // radial basis
 void RB_Calc(const mlip *, mlip_buffers *, const double &r);

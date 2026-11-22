@@ -483,6 +483,17 @@ class EntryTests(unittest.TestCase):
                 json.loads((dest / "plan.json").read_text())["configs"],
             )
 
+    def test_independent_radial_and_graph_capabilities(self):
+        base = dict(info(), radial_size=24, forward_radial_supported=True)
+        kernels = [c.get("radial_kernel") for c in model_candidates(base, {})]
+        self.assertIn(1, kernels)
+        self.assertNotIn(2, kernels)
+        base["forward_radial_supported"] = False
+        for portfolio in ("full", "compact"):
+            planned = model_candidates(base, {"portfolio": portfolio})
+            self.assertTrue(any(c["basic"] == "generated" for c in planned))
+            self.assertFalse(any(c.get("forward_width") for c in planned))
+
     def test_actual_reader_and_rejected_gpm(self):
         if PROBE is None:
             self.skipTest("provide --probe to exercise the C++ deployment reader")
@@ -496,7 +507,7 @@ class EntryTests(unittest.TestCase):
                 result = inspect_model(root / "heads" / (head + ".mtp"), PROBE)
                 self.assertEqual(result["head"], head)
                 self.assertEqual(result["elements"], ["Al", "Ni"])
-                self.assertFalse(result["optimization_supported"])
+                self.assertEqual(result["optimization_supported"], not result["scalar_gather"])
             path = root / "model.gpm"  # Deliberately wrong suffix: route by bytes.
             write_model(path, False, 8)
             result = inspect_model(path, PROBE)
@@ -516,8 +527,17 @@ class EntryTests(unittest.TestCase):
                 ],
                 [1],
             )
-            write_model(path, False, 2)
-            self.assertFalse(inspect_model(path, PROBE)["optimization_supported"])
+            for size in (1, 2, 6, 7, 8, 12):
+                write_model(path, False, size)
+                info = inspect_model(path, PROBE)
+                self.assertEqual(info["radial_size"], size)
+                self.assertTrue(info["forward_radial_supported"])
+                self.assertTrue(any(c.get("forward_width") for c in model_candidates(info, {})))
+            path.write_text(path.read_text().replace("RBChebyshev", "RBChebyCos"))
+            info = inspect_model(path, PROBE)
+            self.assertFalse(info["forward_radial_supported"])
+            self.assertTrue(info["optimization_supported"])
+            self.assertTrue(all(not c.get("forward_width") for c in model_candidates(info, {})))
             path.write_bytes(b"GPMLMODL" + b"\x00" * 64)
             with self.assertRaisesRegex(ValueError, "inspection failed"):
                 inspect_model(path, PROBE)

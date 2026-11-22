@@ -91,6 +91,7 @@ class PairMLIPOPT : public Pair
     void LoadPot(const std::string &model_text);
     virtual ~PairMLIPOPT();
     virtual void compute(int, int);
+    void setup() override;
     void init_style();
     double init_one(int, int);
     void settings(int, char **);

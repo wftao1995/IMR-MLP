@@ -25,6 +25,14 @@ def deep_fixture():
 
 
 class GpuAotTests(unittest.TestCase):
+    def test_radial_shape_is_independent_of_graph_topology(self):
+        for n in (6, 7, 8, 12):
+            with self.subTest(radial_size=n):
+                code, report = generate(*test_fixture(), "fixture", radial_shape=(n, 2))
+                self.assertTrue(report["radial_shape_supported"])
+                self.assertEqual(report["radial_shape"], [n, 2])
+                self.assertIn(f"constexpr int radial_size = {n};", code)
+
     def test_split_reverse_kernel_launches_cover_each_tile_once(self):
         rules = [(0, 1, 1, 3), (1, 2, 1, 4)]
         rules += [(3, 0, 1, 5)] * 4 + [(4, 2, 1, 6)]

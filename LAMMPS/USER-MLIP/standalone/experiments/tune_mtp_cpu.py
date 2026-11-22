@@ -1240,6 +1240,7 @@ def main() -> int:
             "scalars": integer_field(model_text, "alpha_scalar_moments"),
             "max_nu": max(sum(row[1:]) for row in rows),
             "radial_channels": max(row[0] for row in rows) + 1,
+            "radial_size": integer_field(model_text, "radial_basis_size"),
         }
         species = integer_field(model_text, "species_count")
         if max(args.mapping) >= species:
@@ -1267,6 +1268,7 @@ def main() -> int:
             generate(
                 rows,
                 hashlib.sha256(model_bytes).hexdigest(),
+                radial_size=model_info["radial_size"],
                 share_radial=True,
                 direct_grouped=mode != "legacy",
                 direct_separable=mode == "separable",
@@ -1298,6 +1300,7 @@ def main() -> int:
             args.forward_widths,
             args.angular_modes,
             args.prefer_512,
+            radial_size=model_info["radial_size"],
         )
     started = time.monotonic()
     build_plugins(args, configs, output, headers, env)

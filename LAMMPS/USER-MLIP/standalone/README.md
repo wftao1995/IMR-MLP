@@ -261,7 +261,7 @@ pair_style mlip/opt/omp derivative_mode auto
 pair_coeff * * model.mtp Al Ni
 
 # Alternative GPU configuration, with a cap on tracked runtime allocations:
-pair_style mlip/gpudirect device cuda precision fp64 gpu_id auto centers_per_chunk 1024 memory_budget_mib 4096
+pair_style mlip/gpudirect device cuda precision fp64 gpu_id auto neighbor_mode auto centers_per_chunk 1024 memory_budget_mib 4096
 pair_coeff * * model.mtp Al Ni
 ```
 
@@ -269,11 +269,17 @@ pair_coeff * * model.mtp Al Ni
 | --- | --- |
 | CPU `derivative_mode auto` | Default: cache the basic-moment Jacobian when its per-thread capacity is at most 256 KiB; otherwise recompute it during force accumulation. |
 | CPU `derivative_mode cached` / `recompute` | Override the policy for measured workloads. Recompute releases an existing Jacobian buffer. |
-| GPU `centers_per_chunk N` | Bound the number of owned centers in moment/head/reverse workspaces. Zero uses all centers unless a budget selects a smaller chunk. Coordinates, topology and force buffers still cover the full local/ghost set. |
-| GPU `memory_budget_mib N` | Bound tracked model and workspace device allocations; zero disables the cap. Insufficient fixed storage or space for one center is an error. CUDA/HIP context and external-library allocations are outside this accounting. |
+| GPU `neighbor_mode host/auto/resident/tiled` | The default `host` consumes a LAMMPS CPU full list. `resident` builds and caches a device CSR. `tiled` generates one neighbor block at a time. `auto` selects a mode from the actual edge count and memory available. |
+| GPU `centers_per_chunk N` | Upper bound on owned centers per inference call. Device tiles also respect actual edge counts, 32-bit local offsets and workspace capacity. Zero lets the runtime plan the chunk. |
+| GPU `memory_budget_mib N` | Per-rank cap on tracked model, atom, bin, sort/scan scratch, neighbor and inference allocations. With zero, device builders reserve 10% of available device memory. The default host builder retains its uncapped behavior. Driver, LAMMPS and external allocations are accounted for separately. |
 | CPU/OpenMP `memory_budget_mib N` | Limit tracked resident model, compiled plans, all child/thread workspaces, outputs and long-range storage. Select full forward-moment caching when it fits, otherwise use two passes. If necessary retry with recomputed radial derivatives and direct phases. Zero disables the cap (the automatic moment-cache planning limit is 128 MiB). Allocator metadata, transient reallocation peaks, LAMMPS/MPI storage and process RSS are separate measurements. |
 | GPU `force_kernel auto`, `basic-tile`, `center-neighbors` | Existing force-kernel choices for controlled comparisons; chunking works with either explicit kernel. |
 | GPU `model_specialization yes` / `no` | Opt-in load-time terminal coefficient folding for classic linear FP64 inference; default `no`. Adds a model-specific reverse schedule, accounted for in the GPU memory budget. |
+
+Device builders support 3D atomic systems with `newton pair on`, orthogonal and triclinic boxes, and FP64/mixed short-range inference for classic MTP and all five standalone MTP-M heads (`li`, `q2`, `fs`, `n1`, `n2`), including matching AOT kernels. Both text and single-head GPM models use this path. Composite and long-range models use `neighbor_mode host`. LAMMPS manages migration, sorting and periodic ghosts. At each rebuild, the device captures coordinates for the search including the skin. On every subsequent step, `tiled` regenerates neighbors from that snapshot and evaluates forces at current positions. Coordinates, types and forces for the rank's owned and ghost atoms must fit. Use more MPI subdomains with one rank per device if these fixed allocations exceed device capacity. All standalone styles require complete neighborhoods. Exclusions, `neigh_modify include` and nontrivial molecular special-bond scaling are rejected in every neighbor mode. Use `host` for `hybrid/overlay` and assign the MLIP sub-style to every type pair. Removing a center type or a type pair from its list stops the run before force evaluation. Device builders index only occupied cells when a dense bin table exceeds the budget or costs more memory than a sparse index. Restart files preserve the selection and rebuild the topology on load.
+
+Per-rank logs record the actual mode, owned and ghost counts, edges, rebuilds and peak tracked bytes. For validation, `GPML_VERIFY_DEVICE_NEIGHBORS=1` adds a LAMMPS full list and checks every local neighbor index and its multiplicity. Leave this variable unset for timings.
+
 
 Measure both CPU derivative modes for large models. Account for Jacobian storage,
 all threads and their force buffers when selecting the mode.
@@ -337,12 +343,21 @@ For device regression, generate with `--test-fixture`, enable
 `MTP_BUILD_GPU_TESTS`, and run `IMRMLP_REQUIRE_GPU_AOT=1 ctest --test-dir BUILD
 -R '^mtp_gpu$' --output-on-failure` to require a matching compiled fixture.
 
-AOT builds default to `MTP_GPU_AOT_RADIAL_DIRECT=ON`. Matching 2/8-term
-Chebyshev shapes use fixed-size Clenshaw recurrences for each channel and its
+AOT builds default to `MTP_GPU_AOT_RADIAL_DIRECT=ON`. For ordinary Chebyshev
+bases with 2–64 terms and a supported generated radial shape (up to 64 channels),
+the matching model uses a fixed-size Clenshaw recurrence for each channel and its
 radial derivative. Intermediate values reuse existing shared memory; no dynamic
 GPU arrays are added. Other bases/shapes use the original radial path. Coefficients,
 pair intervals and scaling remain runtime data. The FP64 summation order changes;
-validate the intended model. Set this option OFF to disable it.
+validate the intended model. The GPU allocation log reports the radial-direct dispatch count. Set this option OFF to time the same graph with ordinary radial evaluation.
+
+To compare plugins on a full MD step, run `experiments/check_radial_specialization.py`
+with `--lmp`, `--model`, `--data`, `--mapping`, `--backend`, `--reference`,
+`--candidate` and `--work`. For CUDA/HIP, build both plugins from the same
+AOT header with radial direct OFF and ON respectively. On CPU, compare a
+generic plugin with a matching forward-tile plugin. The script checks runtime
+dispatch, energy, forces and both global and per-atom virials, then reports
+individual NVE loop timings and their medians in milliseconds per step.
 
 `MTP_GPU_AOT_RADIAL_CACHE` is an optional experiment, default OFF. It computes
 radial values/derivatives once per edge per call/chunk for basic and force kernels.

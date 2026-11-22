@@ -174,7 +174,10 @@ def build(spec, out, jobs, cache, model_jobs=1, variant_jobs=1):
         info = models[digest]
         rows = info["basic_indices"]
         structure = hashlib.sha256(
-            json.dumps({"schema": 1, "basic_indices": rows}, separators=(",", ":")).encode()
+            json.dumps(
+                {"schema": 2, "basic_indices": rows, "radial_size": info["radial_size"]},
+                separators=(",", ":"),
+            ).encode()
         ).hexdigest()
         write_json(work / "model-info.json", info)
         planned = model_candidates(info, spec)
@@ -188,6 +191,7 @@ def build(spec, out, jobs, cache, model_jobs=1, variant_jobs=1):
                 generate(
                     rows,
                     structure,
+                    radial_size=info["radial_size"],
                     share_radial=True,
                     direct_grouped=mode != "legacy",
                     direct_separable=mode == "separable",

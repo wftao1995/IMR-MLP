@@ -16,6 +16,7 @@ struct Basis
     double min_dist, max_dist, inverse_range, scaling;
 };
 
+constexpr int N = MTP_LAB_RADIAL_SIZE;
 constexpr int M = MLIPOptLab::neighbor_radial_count;
 constexpr int D = MLIPOptLab::neighbor_degree_count;
 constexpr int B = MLIPOptLab::forward_basic_count;
@@ -34,15 +35,15 @@ template <int W> struct Fixture
     double moment[B], partial[B * W];
 
     Fixture(Basis b, const std::vector<double> &c, int pairs)
-        : basis(b), original(c), packed(pairs * 8 * stride), polynomial(pairs * 8 * stride),
+        : basis(b), original(c), packed(pairs * N * stride), polynomial(pairs * N * stride),
           cache(tiles * Layout::fields * W)
     {
         for (int pair = 0; pair < pairs; ++pair)
         {
-            MLIPOptNeighborCPU::pack_radial<1>(original.data() + pair * 8 * M, M,
-                                               packed.data() + pair * 8 * stride);
-            MLIPOptNeighborCPU::pack_radial<2>(original.data() + pair * 8 * M, M,
-                                               polynomial.data() + pair * 8 * stride);
+            MLIPOptNeighborCPU::pack_radial<1, N>(original.data() + pair * N * M, M,
+                                                  packed.data() + pair * N * stride);
+            MLIPOptNeighborCPU::pack_radial<2, N>(original.data() + pair * N * M, M,
+                                                  polynomial.data() + pair * N * stride);
         }
         for (int lane = 0; lane < W; ++lane)
             bases[lane] = &basis;
@@ -60,9 +61,9 @@ template <int W> struct Fixture
                 r[tile][W + lane] = y * scale;
                 r[tile][2 * W + lane] = z * scale;
                 radius[tile][lane] = rr;
-                coefficients[0][tile][lane] = original.data() + pair * 8 * M;
-                coefficients[1][tile][lane] = packed.data() + pair * 8 * stride;
-                coefficients[2][tile][lane] = polynomial.data() + pair * 8 * stride;
+                coefficients[0][tile][lane] = original.data() + pair * N * M;
+                coefficients[1][tile][lane] = packed.data() + pair * N * stride;
+                coefficients[2][tile][lane] = polynomial.data() + pair * N * stride;
             }
     }
 
@@ -71,9 +72,9 @@ template <int W> struct Fixture
         std::fill_n(moment, B, 0.0);
         for (int tile = 0; tile < tiles; ++tile)
         {
-            MLIPOptNeighborCPU::evaluate<W, M, D, Kernel>(bases, coefficients[Kernel][tile],
-                                                          r[tile], radius[tile],
-                                                          cache.data() + tile * Layout::fields * W);
+            MLIPOptNeighborCPU::evaluate<W, M, D, Kernel, N>(
+                bases, coefficients[Kernel][tile], r[tile], radius[tile],
+                cache.data() + tile * Layout::fields * W);
             if constexpr (Accumulate)
             {
                 if (tile == 0)
@@ -175,7 +176,7 @@ int main(int argc, char **argv)
     if (channels != M || pairs < 1 || pairs > 1024)
         return 3;
     b.inverse_range = 1 / (b.max_dist - b.min_dist);
-    std::vector<double> c(pairs * M * 8);
+    std::vector<double> c(pairs * M * N);
     for (auto &v : c)
         in >> v;
     if (!in)

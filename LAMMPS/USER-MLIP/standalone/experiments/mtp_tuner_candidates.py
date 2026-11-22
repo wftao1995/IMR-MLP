@@ -72,7 +72,7 @@ def forward_candidates(selected, widths):
 
 
 def latest_candidates(
-    widths, precisions, neighbors=(8,), forwards=(4, 8), angular=(0, 2), v512=False
+    widths, precisions, neighbors=(8,), forwards=(4, 8), angular=(0, 2), v512=False, radial_size=8
 ):
     """A bounded portfolio of existing paths, including old mixed error controls.
 
@@ -110,12 +110,13 @@ def latest_candidates(
                         c.update(
                             reverse_plan=1,
                             reverse_block=16,
-                            radial_kernel=2,
+                            # Higher orders avoid conversion to monomial coefficients.
+                            radial_kernel=2 if radial_size <= 12 else 1,
                             forward_accumulation=True,
                             angular_mode=a,
                             comparison_role="baseline" if f == 8 and a in (0, 2) else "candidate",
                         )
-                        c["name"] += f"_rp1b16_rh2_acc_a{a}"
+                        c["name"] += f"_rp1b16_rh{c['radial_kernel']}_acc_a{a}"
                         if p == "fp32":
                             c["parent"] = shared["name"]
                         result.append(c)

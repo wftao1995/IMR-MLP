@@ -21,6 +21,9 @@ class NeighList;
 
 namespace MLIPCore::Family
 {
+void validate_neighbor_list(LAMMPS_NS::LAMMPS *lmp, const LAMMPS_NS::NeighList *list);
+void validate_environment(LAMMPS_NS::LAMMPS *lmp);
+
 // Compute objects can outlive a replaced pair style. Keep the subscription
 // counts alive independently so uncompute never touches a destroyed adapter.
 struct ObservableRequests

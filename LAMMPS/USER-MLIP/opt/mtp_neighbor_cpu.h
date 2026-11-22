@@ -32,43 +32,45 @@ struct NoProfile
 
 // Pack at load time. The channel stride is padded to a full AVX-512 FP64 vector;
 // the padding is initialized, but never contributes to a basic moment.
-template <int Kernel> inline void pack_radial(const double *input, int channels, double *output)
+template <int Kernel, int N = 8>
+inline void pack_radial(const double *input, int channels, double *output)
 {
-    static_assert(Kernel == 1 || Kernel == 2);
+    static_assert(N > 0 && (Kernel == 1 || Kernel == 2));
     const int stride = (channels + 7) / 8 * 8;
-    for (int i = 0; i < 8 * stride; ++i)
+    for (int i = 0; i < N * stride; ++i)
         output[i] = 0;
     if constexpr (Kernel == 1)
     {
-        for (int k = 0; k < 8; ++k)
+        for (int k = 0; k < N; ++k)
             for (int mu = 0; mu < channels; ++mu)
-                output[k * stride + mu] = input[mu * 8 + k];
+                output[k * stride + mu] = input[mu * N + k];
     }
     else
     {
-        // Coefficients of T_k(x), not powers of distance. Integer coefficients
-        // are exact here; the transformation of model coefficients may round.
-        double chebyshev[8][8] = {{1}, {0, 1}};
-        for (int k = 2; k < 8; ++k)
+        // Convert the model coefficients from T_k(x) to powers of normalized x.
+        double chebyshev[N][N] = {{1}};
+        if constexpr (N > 1)
+            chebyshev[1][1] = 1;
+        for (int k = 2; k < N; ++k)
             for (int p = 0; p <= k; ++p)
                 chebyshev[k][p] = (p ? 2 * chebyshev[k - 1][p - 1] : 0) - chebyshev[k - 2][p];
-        for (int p = 0; p < 8; ++p)
+        for (int p = 0; p < N; ++p)
             for (int mu = 0; mu < channels; ++mu)
-                for (int k = p; k < 8; ++k)
-                    output[p * stride + mu] += input[mu * 8 + k] * chebyshev[k][p];
+                for (int k = p; k < N; ++k)
+                    output[p * stride + mu] += input[mu * N + k] * chebyshev[k][p];
     }
 }
 
 // Caller has applied the original distance/exclusion checks. This kernel is only
-// selected for ordinary eight-term RBChebyshev, including ordered-pair parameters.
+// selected for a matching ordinary RBChebyshev basis, including ordered-pair parameters.
 // Kernel 0 consumes the original coefficients; 1 and 2 consume pack_radial output.
-template <int W, int M, int D, int Kernel = 0, class Basis, class Mark = NoProfile>
+template <int W, int M, int D, int Kernel = 0, int N = 8, class Basis, class Mark = NoProfile>
 inline void evaluate(const Basis *const *bases, const double *const *coefficients, const double *r,
                      const double *radius, double *block, Mark mark = {})
 {
-    static_assert(Kernel >= 0 && Kernel <= 2);
+    static_assert(N > 0 && Kernel >= 0 && Kernel <= 2);
     using L = Layout<M, D>;
-    alignas(64) double values[8 * W], derivatives[8 * W], twice_x[W], twice_dx[W];
+    alignas(64) double values[N * W], derivatives[N * W], twice_x[W], twice_dx[W];
     if constexpr (Kernel != 2)
     {
 #pragma omp simd
@@ -83,12 +85,15 @@ inline void evaluate(const Basis *const *bases, const double *const *coefficient
             const double fc = delta * delta, dfc = 2 * delta;
             values[lane] = b.scaling * fc;
             derivatives[lane] = b.scaling * dfc;
-            values[W + lane] = b.scaling * x * fc;
-            derivatives[W + lane] = b.scaling * (dx * fc + x * dfc);
+            if constexpr (N > 1)
+            {
+                values[W + lane] = b.scaling * x * fc;
+                derivatives[W + lane] = b.scaling * (dx * fc + x * dfc);
+            }
             twice_x[lane] = 2 * x;
             twice_dx[lane] = 2 * dx;
         }
-        for (int k = 2; k < 8; ++k)
+        for (int k = 2; k < N; ++k)
         {
 #pragma omp simd
             for (int lane = 0; lane < W; ++lane)
@@ -110,12 +115,12 @@ inline void evaluate(const Basis *const *bases, const double *const *coefficient
             for (int lane = 0; lane < W; ++lane)
                 block[mu * W + lane] = block[(M + mu) * W + lane] = 0.0;
             // Keep each neighbor's coefficient summation order. SIMD is across neighbors.
-            for (int k = 0; k < 8; ++k)
+            for (int k = 0; k < N; ++k)
             {
 #pragma omp simd
                 for (int lane = 0; lane < W; ++lane)
                 {
-                    const double coefficient = coefficients[lane][mu * 8 + k];
+                    const double coefficient = coefficients[lane][mu * N + k];
                     block[mu * W + lane] += coefficient * values[k * W + lane];
                     block[(M + mu) * W + lane] += coefficient * derivatives[k * W + lane];
                 }
@@ -131,7 +136,7 @@ inline void evaluate(const Basis *const *bases, const double *const *coefficient
             const double *c = coefficients[lane];
             if constexpr (Kernel == 1)
             {
-                for (int k = 0; k < 8; ++k)
+                for (int k = 0; k < N; ++k)
                 {
 #pragma omp simd
                     for (int mu = 0; mu < stride; ++mu)
@@ -153,8 +158,8 @@ inline void evaluate(const Basis *const *bases, const double *const *coefficient
                 const double dfc = b.scaling * 2 * delta;
 #pragma omp simd
                 for (int mu = 0; mu < stride; ++mu)
-                    v[mu] = c[7 * stride + mu];
-                for (int k = 6; k >= 0; --k)
+                    v[mu] = c[(N - 1) * stride + mu];
+                for (int k = N - 2; k >= 0; --k)
                 {
 #pragma omp simd
                     for (int mu = 0; mu < stride; ++mu)

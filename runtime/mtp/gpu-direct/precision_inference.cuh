@@ -1237,6 +1237,27 @@ struct Workspace
         return force.bytes + energy.bytes + site.bytes + virial.bytes + global.bytes + status.bytes;
     }
 
+    // Mixed MTP-M accumulates in double, including one global energy/virial
+    // contribution per center. Reserve these before selecting a resident CSR.
+    template <class A>
+    std::array<std::pair<Storage *, std::size_t>, 6> outputs(const MTPGpuComputeRequest &r)
+    {
+        return {{{&force, r.compute_forces ? 3ull * r.ntotal * sizeof(A) : 0},
+                 {&site, r.compute_site_energy ? std::size_t(r.nlocal) * sizeof(A) : 0},
+                 {&virial, r.site_virial ? 6ull * r.ntotal * sizeof(A) : 0},
+                 {&energy, r.compute_global_energy ? std::size_t(r.inum) * sizeof(A) : 0},
+                 {&global, r.global_virial ? 6ull * r.inum * sizeof(A) : 0},
+                 {&status, sizeof(int)}}};
+    }
+
+    template <class C, class D>
+    static std::size_t per_center(const DevicePotential &p, bool derivatives)
+    {
+        return std::size_t(p.alpha_moments_count) *
+                   (sizeof(float) + (derivatives ? sizeof(D) : 0)) +
+               std::size_t(cache_stride(p)) * sizeof(C);
+    }
+
     void clear_centers()
     {
         moments.clear();
@@ -1377,9 +1398,9 @@ struct Workspace
     }
 
     template <class C, class A, class D, bool FloatGeometry>
-    int execute(NumericPotential<C> p, const MTPGpuComputeRequest &r, MTPGpuDeviceInput in,
+    int execute(NumericPotential<C> p, const MTPGpuComputeRequest &r, MTPGpuDeviceInput all,
                 MTPGpuDeviceOutput out, std::size_t available, std::size_t shared_limit,
-                MTPGpuRuntimeStats &stats)
+                MTPGpuRuntimeStats &stats, Neighbors::List *native_list)
     {
         const bool own_moments =
             r.device_moments.values_fp32 && r.device_moments.values_fp32 == moments.get<float>();
@@ -1395,13 +1416,18 @@ struct Workspace
         const std::size_t nf = r.compute_forces ? 3ull * r.ntotal : 0,
                           ns = r.compute_site_energy ? r.nlocal : 0,
                           nw = r.site_virial ? 6ull * r.ntotal : 0;
-        const std::size_t fixed = (nf + ns + nw + (r.compute_global_energy ? r.inum : 0) +
-                                   (r.global_virial ? 6ull * r.inum : 0)) *
-                                      sizeof(A) +
-                                  sizeof(int);
-        const std::size_t each = p.alpha_moments_count * (sizeof(float) + (deriv ? sizeof(D) : 0)) +
-                                 std::size_t(cache_stride(p)) * sizeof(C);
+        const auto buffers = outputs<A>(r);
+        std::size_t fixed = 0, output_growth = 0;
+        for (const auto &[buffer, bytes] : buffers)
+        {
+            fixed += bytes;
+            if (bytes > buffer->bytes)
+                output_growth += bytes - buffer->bytes;
+        }
+        const std::size_t each = per_center<C, D>(p, deriv);
         int chunk = r.centers_per_chunk ? std::min(r.centers_per_chunk, r.inum) : r.inum;
+        if (native_list)
+            chunk = std::min(chunk, native_list->chunk);
         if (available)
         {
             if (fixed > available || (r.inum && each > available - fixed))
@@ -1414,11 +1440,7 @@ struct Workspace
                 return n > old ? n - old : 0;
             };
             const std::size_t extra =
-                growth(nf * sizeof(A), force.bytes) + growth(ns * sizeof(A), site.bytes) +
-                growth(nw * sizeof(A), virial.bytes) +
-                growth((r.compute_global_energy ? r.inum : 0) * sizeof(A), energy.bytes) +
-                growth((r.global_virial ? 6ull * r.inum : 0) * sizeof(A), global.bytes) +
-                growth(sizeof(int), status.bytes) +
+                output_growth +
                 growth(std::size_t(chunk) * p.alpha_moments_count * sizeof(float), moments.bytes) +
                 growth(deriv ? std::size_t(chunk) * p.alpha_moments_count * sizeof(D) : 0,
                        adjoints.bytes) +
@@ -1441,12 +1463,8 @@ struct Workspace
         if (deriv)
             adjoints.reserve<D>(std::size_t(chunk) * p.alpha_moments_count);
         cache.reserve<C>(std::size_t(chunk) * cache_stride(p));
-        force.reserve<A>(nf);
-        site.reserve<A>(ns);
-        virial.reserve<A>(nw);
-        energy.reserve<A>(r.compute_global_energy ? r.inum : 0);
-        global.reserve<A>(r.global_virial ? 6ull * r.inum : 0);
-        status.reserve<int>(1);
+        for (const auto &[buffer, bytes] : buffers)
+            buffer->template reserve<unsigned char>(bytes);
         if (before != center_bytes() + conversion_bytes())
             ++stats.buffer_reallocations;
         force.zero();
@@ -1475,6 +1493,18 @@ struct Workspace
         for (int first = 0; first < r.inum; first += chunk)
         {
             const int count = std::min(chunk, r.inum - first);
+            auto in = all;
+            in.centers += first;
+            if (native_list)
+            {
+                native_list->block(first, count, in.offsets, in.neighbors);
+                if (r.firstneigh)
+                    native_list->verify(first, count, in.offsets, in.neighbors, r);
+            }
+            else
+                in.offsets += first;
+            A *chunk_energy = r.compute_global_energy ? energy.get<A>() + first : nullptr;
+            A *chunk_virial = r.global_virial ? global.get<A>() + 6ull * first : nullptr;
             if (reuse)
             {
                 const float *src =
@@ -1491,10 +1521,10 @@ struct Workspace
                                   std::size_t(count) * p.alpha_moments_count * sizeof(float)));
                 if (r.deterministic_reduction)
                     basic<C, A, FloatGeometry><<<count, 1, p.rb_size * sizeof(C)>>>(
-                        p, in, first, moments.get<float>(), status.get<int>());
+                        p, in, 0, moments.get<float>(), status.get<int>());
                 else
                     basic_cached<C, A, FloatGeometry><<<dim3(count, tiles), block, basic_bytes()>>>(
-                        p, in, first, moments.get<float>(), tile, status.get<int>());
+                        p, in, 0, moments.get<float>(), tile, status.get<int>());
             }
             {
                 NvtxRange range("precision/propagate");
@@ -1514,8 +1544,8 @@ struct Workspace
                 if (specialized)
                 {
                     HeadAot::launch(
-                        p, in.centers + first, in.type, moments.get<float>(),
-                        adjoints.get<double>(), count, ns ? site.get<double>() : nullptr, nullptr,
+                        p, in.centers, in.type, moments.get<float>(), adjoints.get<double>(), count,
+                        ns ? site.get<double>() : nullptr, nullptr,
                         r.compute_global_energy ? energy.get<double>() + first : nullptr,
                         status.get<int>(), cache.get<double>());
                     ++stats.mtpm_specialized_calls;
@@ -1526,30 +1556,26 @@ struct Workspace
 #endif
                     if (!r.deterministic_reduction && p.model_type == int(MTPGpuModel::Linear))
                     propagate<C, A, D, true><<<count, r.propagate_threads>>>(
-                        p, in, first, moments.get<float>(), deriv ? adjoints.get<D>() : nullptr,
-                        cache.get<C>(), ns ? site.get<A>() : nullptr,
-                        r.compute_global_energy ? energy.get<A>() : nullptr,
+                        p, in, 0, moments.get<float>(), deriv ? adjoints.get<D>() : nullptr,
+                        cache.get<C>(), ns ? site.get<A>() : nullptr, chunk_energy,
                         r.device_unweighted_site_energy, r.projection_channels,
                         r.device_projection_species, r.device_projection_coefficients,
                         r.device_projection, reuse, status.get<int>());
                 else if (!r.deterministic_reduction)
                     propagate<C, A, D><<<count, r.propagate_threads>>>(
-                        p, in, first, moments.get<float>(), deriv ? adjoints.get<D>() : nullptr,
-                        cache.get<C>(), ns ? site.get<A>() : nullptr,
-                        r.compute_global_energy ? energy.get<A>() : nullptr,
+                        p, in, 0, moments.get<float>(), deriv ? adjoints.get<D>() : nullptr,
+                        cache.get<C>(), ns ? site.get<A>() : nullptr, chunk_energy,
                         r.device_unweighted_site_energy, r.projection_channels,
                         r.device_projection_species, r.device_projection_coefficients,
                         r.device_projection, reuse, status.get<int>());
                 else
                     for (int c = 0; c < count; ++c)
                         propagate<C, A, D><<<1, 1>>>(
-                            p, in, first + c,
-                            moments.get<float>() + std::size_t(c) * p.alpha_moments_count,
+                            p, in, c, moments.get<float>() + std::size_t(c) * p.alpha_moments_count,
                             deriv ? adjoints.get<D>() + std::size_t(c) * p.alpha_moments_count
                                   : nullptr,
                             cache.get<C>() + std::size_t(c) * cache_stride(p),
-                            ns ? site.get<A>() : nullptr,
-                            r.compute_global_energy ? energy.get<A>() : nullptr,
+                            ns ? site.get<A>() : nullptr, chunk_energy,
                             r.device_unweighted_site_energy, r.projection_channels,
                             r.device_projection_species, r.device_projection_coefficients,
                             r.device_projection, reuse, status.get<int>());
@@ -1568,24 +1594,21 @@ struct Workspace
                     if (nw || r.global_virial)
                         forces_cached<C, A, D, FloatGeometry, true>
                             <<<dim3(count, force_tiles), block, force_bytes>>>(
-                                p, in, first, adjoints.get<D>(), nf ? force.get<A>() : nullptr,
-                                nw ? virial.get<A>() : nullptr,
-                                r.global_virial ? global.get<A>() : nullptr, force_tile,
+                                p, in, 0, adjoints.get<D>(), nf ? force.get<A>() : nullptr,
+                                nw ? virial.get<A>() : nullptr, chunk_virial, force_tile,
                                 status.get<int>());
                     else
                         forces_cached<C, A, D, FloatGeometry, false>
                             <<<dim3(count, force_tiles), block, force_bytes>>>(
-                                p, in, first, adjoints.get<D>(), nf ? force.get<A>() : nullptr,
-                                nullptr, nullptr, force_tile, status.get<int>());
+                                p, in, 0, adjoints.get<D>(), nf ? force.get<A>() : nullptr, nullptr,
+                                nullptr, force_tile, status.get<int>());
                 }
                 else
                     for (int c = 0; c < count; ++c)
                         forces<C, A, D, FloatGeometry><<<1, 1, 2 * p.rb_size * sizeof(C)>>>(
-                            p, in, first + c,
-                            adjoints.get<D>() + std::size_t(c) * p.alpha_moments_count,
+                            p, in, c, adjoints.get<D>() + std::size_t(c) * p.alpha_moments_count,
                             nf ? force.get<A>() : nullptr, nw ? virial.get<A>() : nullptr,
-                            r.global_virial ? global.get<A>() + 6 * (first + c) : nullptr,
-                            status.get<int>());
+                            chunk_virial ? chunk_virial + 6ull * c : nullptr, status.get<int>());
                 if (center_neighbors)
                     ++stats.center_neighbors_force_launches;
                 else
@@ -1625,16 +1648,17 @@ struct Workspace
 
     int run(const DevicePotential &p, MTPGpuPrecision precision, const MTPGpuComputeRequest &r,
             MTPGpuDeviceInput in, MTPGpuDeviceOutput out, std::size_t available,
-            std::size_t shared_limit, MTPGpuRuntimeStats &stats)
+            std::size_t shared_limit, MTPGpuRuntimeStats &stats, Neighbors::List *native_list)
     {
         if (precision == MTPGpuPrecision::Mixed)
             return execute<double, double, double, false>(numeric(p), r, in, out, available,
-                                                          shared_limit, stats);
+                                                          shared_limit, stats, native_list);
         static_cast<DevicePotential &>(fp) = p;
         if (precision == MTPGpuPrecision::FP32)
             return execute<float, float, float, true>(fp, r, in, out, available, shared_limit,
-                                                      stats);
-        return execute<float, double, float, false>(fp, r, in, out, available, shared_limit, stats);
+                                                      stats, native_list);
+        return execute<float, double, float, false>(fp, r, in, out, available, shared_limit, stats,
+                                                    native_list);
     }
 };
 } // namespace PrecisionInference

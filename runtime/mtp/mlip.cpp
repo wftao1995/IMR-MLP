@@ -7,6 +7,11 @@
 #include "radial_gpu_math.h"
 #endif
 #include "mlip.h"
+#if __has_include("../opt/mlip_opt_virial.h")
+#include "../opt/mlip_opt_virial.h"
+#else
+#include "../../LAMMPS/USER-MLIP/opt/mlip_opt_virial.h"
+#endif
 #include "radial_basis.h"
 #include "radial_cache.h"
 #if __has_include("mtp_metadata.h")
@@ -445,6 +450,16 @@ std::string read_model_bytes(const char *filename)
     return bytes;
 }
 
+void read_radial_pair(std::istream &input, int center, int neighbor)
+{
+    int first, second;
+    char separator;
+    if (!(input >> first >> separator >> second) || separator != '-' || first != center ||
+        second != neighbor)
+        throw std::runtime_error("Invalid MTP radial coefficient species pair; expected " +
+                                 std::to_string(center) + "-" + std::to_string(neighbor));
+}
+
 mlip *setup_from_text(const std::string &text, const int *sp, double *cutoff,
                       std::size_t mapping_count)
 {
@@ -657,11 +672,7 @@ mlip *setup_from_text(const std::string &text, const int *sp, double *cutoff,
         fail("missing radial_coeffs");
     for (int pair = 0; pair < pairs; ++pair)
     {
-        int center = -1, neighbor = -1;
-        char separator = 0;
-        if (!(ifs >> center >> separator >> neighbor) || separator != '-' ||
-            center != pair / p_mlip->species_count || neighbor != pair % p_mlip->species_count)
-            fail("radial coefficient species pair order is invalid");
+        read_radial_pair(ifs, pair / p_mlip->species_count, pair % p_mlip->species_count);
         for (int mu = 0; mu < p_mlip->radial_func_count; ++mu)
             array(radial.data() + (pair * p_mlip->radial_func_count + mu) * p_mlip->rb_size,
                   p_mlip->rb_size, "radial_coeffs");
@@ -893,18 +904,41 @@ void destroy_mlip(mlip *p_mlip)
 
 void extent_mlip_buffer(const mlip *p_mlip, mlip_buffers *p_buffer, int jnum_new)
 {
-    double *mom_new = new double[p_mlip->alpha_index_basic_count * jnum_new * 3];
-    if (p_buffer->moment_jacobian)
-        delete[] p_buffer->moment_jacobian;
-    p_buffer->moment_jacobian = mom_new;
-    int *mom_list = new int[jnum_new];
-    if (p_buffer->jlist_true)
-        delete[] p_buffer->jlist_true;
-    p_buffer->jlist_true = mom_list;
-    double *mom_der = new double[jnum_new * 3];
-    if (p_buffer->buff_site_energy_ders)
-        delete[] p_buffer->buff_site_energy_ders;
-    p_buffer->buff_site_energy_ders = mom_der;
+    if (jnum_new <= p_buffer->jnum_old)
+        return;
+    const size_t components = size_t(jnum_new) * 3;
+    std::unique_ptr<double[]> jacobian(new double[components * p_mlip->alpha_index_basic_count]);
+    std::unique_ptr<int[]> neighbors(new int[jnum_new]);
+    std::unique_ptr<double[]> derivatives(new double[components]);
+    delete[] p_buffer->moment_jacobian;
+    delete[] p_buffer->jlist_true;
+    delete[] p_buffer->buff_site_energy_ders;
+    p_buffer->moment_jacobian = jacobian.release();
+    p_buffer->jlist_true = neighbors.release();
+    p_buffer->buff_site_energy_ders = derivatives.release();
+    p_buffer->jnum_old = jnum_new;
+}
+
+int compact_linear_mapping(int *mapping, double *weights, int count, int moments)
+{
+    std::vector<int> indices(moments, -1);
+    int unique = 0;
+    for (int i = 0; i < count; ++i)
+    {
+        const int moment = mapping[i];
+        if (moment < 0 || moment >= moments)
+            throw std::runtime_error("alpha_moment_mapping index outside moment graph");
+        int &index = indices[moment];
+        if (index < 0)
+        {
+            index = unique++;
+            mapping[index] = moment;
+            weights[index] = weights[i];
+        }
+        else
+            weights[index] += weights[i];
+    }
+    return unique;
 }
 
 /**
@@ -924,6 +958,14 @@ void extent_mlip_buffer(const mlip *p_mlip, mlip_buffers *p_buffer, int jnum_new
 void compute(const mlip *p_mlip, mlip_buffers *p_buffer, const int *ilist, const int *numneigh,
              const int inum, const int *type, double **x, int **firstneigh, double *en,
              double *p_site_en, double **p_site_virial, double **f)
+{
+    compute(p_mlip, p_buffer, ilist, numneigh, inum, type, x, firstneigh, en, p_site_en,
+            p_site_virial, f, nullptr);
+}
+
+void compute(const mlip *p_mlip, mlip_buffers *p_buffer, const int *ilist, const int *numneigh,
+             const int inum, const int *type, double **x, int **firstneigh, double *en,
+             double *p_site_en, double **p_site_virial, double **f, double *global_virial)
 {
     const auto *spmap = p_mlip->mapping_data();
     auto &jnum_old = p_buffer->jnum_old;
@@ -1112,12 +1154,8 @@ void compute(const mlip *p_mlip, mlip_buffers *p_buffer, const int *ilist, const
         {
             buff_site_energy += moment_coeffs[i] * moment_vals[alpha_moment_mapping[i]];
         }
-// TODO: sort moments by level and is_scalar, then this can be parallized and much more effective
-#pragma ivdep
         for (int i = 0; i < alpha_scalar_moments; ++i)
-        {
-            site_energy_ders_wrt_moments_[alpha_moment_mapping[i]] = moment_coeffs[i];
-        }
+            site_energy_ders_wrt_moments_[alpha_moment_mapping[i]] += moment_coeffs[i];
         // BP-2
         // for (int ilev = max_level; ilev >= 1; --ilev) {
         //     const int idxoffset = lev_times_nodes[ilev];
@@ -1179,32 +1217,19 @@ void compute(const mlip *p_mlip, mlip_buffers *p_buffer, const int *ilist, const
                 f[jlist_true[i]][a] -= buff_site_energy_ders[idxoffset + a];
             }
         }
-        if (p_site_virial != nullptr)
+        if (global_virial || p_site_virial)
         {
-            for (int i = 0; i < jnum_true; i++)
+            for (int i = 0; i < jnum_true; ++i)
             {
-                int atj = jlist_true[i];
-                double jvec[3] = {x[atj][0] - x[ati][0], x[atj][1] - x[ati][1],
-                                  x[atj][2] - x[ati][2]};
-                p_site_virial[ati][0] -= 0.5 * buff_site_energy_ders[i * 3 + 0] * jvec[0];
-                p_site_virial[ati][1] -= 0.5 * buff_site_energy_ders[i * 3 + 1] * jvec[1];
-                p_site_virial[ati][2] -= 0.5 * buff_site_energy_ders[i * 3 + 2] * jvec[2];
-                p_site_virial[ati][3] -= 0.25 * (buff_site_energy_ders[i * 3 + 1] * jvec[0] +
-                                                 buff_site_energy_ders[i * 3 + 0] * jvec[1]);
-                p_site_virial[ati][4] -= 0.25 * (buff_site_energy_ders[i * 3 + 2] * jvec[0] +
-                                                 buff_site_energy_ders[i * 3 + 0] * jvec[2]);
-                p_site_virial[ati][5] -= 0.25 * (buff_site_energy_ders[i * 3 + 2] * jvec[1] +
-                                                 buff_site_energy_ders[i * 3 + 1] * jvec[2]);
-
-                p_site_virial[atj][0] -= 0.5 * buff_site_energy_ders[i * 3 + 0] * jvec[0];
-                p_site_virial[atj][1] -= 0.5 * buff_site_energy_ders[i * 3 + 1] * jvec[1];
-                p_site_virial[atj][2] -= 0.5 * buff_site_energy_ders[i * 3 + 2] * jvec[2];
-                p_site_virial[atj][3] -= 0.25 * (buff_site_energy_ders[i * 3 + 1] * jvec[0] +
-                                                 buff_site_energy_ders[i * 3 + 0] * jvec[1]);
-                p_site_virial[atj][4] -= 0.25 * (buff_site_energy_ders[i * 3 + 2] * jvec[0] +
-                                                 buff_site_energy_ders[i * 3 + 0] * jvec[2]);
-                p_site_virial[atj][5] -= 0.25 * (buff_site_energy_ders[i * 3 + 2] * jvec[1] +
-                                                 buff_site_energy_ders[i * 3 + 1] * jvec[2]);
+                const int atj = jlist_true[i];
+                const double r[3] = {x[atj][0] - ivec[0], x[atj][1] - ivec[1], x[atj][2] - ivec[2]};
+                double edge[6];
+                MLIPOpt::standard_virial(r, buff_site_energy_ders + 3 * i, edge);
+                if (global_virial)
+                    for (int k = 0; k < 6; ++k)
+                        global_virial[k] += edge[k];
+                if (p_site_virial)
+                    MLIPOpt::add_per_atom_virial(p_site_virial[ati], p_site_virial[atj], edge);
             }
         }
     }

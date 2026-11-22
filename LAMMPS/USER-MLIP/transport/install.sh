@@ -50,6 +50,7 @@ omp_files="pair_mlip_transport_omp.h pair_mlip_transport_omp.cpp"
 # Keep the shared sources in their original relative layout. Only the three
 # top-level translation units are picked up by LAMMPS's source glob.
 runtime_files="mlip_model_mpi.h
+opt/mlip_opt_virial.h
 mlip-core/mlip.h mlip-core/mlip.cpp
 mlip-core/radial_basis.h mlip-core/radial_basis_setup.cpp mlip-core/radial_cache.h
 mlip-core/cpu/mtp_cpu.h mlip-core/cpu/mtp_cpu.cpp mlip-core/cpu/dense_head.h

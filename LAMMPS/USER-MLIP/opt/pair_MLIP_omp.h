@@ -92,6 +92,7 @@ class PairMLIPOMP : public Pair, public ThrOMP
     void LoadPot(const std::string &model_text);
     virtual ~PairMLIPOMP();
     virtual void compute(int, int);
+    void setup() override;
     void init_style();
     double init_one(int, int);
     void settings(int, char **);

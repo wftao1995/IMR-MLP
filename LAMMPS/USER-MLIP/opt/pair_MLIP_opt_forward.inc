@@ -44,7 +44,7 @@ auto process_tile = [&](auto width_tag, int start, const double *r, const double
 #else
     constexpr int radial_kernel = 0;
 #endif
-    MLIPOptNeighborCPU::evaluate<w, mu_count, degree_count, radial_kernel>(
+    MLIPOptNeighborCPU::evaluate<w, mu_count, degree_count, radial_kernel, std::max(1, lab_radial_terms)>(
         bases, coefficients, r, radius, block, mark_detail);
 #ifdef MTP_OPT_LAB_FORWARD_ACCUMULATION
     if constexpr (w == fw)
@@ -104,7 +104,7 @@ for (int jj = 0; jj < jnum; ++jj)
     tile_bases[filled] = &basis;
 #ifdef MTP_OPT_LAB_RADIAL_KERNEL
     tile_coefficients[filled] =
-        lab_radial_coefficients_.data() + pair * 8 * ((mu_count + 7) / 8 * 8);
+        lab_radial_coefficients_.data() + size_t(pair) * rb_size * ((mu_count + 7) / 8 * 8);
 #else
     tile_coefficients[filled] = radial_coeffs + pair * radial_func_count * rb_size;
 #endif

@@ -102,6 +102,14 @@
       "destination": "mlip-core/gpu-direct/gpu_cache.h"
     },
     {
+      "source": "runtime/mtp/gpu-direct/neighbor_tile.h",
+      "destination": "mlip-core/gpu-direct/neighbor_tile.h"
+    },
+    {
+      "source": "runtime/mtp/gpu-direct/device_neighbors.cuh",
+      "destination": "mlip-core/gpu-direct/device_neighbors.cuh"
+    },
+    {
       "source": "runtime/mtp/gpu-direct/gpu_runtime.h",
       "destination": "mlip-core/gpu-direct/gpu_runtime.h"
     },
@@ -144,6 +152,10 @@
     {
       "source": "LAMMPS/USER-MLIP/standalone/tests/fixtures.py",
       "destination": "standalone/tests/fixtures.py"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/tests/classic_regression.py",
+      "destination": "standalone/tests/classic_regression.py"
     },
     {
       "source": "LAMMPS/USER-MLIP/standalone/tests/run_regression.py",
@@ -2212,6 +2224,10 @@
     {
       "source": "LAMMPS/USER-MLIP/standalone/experiments/forward_radial_micro.cpp",
       "destination": "standalone/experiments/forward_radial_micro.cpp"
+    },
+    {
+      "source": "LAMMPS/USER-MLIP/standalone/experiments/check_radial_specialization.py",
+      "destination": "standalone/experiments/check_radial_specialization.py"
     },
     {
       "source": "LAMMPS/USER-MLIP/standalone/experiments/prepare_forward_radial.py",

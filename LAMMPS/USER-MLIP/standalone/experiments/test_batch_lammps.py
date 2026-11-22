@@ -19,8 +19,8 @@ from run_cpu_benchmark import command_input, differences, quoted, read_dump, rea
 
 
 def write_model(path, self_reference, radial_size=2):
-    if radial_size not in (2, 8):
-        raise ValueError("Fixture supports radial sizes 2 and 8")
+    if not 1 <= radial_size <= 12:
+        raise ValueError("Fixture supports radial sizes from 1 through 12")
     terms = [
         (1, 1, 1, 6),
         (2, 2, 1, 6),
@@ -50,14 +50,13 @@ def write_model(path, self_reference, radial_size=2):
         "radial_funcs_count = 2",
         "radial_coeffs",
     ]
-    coeffs = (
-        ("{0.021, 0.004}", "{0.012, -0.003}")
-        if radial_size == 2
-        else (
-            "{0.021, 0.004, -0.003, 0.002, 0.001, -0.0005, 0.0004, -0.0002}",
-            "{0.012, -0.003, 0.002, -0.001, 0.0007, 0.0003, -0.0002, 0.0001}",
-        )
-    )
+    radial = [
+        (0.021, 0.004, -0.003, 0.002, 0.001, -0.0005,
+         0.0004, -0.0002, 0.00013, -0.00011, 0.00009, -0.00007),
+        (0.012, -0.003, 0.002, -0.001, 0.0007, 0.0003,
+         -0.0002, 0.0001, -0.00009, 0.00007, -0.00005, 0.00003),
+    ]
+    coeffs = ["{" + ", ".join(map(str, row[:radial_size])) + "}" for row in radial]
     for central in range(2):
         for neighbor in range(2):
             lines += [f"{central}-{neighbor}", *coeffs]
