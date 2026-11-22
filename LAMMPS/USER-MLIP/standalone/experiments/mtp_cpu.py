@@ -169,6 +169,12 @@ def main(argv=None):
             "--terminal-energy", choices=TERMINAL_ENERGY_POLICIES, help=terminal_energy_help
         )
         p.add_argument("--model-jobs", type=positive_int, default=1)
+        p.add_argument(
+            "--variant-jobs",
+            type=positive_int,
+            default=1,
+            help="independent plugin builds per model; each uses up to --build-jobs workers",
+        )
         p.add_argument("--model-probe", type=Path)
         p.add_argument("--zstd", action="store_true", default=None)
         p.add_argument("--widths", nargs="+", type=int)
@@ -236,7 +242,12 @@ def main(argv=None):
         spec_path = out / "requested-spec.json"
         write_json(spec_path, spec)
         build(
-            read_spec(spec_path), out / "build", args.build_jobs, args.build_cache, args.model_jobs
+            read_spec(spec_path),
+            out / "build",
+            args.build_jobs,
+            args.build_cache,
+            args.model_jobs,
+            args.variant_jobs,
         )
         print("Matrix:", out / "build" / "matrix.json", flush=True)
         if args.command == "tune":

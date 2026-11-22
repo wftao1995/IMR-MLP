@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from generate_mtp_basic import basic_indices, generate, integer_field
@@ -853,7 +854,8 @@ def build_plugins(args, configs, output: Path, headers: dict, env: dict) -> None
     plugins.mkdir(exist_ok=True)
     identity = args.build_identity
     switches = re.findall(r"option\((MTP_LAB_\w+)", (STANDALONE / "CMakeLists.txt").read_text())
-    for config in configs:
+
+    def build_one(config):
         name = config["name"]
         build = output / "builds" / name
         arch = args.arch_flags + (" -mprefer-vector-width=512" if config["v512"] else "")
@@ -930,7 +932,7 @@ def build_plugins(args, configs, output: Path, headers: dict, env: dict) -> None
                                 build_seconds=time.monotonic() - started,
                                 cache_hit=True,
                             )
-                            continue
+                            return
                     except (ValueError, KeyError, OSError):
                         pass
             command = [
@@ -991,6 +993,14 @@ def build_plugins(args, configs, output: Path, headers: dict, env: dict) -> None
         finally:
             if lock:
                 lock.close()
+
+    workers = getattr(args, "variant_jobs", 1)
+    if workers == 1:
+        for config in configs:
+            build_one(config)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            list(pool.map(build_one, configs))
 
 
 def build_metadata(output: Path) -> dict:

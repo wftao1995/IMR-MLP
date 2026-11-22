@@ -113,7 +113,7 @@ def check_plugin_command(lmp):
     return {"status": "available"}
 
 
-def build(spec, out, jobs, cache, model_jobs=1):
+def build(spec, out, jobs, cache, model_jobs=1, variant_jobs=1):
     out.mkdir(parents=True, exist_ok=False)
     args = SimpleNamespace(
         lmp=Path(spec["lmp"]),
@@ -124,6 +124,7 @@ def build(spec, out, jobs, cache, model_jobs=1):
         build_cache=cache.resolve() if cache else out / "build-cache",
         build_timeout=spec.get("build_timeout", 2400),
         build_jobs=jobs,
+        variant_jobs=variant_jobs,
         zstd=spec.get("zstd", False),
     )
     if "fast-math" in args.arch_flags or "-Ofast" in args.arch_flags:

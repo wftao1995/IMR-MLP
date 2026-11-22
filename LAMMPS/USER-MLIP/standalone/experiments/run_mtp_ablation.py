@@ -365,6 +365,30 @@ def main():
         template = default_template(
             case.get("replicate", [1, 1, 1]), 300, case.get("timestep", 0.001), 2
         )
+        if slab := case.get("frozen_prefix"):
+            atoms, frozen = slab["atoms_per_cell"], slab["frozen_atoms"]
+            if type(atoms) is not int or type(frozen) is not int or not 0 < frozen < atoms:
+                raise ValueError("invalid frozen slab atom counts")
+            template = template.replace(
+                "velocity all create ",
+                f'variable mtptune_mobile atom "((id-1)%{atoms})>={frozen}"\n'
+                "group mtptune_mobile variable mtptune_mobile\n"
+                f'if "$(count(mtptune_mobile)*{atoms}) != $(count(all)*{atoms - frozen})" '
+                'then "quit 1"\n'
+                "velocity mtptune_mobile create ",
+                1,
+            ).replace(
+                "fix mtptune_integrator all nve", "fix mtptune_integrator mtptune_mobile nve", 1
+            )
+        if case.get("no_virial"):
+            task = "\n".join(
+                re.sub(r"\s+p(?:xx|yy|zz|xy|xz|yz)\b", "", line)
+                if line.startswith("thermo_style ")
+                else re.sub(r"\$\(p(?:xx|yy|zz|xy|xz|yz):%\.17g\)", "0", line)
+                if line.startswith('print "MTP_TUNER_')
+                else line
+                for line in task.splitlines()
+            )
         template = template.replace("4928459", str(seed))
         if grid is not None:
             template = template.replace(

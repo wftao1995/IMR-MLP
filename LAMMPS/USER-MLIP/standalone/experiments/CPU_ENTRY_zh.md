@@ -77,6 +77,9 @@ python3 LAMMPS/USER-MLIP/standalone/experiments/mtp_cpu.py tune \
 同一次构建默认也使用输出目录下的缓存，`--build-cache` 可跨构建复用。
 模型检查器可执行文件同样缓存，检查结果本身不缓存，原文件每次重新读取并核验哈希。
 并行构建优先启动不同的基本矩结构，避免重复模型在同一缓存锁上占满构建 worker。
+`--variant-jobs N`（默认 1）控制每个模型同时编译的插件变体数。
+每个变体最多使用 `--build-jobs` 个编译任务，峰值并发为三个参数
+`--model-jobs × --variant-jobs × --build-jobs` 的乘积。
 
 `tune` 默认分别生成 `screen-md` 与 `screen-force`：
 

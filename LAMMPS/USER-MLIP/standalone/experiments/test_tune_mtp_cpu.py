@@ -6,12 +6,47 @@ import math
 import tempfile
 import unittest
 from pathlib import Path
+from threading import Barrier
+from unittest.mock import patch
 
 import mtp_tuner_candidates as plans
 import tune_mtp_cpu as tuner
 
 
 class TunerTests(unittest.TestCase):
+    def test_independent_plugin_builds_overlap(self):
+        barrier = Barrier(2, timeout=5)
+
+        def compile_plugin(command, cwd, env, log, timeout):
+            del cwd, env, log, timeout
+            if '--build' in command:
+                directory = Path(command[command.index('--build') + 1])
+                self.assertEqual(command[-2:], ['--parallel', '8'])
+                barrier.wait()
+                directory.mkdir(parents=True)
+                (directory / 'mtp_standalone_plugin.so').write_bytes(directory.name.encode())
+
+        with tempfile.TemporaryDirectory() as directory:
+            args = argparse.Namespace(
+                build_identity={},
+                arch_flags='',
+                build_cache=None,
+                lammps_src=Path(directory),
+                lammps_definitions='LAMMPS_SMALLBIG',
+                compiler=None,
+                build_timeout=30,
+                build_jobs=8,
+                variant_jobs=2,
+            )
+            configs = [
+                {'name': name, 'precision': 'fp64', 'width': 0, 'basic': 'generic', 'v512': False}
+                for name in ('first', 'second')
+            ]
+            with patch.object(tuner, 'run_command', side_effect=compile_plugin):
+                tuner.build_plugins(args, configs, Path(directory), {}, {})
+            for config in configs:
+                self.assertEqual(Path(config['plugin']).read_bytes(), config['name'].encode())
+
     def test_final_selection_cannot_resurrect_earlier_fast_sample(self):
         def rows(names):
             return {
@@ -89,11 +124,17 @@ class TunerTests(unittest.TestCase):
         plans.validate_markers(c, text)
         for field, extra in (
             ("radial_kernel", "MTP_OPT_LAB_RADIAL_KERNEL=1 MTP_OPT_LAB_RADIAL_PATH=packed"),
-            ("forward_accumulation", "MTP_OPT_LAB_FORWARD_ACCUMULATION=1 MTP_OPT_LAB_FORWARD_ACCUMULATOR=generated"),
+            (
+                "forward_accumulation",
+                "MTP_OPT_LAB_FORWARD_ACCUMULATION=1 MTP_OPT_LAB_FORWARD_ACCUMULATOR=generated",
+            ),
         ):
             planned = dict(c, **{field: 1})
             plans.validate_markers(planned, text + "\n" + extra)
-            for wrong in ("", extra.replace("=packed", "=fallback").replace("=generated", "=fallback")):
+            for wrong in (
+                "",
+                extra.replace("=packed", "=fallback").replace("=generated", "=fallback"),
+            ):
                 with self.assertRaises(RuntimeError):
                     plans.validate_markers(planned, text + "\n" + wrong)
             with self.assertRaises(RuntimeError):

@@ -29,7 +29,17 @@ def verify(reports):
         return {
             "max_rss_growth": rss_limit(d["matrix"]),
             "cases": [
-                {k: c.get(k) for k in ("name", "mapping", "replicate", "timestep")}
+                {
+                    k: c.get(k)
+                    for k in (
+                        "name",
+                        "mapping",
+                        "replicate",
+                        "timestep",
+                        "frozen_prefix",
+                        "no_virial",
+                    )
+                }
                 for c in d["matrix"]["cases"]
             ],
             "configs": [

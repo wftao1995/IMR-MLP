@@ -294,6 +294,8 @@ python3 verify_mtp_confirmation.py confirm-1/results.json confirm-2/results.json
 停止原因；已有对照最快时不重新宣称新优化收益。筛选门槛不能替代独立复测。模型哈希是配置名称的一部分，防止多模型插件身份互相覆盖。
 `reference_plugin` 可显式提供匹配 ABI 的原始插件，否则独立构建通用 FP64 参考。
 每个输出目录必须不存在；新搜索总是重测性能，缓存只复用构建。
+案例可用 `frozen_prefix: {"atoms_per_cell": 21, "frozen_atoms": 9}` 冻结每个母胞 ID 最前面的 9 个原子，
+并用 `no_virial: true` 只比较能量和力。两项设置都会纳入复测验收。
 
 既有 F8 路径作为保守的性能对照；案例可用 `baseline_variants` 列出本次应保留的
 已有配置名称，或在 `variants` 中提供完整候选字典。采用门槛仍由独立验证器判断：
