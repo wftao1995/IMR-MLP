@@ -52,20 +52,27 @@ $(FLAGS_STAMP): flags-force | $(BUILD_DIR)
 $(OBJS): $(PCH) $(FLAGS_STAMP)
 $(PCH): $(FLAGS_STAMP)
 
-# Fresh checkouts do not contain the ignored generated version header.  Make
-# the regular application targets self-contained instead of relying on a
-# workstation-local version.sh helper.
+# Refresh the banner on a revision change without rebuilding on every invocation.
 VERSION_HEADER := config/version.h
-$(VERSION_HEADER):
-	@commit="$$(git rev-parse --short HEAD 2>/dev/null || printf unknown)"; \
-	  build_date="$$(date +%Y-%m-%d)"; build_stamp="$$(date +%s)"; \
+.PHONY: version-force
+$(VERSION_HEADER): version-force
+	@set -eu; version=1.3.0; \
+	  if ! commit="$$(git --git-dir=.git rev-parse --short HEAD 2>/dev/null)"; then \
+	    commit="$$(sed -n 's/^#define GIT_COMMIT_ID "\([^"]*\)"$$/\1/p' "$@" 2>/dev/null || :)"; \
+	    commit="$${commit:-unknown}"; \
+	  fi; \
 	  build_target="$$(uname -m)"; \
+	  if grep -Fxq "#define PROJECT_VERSION \"$$version\"" "$@" 2>/dev/null && \
+	     grep -Fxq "#define GIT_COMMIT_ID \"$$commit\"" "$@" && \
+	     grep -Fxq "#define BUILD_TARGET \"$$build_target\"" "$@"; then exit 0; fi; \
+	  tmp="$$(mktemp "$@.XXXXXX")"; trap 'rm -f "$$tmp"' EXIT; \
 	  printf '%s\n' '#pragma once' \
-	    '#define PROJECT_VERSION "1.3.0"' \
+	    "#define PROJECT_VERSION \"$$version\"" \
 	    "#define GIT_COMMIT_ID \"$$commit\"" \
-	    "#define BUILD_DATE \"$$build_date\"" \
+	    "#define BUILD_DATE \"$$(date +%Y-%m-%d)\"" \
 	    "#define BUILD_TARGET \"$$build_target\"" \
-	    "#define BUILD_STAMP \"$$build_stamp\"" > "$@"
+	    "#define BUILD_STAMP \"$$(date +%s)\"" > "$$tmp"; \
+	  chmod 644 "$$tmp"; mv -f "$$tmp" "$@"
 
 $(BUILD_DIR)/cmdopts.o $(BUILD_DIR)/imrmlp.o: $(VERSION_HEADER)
 
